@@ -6,15 +6,21 @@
   import Icon from '$lib/components/Icon.svelte';
 
   let loading = $state(true);
+  let period = $state('7d');
   let limit = $state(200);
   let records = $state<UsageRecord[]>([]);
+  let stats = $state<import('$lib/types').UsageStats | null>(null);
   let search = $state('');
 
   async function load() {
     loading = true;
     try {
-      const res = await api.usageHistory(limit);
-      records = res.history || [];
+      const [hRes, sRes] = await Promise.all([
+        api.usageHistory(limit),
+        api.usageStats(period).catch(() => null)
+      ]);
+      records = hRes.history || [];
+      stats = sRes;
     } catch (e) {
       toasts.error(e instanceof Error ? e.message : 'Failed to fetch usage history');
     } finally {
@@ -80,6 +86,18 @@
 
     <div class="flex items-center gap-2">
       <select
+        bind:value={period}
+        onchange={load}
+        aria-label="Stats period"
+        class="rounded-md border border-border bg-panel px-2.5 py-1.5 text-xs text-ink"
+      >
+        <option value="today">Today</option>
+        <option value="24h">Last 24h</option>
+        <option value="7d">Last 7d</option>
+        <option value="30d">Last 30d</option>
+        <option value="all">All time</option>
+      </select>
+      <select
         bind:value={limit}
         onchange={load}
         aria-label="History window"
@@ -105,27 +123,32 @@
   <!-- Summary KPIs -->
   <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
     <div class="rounded-lg border border-border bg-panel p-4">
-      <div class="text-xs font-medium text-muted">Requests</div>
+      <div class="text-xs font-medium text-muted">Requests ({period})</div>
       <div class="mt-1.5 text-2xl font-semibold text-ink tabular-nums">
-        {formatNumber(totals.requests)}
+        {formatNumber(stats ? stats.totalRequests : totals.requests)}
       </div>
+      {#if stats}
+        <div class="mt-0.5 font-mono text-[11px] text-subtle tabular-nums">
+          {formatNumber(stats.totalRequestsLifetime)} lifetime
+        </div>
+      {/if}
     </div>
     <div class="rounded-lg border border-border bg-panel p-4">
       <div class="text-xs font-medium text-muted">Prompt Tokens</div>
       <div class="mt-1.5 text-2xl font-semibold text-ink tabular-nums">
-        {formatCompact(totals.prompt)}
+        {formatCompact(stats ? stats.totalPromptTokens : totals.prompt)}
       </div>
     </div>
     <div class="rounded-lg border border-border bg-panel p-4">
       <div class="text-xs font-medium text-muted">Completion Tokens</div>
       <div class="mt-1.5 text-2xl font-semibold text-ink tabular-nums">
-        {formatCompact(totals.completion)}
+        {formatCompact(stats ? stats.totalCompletionTokens : totals.completion)}
       </div>
     </div>
     <div class="rounded-lg border border-border bg-panel p-4">
       <div class="text-xs font-medium text-muted">Estimated Cost</div>
       <div class="mt-1.5 font-mono text-2xl font-semibold text-ink tabular-nums">
-        {formatUsd(totals.cost)}
+        {formatUsd(stats ? stats.totalCost : totals.cost)}
       </div>
     </div>
   </div>

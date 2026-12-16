@@ -6,10 +6,13 @@
   import { toasts } from '$lib/stores/toast.svelte';
   import Icon from '$lib/components/Icon.svelte';
 
-  let tab = $state<'connections' | 'nodes'>('connections');
+  let tab = $state<'connections' | 'nodes' | 'pools'>('connections');
   let loading = $state(true);
   let connections = $state<ProviderConnection[]>([]);
   let nodes = $state<ProviderNode[]>([]);
+  let pools = $state<import('$lib/types').ProxyPool[]>([]);
+  let testingConnId = $state<string | null>(null);
+  let testingPoolId = $state<string | null>(null);
 
   // Connection form state
   let showConnForm = $state(false);
@@ -20,11 +23,23 @@
   let connApiKey = $state('');
   let connPriority = $state('1');
   let connDefaultModel = $state('');
+  let connProxyPoolId = $state('');
   let connProxyEnabled = $state(false);
   let connProxyUrl = $state('');
   let connNoProxy = $state('');
   let connSaving = $state(false);
   let confirmDeleteConnId = $state<string | null>(null);
+
+  // Proxy pool form state
+  let showPoolForm = $state(false);
+  let editingPoolId = $state<string | null>(null);
+  let poolName = $state('');
+  let poolType = $state<'http' | 'vercel' | 'cloudflare' | 'deno' | 'netlify'>('http');
+  let poolUrl = $state('');
+  let poolNoProxy = $state('');
+  let poolStrict = $state(false);
+  let poolSaving = $state(false);
+  let confirmDeletePoolId = $state<string | null>(null);
 
   // Custom node form state
   let showNodeForm = $state(false);
@@ -42,9 +57,14 @@
   async function load() {
     loading = true;
     try {
-      const [pRes, nRes] = await Promise.all([api.listProviders(), api.listNodes()]);
+      const [pRes, nRes, poolRes] = await Promise.all([
+        api.listProviders(),
+        api.listNodes(),
+        api.listProxyPools(true).catch(() => ({ proxyPools: [] }))
+      ]);
       connections = pRes.connections;
       nodes = nRes.nodes;
+      pools = poolRes.proxyPools;
     } catch (e) {
       toasts.error(e instanceof Error ? e.message : 'Failed to load providers');
     } finally {
@@ -62,6 +82,7 @@
     connApiKey = '';
     connPriority = '1';
     connDefaultModel = '';
+    connProxyPoolId = '';
     connProxyEnabled = false;
     connProxyUrl = '';
     connNoProxy = '';
@@ -77,10 +98,107 @@
     connPriority = String(c.priority ?? 1);
     connDefaultModel = c.defaultModel || '';
     const psd = c.providerSpecificData || {};
+    connProxyPoolId = String(psd.proxyPoolId || '');
     connProxyEnabled = Boolean(psd.connectionProxyEnabled);
     connProxyUrl = String(psd.connectionProxyUrl || '');
     connNoProxy = String(psd.connectionNoProxy || '');
     showConnForm = true;
+  }
+
+  async function testConnection(c: ProviderConnection) {
+    if (testingConnId) return;
+    testingConnId = c.id;
+    try {
+      const res = await api.testProvider(c.id);
+      if (res.valid) {
+        toasts.success(`${c.name || c.provider} verified`);
+      } else {
+        toasts.error(res.error || 'Connection test failed');
+      }
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Connection test failed');
+    } finally {
+      testingConnId = null;
+    }
+  }
+
+  function openNewPool() {
+    editingPoolId = null;
+    poolName = '';
+    poolType = 'http';
+    poolUrl = '';
+    poolNoProxy = '';
+    poolStrict = false;
+    showPoolForm = true;
+  }
+
+  function openEditPool(p: import('$lib/types').ProxyPool) {
+    editingPoolId = p.id;
+    poolName = p.name;
+    poolType = (p.type as typeof poolType) || 'http';
+    poolUrl = p.proxyUrl;
+    poolNoProxy = p.noProxy || '';
+    poolStrict = Boolean(p.strictProxy);
+    showPoolForm = true;
+  }
+
+  async function savePool(e: SubmitEvent) {
+    e.preventDefault();
+    if (poolSaving) return;
+    poolSaving = true;
+    try {
+      const payload = {
+        name: poolName.trim(),
+        type: poolType,
+        proxyUrl: poolUrl.trim(),
+        noProxy: poolNoProxy.trim(),
+        strictProxy: poolStrict
+      };
+      if (editingPoolId) {
+        await api.updateProxyPool(editingPoolId, payload);
+        toasts.success('Proxy pool updated');
+      } else {
+        await api.createProxyPool(payload);
+        toasts.success('Proxy pool created');
+      }
+      showPoolForm = false;
+      editingPoolId = null;
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to save proxy pool');
+    } finally {
+      poolSaving = false;
+    }
+  }
+
+  async function removePool(id: string) {
+    try {
+      await api.deleteProxyPool(id);
+      confirmDeletePoolId = null;
+      toasts.success('Proxy pool deleted');
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to delete proxy pool');
+    }
+  }
+
+  async function runPoolTest(p: import('$lib/types').ProxyPool) {
+    if (testingPoolId) return;
+    testingPoolId = p.id;
+    try {
+      const res = await api.testProxyPool(p.id);
+      if (res.ok) {
+        toasts.success(`Proxy "${p.name}" ok (${res.elapsedMs}ms)`);
+      } else {
+        toasts.error(res.error || `Proxy returned HTTP ${res.status}`);
+      }
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Proxy test failed');
+    } finally {
+      testingPoolId = null;
+    }
   }
 
   async function saveConnection(e: SubmitEvent) {
@@ -99,7 +217,8 @@
           defaultModel: connDefaultModel.trim() || null,
           connectionProxyEnabled: connProxyEnabled,
           connectionProxyUrl: connProxyUrl.trim(),
-          connectionNoProxy: connNoProxy.trim()
+          connectionNoProxy: connNoProxy.trim(),
+          providerSpecificData: { proxyPoolId: connProxyPoolId.trim() || '' }
         };
         if (connApiKey.trim()) {
           patch.apiKey = connApiKey.trim();
@@ -115,7 +234,10 @@
           defaultModel: connDefaultModel.trim() || undefined,
           connectionProxyEnabled: connProxyEnabled,
           connectionProxyUrl: connProxyUrl.trim(),
-          connectionNoProxy: connNoProxy.trim()
+          connectionNoProxy: connNoProxy.trim(),
+          providerSpecificData: connProxyPoolId.trim()
+            ? { proxyPoolId: connProxyPoolId.trim() }
+            : {}
         };
         await api.createProvider(payload);
         toasts.success('Connection added');
@@ -251,7 +373,7 @@
           <Icon name="plus" size={14} />
           <span>Add Connection</span>
         </button>
-      {:else}
+      {:else if tab === 'nodes'}
         <button
           type="button"
           onclick={openNewNode}
@@ -259,6 +381,15 @@
         >
           <Icon name="plus" size={14} />
           <span>Add Custom Node</span>
+        </button>
+      {:else}
+        <button
+          type="button"
+          onclick={openNewPool}
+          class="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent-hover"
+        >
+          <Icon name="plus" size={14} />
+          <span>Add Proxy Pool</span>
         </button>
       {/if}
     </div>
@@ -289,6 +420,18 @@
     >
       Custom Nodes
       <span class="ml-1.5 font-mono text-xs text-subtle tabular-nums">{nodes.length}</span>
+    </button>
+    <button
+      type="button"
+      onclick={() => (tab = 'pools')}
+      class="border-b-2 px-3 py-2 text-sm font-medium transition-colors"
+      class:border-accent={tab === 'pools'}
+      class:text-ink={tab === 'pools'}
+      class:border-transparent={tab !== 'pools'}
+      class:text-muted={tab !== 'pools'}
+    >
+      Proxy Pools
+      <span class="ml-1.5 font-mono text-xs text-subtle tabular-nums">{pools.length}</span>
     </button>
   </div>
 
@@ -412,7 +555,25 @@
           </div>
         </div>
 
-        <div class="border-t border-border pt-3">
+        <div class="border-t border-border pt-3 space-y-3">
+          {#if pools.length > 0}
+            <div class="max-w-sm">
+              <label for="conn-proxy-pool" class="mb-1 block text-xs font-medium text-muted">
+                Bind Proxy Pool (optional)
+              </label>
+              <select
+                id="conn-proxy-pool"
+                bind:value={connProxyPoolId}
+                class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
+              >
+                <option value="">None (use direct or global proxy)</option>
+                {#each pools as pool (pool.id)}
+                  <option value={pool.id}>{pool.name} ({pool.type})</option>
+                {/each}
+              </select>
+            </div>
+          {/if}
+
           <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-muted">
             <input type="checkbox" bind:checked={connProxyEnabled} class="rounded border-border" />
             <span>Use per-connection outbound proxy</span>
@@ -585,6 +746,15 @@
                       <div class="inline-flex items-center gap-1">
                         <button
                           type="button"
+                          disabled={testingConnId === conn.id}
+                          onclick={() => testConnection(conn)}
+                          class="inline-flex h-7 items-center gap-1 rounded border border-border px-2 text-[11px] font-medium text-muted hover:border-border-strong hover:text-ink disabled:opacity-50"
+                          title="Test upstream connection"
+                        >
+                          {testingConnId === conn.id ? 'Testing…' : 'Test'}
+                        </button>
+                        <button
+                          type="button"
                           onclick={() => openEditConn(conn)}
                           class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-border-strong hover:text-ink"
                           aria-label={`Edit ${conn.name || conn.provider}`}
@@ -609,7 +779,7 @@
         </div>
       {/if}
     </section>
-  {:else}
+  {:else if tab === 'nodes'}
     <!-- Inline Add / Edit Custom Node Panel -->
     {#if showNodeForm}
       <form
@@ -804,6 +974,167 @@
                           class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-danger hover:text-danger"
                           aria-label={`Delete ${node.name}`}
                         >
+                          <Icon name="trash" size={13} />
+                        </button>
+                      </div>
+                    {/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </section>
+  {:else}
+    <!-- Proxy Pools Tab -->
+    {#if showPoolForm}
+      <form onsubmit={savePool} class="space-y-4 rounded-lg border border-border-strong bg-panel p-4">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-semibold text-ink">
+            {editingPoolId ? 'Edit Proxy Pool' : 'Add Proxy Pool'}
+          </h2>
+          <button type="button" onclick={() => (showPoolForm = false)} class="text-subtle hover:text-ink">
+            <Icon name="x" size={16} />
+          </button>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div>
+            <label for="pool-name" class="mb-1 block text-xs font-medium text-muted">Name</label>
+            <input
+              id="pool-name"
+              type="text"
+              required
+              bind:value={poolName}
+              placeholder="e.g. US Residential Proxy"
+              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
+            />
+          </div>
+          <div>
+            <label for="pool-type" class="mb-1 block text-xs font-medium text-muted">Type</label>
+            <select
+              id="pool-type"
+              bind:value={poolType}
+              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
+            >
+              <option value="http">HTTP / HTTPS / SOCKS</option>
+              <option value="cloudflare">Cloudflare Relay</option>
+              <option value="vercel">Vercel Relay</option>
+              <option value="deno">Deno Relay</option>
+              <option value="netlify">Netlify Relay</option>
+            </select>
+          </div>
+          <div>
+            <label for="pool-url" class="mb-1 block text-xs font-medium text-muted">Proxy / Relay URL</label>
+            <input
+              id="pool-url"
+              type="url"
+              required
+              bind:value={poolUrl}
+              placeholder="http://127.0.0.1:7890"
+              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
+            />
+          </div>
+          <div class="sm:col-span-2">
+            <label for="pool-noproxy" class="mb-1 block text-xs font-medium text-muted">No-Proxy Hosts</label>
+            <input
+              id="pool-noproxy"
+              type="text"
+              bind:value={poolNoProxy}
+              placeholder="localhost,127.0.0.1"
+              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
+            />
+          </div>
+          <div class="flex items-end pb-2">
+            <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-muted">
+              <input type="checkbox" bind:checked={poolStrict} class="rounded border-border" />
+              <span>Strict proxy (never leak direct IP)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="flex justify-end gap-2">
+          <button type="button" onclick={() => (showPoolForm = false)} class="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted hover:text-ink">Cancel</button>
+          <button type="submit" disabled={poolSaving} class="rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50">
+            {poolSaving ? 'Saving…' : editingPoolId ? 'Save Pool' : 'Create Pool'}
+          </button>
+        </div>
+      </form>
+    {/if}
+
+    <section class="overflow-hidden rounded-lg border border-border bg-panel">
+      {#if pools.length === 0}
+        <div class="px-4 py-10 text-center">
+          <p class="text-sm font-medium text-ink">No proxy pools configured</p>
+          <p class="mt-1 text-xs text-muted">
+            Create reusable HTTP/SOCKS or edge relay proxy pools and bind them to provider connections.
+          </p>
+          <button
+            type="button"
+            onclick={openNewPool}
+            class="mt-4 inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
+          >
+            <Icon name="plus" size={14} />
+            <span>Add Proxy Pool</span>
+          </button>
+        </div>
+      {:else}
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead class="border-b border-border bg-elevated/60 text-subtle">
+              <tr>
+                <th class="px-4 py-2.5 font-medium">Pool</th>
+                <th class="px-4 py-2.5 font-medium">Type</th>
+                <th class="px-4 py-2.5 font-medium">URL</th>
+                <th class="px-4 py-2.5 text-right font-medium">Bound</th>
+                <th class="px-4 py-2.5 font-medium">Status</th>
+                <th class="px-4 py-2.5 text-right font-medium">Actions</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-border">
+              {#each pools as pool (pool.id)}
+                <tr class="hover:bg-elevated/40">
+                  <td class="px-4 py-3">
+                    <div class="font-medium text-ink">{pool.name}</div>
+                    {#if pool.strictProxy}
+                      <span class="mt-0.5 inline-block rounded border border-warning/40 px-1.5 py-0.5 text-[10px] text-warning">strict</span>
+                    {/if}
+                  </td>
+                  <td class="px-4 py-3 font-mono text-muted">{pool.type}</td>
+                  <td class="px-4 py-3 font-mono text-muted">{pool.proxyUrl}</td>
+                  <td class="px-4 py-3 text-right font-mono text-muted tabular-nums">{pool.boundConnectionCount ?? 0}</td>
+                  <td class="px-4 py-3">
+                    <span
+                      class="rounded-full border px-2 py-0.5 text-[11px] font-medium"
+                      class:border-success={pool.isActive}
+                      class:text-success={pool.isActive}
+                      class:border-border={!pool.isActive}
+                      class:text-subtle={!pool.isActive}
+                    >
+                      {pool.testStatus || (pool.isActive ? 'active' : 'disabled')}
+                    </span>
+                  </td>
+                  <td class="px-4 py-3 text-right">
+                    {#if confirmDeletePoolId === pool.id}
+                      <div class="inline-flex items-center gap-1.5">
+                        <button type="button" onclick={() => removePool(pool.id)} class="rounded bg-danger px-2 py-1 text-[11px] font-medium text-white">Delete</button>
+                        <button type="button" onclick={() => (confirmDeletePoolId = null)} class="rounded border border-border px-2 py-1 text-[11px] text-muted">Cancel</button>
+                      </div>
+                    {:else}
+                      <div class="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={testingPoolId === pool.id}
+                          onclick={() => runPoolTest(pool)}
+                          class="inline-flex h-7 items-center rounded border border-border px-2 text-[11px] font-medium text-muted hover:text-ink disabled:opacity-50"
+                        >
+                          {testingPoolId === pool.id ? 'Testing…' : 'Test'}
+                        </button>
+                        <button type="button" onclick={() => openEditPool(pool)} class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:text-ink" aria-label={`Edit ${pool.name}`}>
+                          <Icon name="edit" size={13} />
+                        </button>
+                        <button type="button" onclick={() => (confirmDeletePoolId = pool.id)} class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-danger hover:text-danger" aria-label={`Delete ${pool.name}`}>
                           <Icon name="trash" size={13} />
                         </button>
                       </div>

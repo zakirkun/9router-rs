@@ -16,7 +16,16 @@
   let comboStickyRoundRobinLimit = $state(3);
   let customPromptEnabled = $state(false);
   let customPrompt = $state('');
+  let outboundProxyEnabled = $state(false);
+  let outboundProxyUrl = $state('');
+  let outboundNoProxy = $state('');
+  let enableObservability = $state(false);
+  let testingProxy = $state(false);
   let hasPassword = $state(false);
+
+  // Database export/import state
+  let dbPassword = $state('');
+  let dbBusy = $state(false);
 
   // Password change state
   let currentPassword = $state('');
@@ -37,6 +46,10 @@
       comboStickyRoundRobinLimit = Number(s.comboStickyRoundRobinLimit ?? 3);
       customPromptEnabled = Boolean(s.customPromptEnabled);
       customPrompt = String(s.customPrompt || '');
+      outboundProxyEnabled = Boolean(s.outboundProxyEnabled);
+      outboundProxyUrl = String(s.outboundProxyUrl || '');
+      outboundNoProxy = String(s.outboundNoProxy || '');
+      enableObservability = Boolean(s.enableObservability);
       hasPassword = Boolean(s.hasPassword);
     } catch (e) {
       toasts.error(e instanceof Error ? e.message : 'Failed to load settings');
@@ -61,13 +74,73 @@
         comboStrategy,
         comboStickyRoundRobinLimit: Math.max(1, Number(comboStickyRoundRobinLimit) || 3),
         customPromptEnabled,
-        customPrompt
+        customPrompt,
+        outboundProxyEnabled,
+        outboundProxyUrl: outboundProxyUrl.trim(),
+        outboundNoProxy: outboundNoProxy.trim(),
+        enableObservability
       });
       toasts.success('Settings saved');
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to save settings');
     } finally {
       saving = false;
+    }
+  }
+
+  async function runOutboundProxyTest() {
+    if (testingProxy || !outboundProxyUrl.trim()) return;
+    testingProxy = true;
+    try {
+      const res = await api.testOutboundProxy(outboundProxyUrl.trim());
+      if (res.ok) {
+        toasts.success(`Proxy reachable (HTTP ${res.status}, ${res.elapsedMs ?? 0}ms)`);
+      } else {
+        toasts.error(res.error || `Proxy failed (HTTP ${res.status})`);
+      }
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Proxy test failed');
+    } finally {
+      testingProxy = false;
+    }
+  }
+
+  async function handleExportDb() {
+    if (dbBusy) return;
+    dbBusy = true;
+    try {
+      const data = await api.exportDatabase(dbPassword);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `9router-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toasts.success('Database exported');
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Database export failed');
+    } finally {
+      dbBusy = false;
+    }
+  }
+
+  async function handleImportDbFile(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    dbBusy = true;
+    try {
+      const text = await file.text();
+      const payload = JSON.parse(text) as Record<string, unknown>;
+      await api.importDatabase(dbPassword, payload);
+      toasts.success('Database restored successfully');
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Database import failed');
+    } finally {
+      input.value = '';
+      dbBusy = false;
     }
   }
 
@@ -214,6 +287,70 @@
         </div>
       </section>
 
+      <!-- Global Outbound Proxy & Observability -->
+      <section class="rounded-lg border border-border bg-panel p-5 space-y-4">
+        <div class="flex items-center justify-between">
+          <div>
+            <h2 class="text-sm font-semibold text-ink">Global Outbound Proxy</h2>
+            <p class="mt-0.5 text-xs text-muted">
+              Route upstream provider requests through a global HTTP/HTTPS/SOCKS proxy (compatible with existing 9router SQLite settings).
+            </p>
+          </div>
+          <input
+            type="checkbox"
+            bind:checked={outboundProxyEnabled}
+            aria-label="Enable global outbound proxy"
+            class="h-4 w-4 rounded"
+          />
+        </div>
+        {#if outboundProxyEnabled}
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label for="global-proxy-url" class="mb-1 block text-xs font-medium text-muted">Proxy URL</label>
+              <div class="flex gap-2">
+                <input
+                  id="global-proxy-url"
+                  type="url"
+                  bind:value={outboundProxyUrl}
+                  placeholder="http://127.0.0.1:7890"
+                  class="flex-1 rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-xs text-ink"
+                />
+                <button
+                  type="button"
+                  disabled={testingProxy || !outboundProxyUrl.trim()}
+                  onclick={runOutboundProxyTest}
+                  class="rounded-md border border-border bg-elevated px-3 py-2 text-xs font-medium text-ink hover:border-border-strong disabled:opacity-50"
+                >
+                  {testingProxy ? 'Testing…' : 'Test'}
+                </button>
+              </div>
+            </div>
+            <div>
+              <label for="global-no-proxy" class="mb-1 block text-xs font-medium text-muted">No-Proxy Hosts</label>
+              <input
+                id="global-no-proxy"
+                type="text"
+                bind:value={outboundNoProxy}
+                placeholder="localhost,127.0.0.1"
+                class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-xs text-ink"
+              />
+            </div>
+          </div>
+        {/if}
+
+        <div class="border-t border-border pt-3">
+          <label class="flex cursor-pointer items-start justify-between gap-4">
+            <div>
+              <div class="text-sm font-medium text-ink">Store request metadata details</div>
+              <div class="text-xs text-muted">
+                Record request latency and provider metadata in the SQLite <code class="font-mono">requestDetails</code> table.
+              </div>
+            </div>
+            <input type="checkbox" bind:checked={enableObservability} class="mt-1 h-4 w-4 rounded" />
+          </label>
+        </div>
+      </section>
+
       <!-- Custom System Prompt -->
       <section class="rounded-lg border border-border bg-panel p-5">
         <div class="flex items-center justify-between">
@@ -323,5 +460,45 @@
         </button>
       </div>
     </form>
+
+    <!-- Database Backup & Restore -->
+    <section class="rounded-lg border border-border bg-panel p-5">
+      <h2 class="text-sm font-semibold text-ink">Database Backup & Migration</h2>
+      <p class="mt-0.5 text-xs text-muted">
+        Export or restore a JSON snapshot compatible with both JS 9router and Rust ninerouter SQLite databases.
+      </p>
+      <div class="mt-4 flex flex-wrap items-end gap-3">
+        <div class="min-w-56 flex-1">
+          <label for="db-password" class="mb-1 block text-xs font-medium text-muted">
+            Dashboard Password (required for export/import)
+          </label>
+          <input
+            id="db-password"
+            type="password"
+            bind:value={dbPassword}
+            placeholder={hasPassword ? 'Enter dashboard password' : 'Default: 123456'}
+            class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
+          />
+        </div>
+        <button
+          type="button"
+          disabled={dbBusy}
+          onclick={handleExportDb}
+          class="rounded-md border border-border-strong bg-elevated px-3.5 py-2 text-xs font-medium text-ink hover:bg-border disabled:opacity-50"
+        >
+          Export JSON
+        </button>
+        <label class="inline-flex cursor-pointer items-center rounded-md bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accent-hover">
+          <span>Import JSON</span>
+          <input
+            type="file"
+            accept="application/json,.json"
+            disabled={dbBusy}
+            onchange={handleImportDbFile}
+            class="sr-only"
+          />
+        </label>
+      </div>
+    </section>
   {/if}
 </div>

@@ -2,11 +2,15 @@ import type {
   ApiKeyItem,
   AuthStatus,
   Combo,
+  CustomModelEntry,
   GatewaySettings,
   ModelCatalogItem,
   ProviderConnection,
   ProviderNode,
+  ProxyPool,
+  RequestDetailRow,
   UsageRecord,
+  UsageStats,
   VersionInfo
 } from './types';
 
@@ -97,6 +101,52 @@ export const api = {
     request<{ message: string }>(`/api/providers/${encodeURIComponent(id)}`, {
       method: 'DELETE'
     }),
+  testProvider: (id: string) =>
+    request<{ valid: boolean; error?: string | null; refreshed?: boolean }>(
+      `/api/providers/${encodeURIComponent(id)}/test`,
+      { method: 'POST' }
+    ),
+
+  // Proxy pools & outbound proxy testing
+  listProxyPools: (includeUsage = true) =>
+    request<{ proxyPools: ProxyPool[] }>(
+      `/api/proxy-pools${includeUsage ? '?includeUsage=true' : ''}`
+    ),
+  createProxyPool: (payload: Record<string, unknown>) =>
+    request<{ proxyPool: ProxyPool }>('/api/proxy-pools', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  updateProxyPool: (id: string, payload: Record<string, unknown>) =>
+    request<{ proxyPool: ProxyPool }>(`/api/proxy-pools/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    }),
+  deleteProxyPool: (id: string) =>
+    request<{ success: boolean }>(`/api/proxy-pools/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    }),
+  testProxyPool: (id: string) =>
+    request<{ ok: boolean; status: number; error?: string | null; elapsedMs: number }>(
+      `/api/proxy-pools/${encodeURIComponent(id)}/test`,
+      { method: 'POST' }
+    ),
+  testOutboundProxy: (proxyUrl: string) =>
+    request<{ ok: boolean; status: number; error?: string; elapsedMs?: number }>(
+      '/api/settings/proxy-test',
+      { method: 'POST', body: JSON.stringify({ proxyUrl }) }
+    ),
+
+  // Database export / import
+  exportDatabase: (password: string) =>
+    request<Record<string, unknown>>('/api/settings/database', {
+      headers: { 'x-9r-password': password }
+    }),
+  importDatabase: (password: string, payload: Record<string, unknown>) =>
+    request<{ success: boolean }>('/api/settings/database', {
+      method: 'POST',
+      body: JSON.stringify({ password, ...payload })
+    }),
 
   // Custom provider nodes
   listNodes: () => request<{ nodes: ProviderNode[] }>('/api/provider-nodes'),
@@ -161,10 +211,39 @@ export const api = {
     request<{ success: boolean }>(`/api/models/alias?alias=${encodeURIComponent(alias)}`, {
       method: 'DELETE'
     }),
+  listCustomModels: () => request<{ models: CustomModelEntry[] }>('/api/models/custom'),
+  addCustomModel: (payload: CustomModelEntry) =>
+    request<{ success: boolean; added: CustomModelEntry }>('/api/models/custom', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  deleteCustomModel: (providerAlias: string, id: string, type = 'llm') =>
+    request<{ success: boolean }>(
+      `/api/models/custom?providerAlias=${encodeURIComponent(providerAlias)}&id=${encodeURIComponent(id)}&type=${encodeURIComponent(type)}`,
+      { method: 'DELETE' }
+    ),
+  getDisabledModels: () => request<{ disabled: Record<string, string[]> }>('/api/models/disabled'),
+  disableModels: (providerAlias: string, ids: string[]) =>
+    request<{ success: boolean }>('/api/models/disabled', {
+      method: 'POST',
+      body: JSON.stringify({ providerAlias, ids })
+    }),
+  enableModels: (providerAlias: string, id?: string) =>
+    request<{ success: boolean }>(
+      `/api/models/disabled?providerAlias=${encodeURIComponent(providerAlias)}${id ? `&id=${encodeURIComponent(id)}` : ''}`,
+      { method: 'DELETE' }
+    ),
 
-  // Usage
+  // Usage & observability
   usageHistory: (limit = 150) =>
-    request<{ history: UsageRecord[] }>(`/api/usage/history?limit=${limit}`)
+    request<{ history: UsageRecord[] }>(`/api/usage/history?limit=${limit}`),
+  usageStats: (period = '7d') =>
+    request<UsageStats>(`/api/usage/stats?period=${encodeURIComponent(period)}`),
+  usageRequestDetails: (page = 1, pageSize = 25) =>
+    request<{
+      details: RequestDetailRow[];
+      pagination: { page: number; pageSize: number; totalItems: number; totalPages: number; hasNext: boolean; hasPrev: boolean };
+    }>(`/api/usage/request-details?page=${page}&pageSize=${pageSize}`)
 };
 
 export function formatNumber(n: number): string {

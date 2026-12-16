@@ -134,13 +134,66 @@ export interface GatewaySettings {
   ccFilterNaming?: boolean;
   fallbackStrategy?: 'fill-first' | 'round-robin' | string;
   stickyRoundRobinLimit?: number;
-  comboStrategy?: 'priority' | 'round-robin' | string;
+  comboStrategy?: 'fallback' | 'priority' | 'round-robin' | string;
   comboStickyRoundRobinLimit?: number;
   customPromptEnabled?: boolean;
   customPrompt?: string;
+  outboundProxyEnabled?: boolean;
+  outboundProxyUrl?: string;
+  outboundNoProxy?: string;
+  enableObservability?: boolean;
+  observabilityMaxRecords?: number;
   hasPassword?: boolean;
   enableRequestLogs?: boolean;
   enableTranslator?: boolean;
   oidcConfigured?: boolean;
   [key: string]: unknown;
+}
+
+export interface ProxyPool {
+  id: string;
+  name: string;
+  proxyUrl: string;
+  noProxy?: string;
+  type: 'http' | 'vercel' | 'cloudflare' | 'deno' | 'netlify' | string;
+  isActive: boolean;
+  strictProxy?: boolean;
+  testStatus?: string | null;
+  lastTestedAt?: string | null;
+  lastError?: string | null;
+  boundConnectionCount?: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CustomModelEntry {
+  providerAlias: string;
+  id: string;
+  type?: string;
+  name?: string;
+  upstreamModelId?: string;
+}
+
+export interface UsageStats {
+  period: string;
+  totalRequests: number;
+  totalRequestsLifetime: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalCachedTokens: number;
+  totalTokens: number;
+  totalCost: number;
+  byProvider: Record<
+    string,
+    { requests: number; promptTokens: number; completionTokens: number; cachedTokens: number; cost: number }
+  >;
+}
+
+export interface RequestDetailRow {
+  id: string;
+  timestamp: string;
+  provider?: string | null;
+  model?: string | null;
+  connectionId?: string | null;
+  status?: string | null;
 }
