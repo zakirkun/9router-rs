@@ -1,0 +1,33 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "claude",
+  "model": "claude-sonnet-4-20250514",
+  "provider": "anthropic",
+  "stream": false,
+  "credentials": {
+    "apiKey": "sk-ant-api-test"
+  },
+  "body": {
+    "model": "x",
+    "max_tokens": 4096,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          { "type": "text", "text": "Analyze these attachments." },
+          { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,/9j/4AAQ" } },
+          { "type": "image_url", "image_url": { "url": "https://example.com/chart.png" } },
+          {
+            "type": "image",
+            "source": { "type": "base64", "media_type": "image/webp", "data": "UklGRg==" }
+          },
+          {
+            "type": "file",
+            "file": { "file_data": "data:application/pdf;base64,JVBERi0xLjQ=" }
+          }
+        ]
+      }
+    ]
+  }
+}

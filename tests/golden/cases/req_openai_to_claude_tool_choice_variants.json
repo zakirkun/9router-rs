@@ -1,0 +1,60 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "claude",
+  "model": "claude-sonnet-4-20250514",
+  "provider": "anthropic",
+  "stream": true,
+  "credentials": {
+    "apiKey": "sk-ant-api-test"
+  },
+  "body": {
+    "model": "x",
+    "max_tokens": 1024,
+    "stop": ["END"],
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "answer",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "ok": { "type": "boolean" }
+          },
+          "required": ["ok"]
+        }
+      }
+    },
+    "tools": [
+      {
+        "type": "web_search_20250305",
+        "name": "web_search"
+      },
+      {
+        "function": {
+          "name": "search",
+          "description": "Search docs",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "q": { "type": "string" }
+            },
+            "required": ["q"]
+          }
+        }
+      }
+    ],
+    "tool_choice": {
+      "type": "function",
+      "function": {
+        "name": "search"
+      }
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": "Find info"
+      }
+    ]
+  }
+}

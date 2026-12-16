@@ -1,0 +1,67 @@
+{
+  "kind": "request",
+  "source": "openai-responses",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "gpt-4o",
+    "instructions": "Use tools carefully.",
+    "input": [
+      {
+        "role": "user",
+        "content": [
+          { "type": "input_text", "text": "Check weather in Hanoi and Tokyo" }
+        ]
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "get_weather",
+        "arguments": "{\"city\":\"Hanoi\"}"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_2",
+        "name": "get_weather",
+        "arguments": { "city": "Tokyo" }
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "30C sunny"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_2",
+        "output": { "temp": 22, "sky": "clear" }
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          { "type": "output_text", "text": "Hanoi is 30C and Tokyo is 22C." }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Fetch weather",
+        "parameters": { "type": "object" },
+        "strict": true
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "already_chat",
+          "description": "Already chat shape",
+          "parameters": { "type": "object", "properties": {} }
+        }
+      },
+      { "type": "request_user_input" }
+    ]
+  }
+}

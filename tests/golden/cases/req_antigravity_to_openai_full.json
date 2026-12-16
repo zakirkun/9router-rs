@@ -1,0 +1,76 @@
+{
+  "kind": "request",
+  "source": "antigravity",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "userAgent": "antigravity",
+    "request": {
+      "sessionId": "-12345678",
+      "systemInstruction": {
+        "parts": [{ "text": "Be concise." }]
+      },
+      "generationConfig": {
+        "maxOutputTokens": 1000,
+        "temperature": 0.4,
+        "topP": 0.9,
+        "topK": 20,
+        "thinkingConfig": {
+          "thinkingBudget": 10000
+        }
+      },
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            { "text": "Check these:" },
+            { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } },
+            { "inlineData": { "mimeType": "text/markdown; charset=utf-8", "data": "IyBIxrDhu5tuZyBk4bqrbgo=" } },
+            { "inlineData": { "mimeType": "text/plain; charset=iso-8859-1", "data": "Q2Fm6Q==" } }
+          ]
+        },
+        {
+          "role": "model",
+          "parts": [
+            { "thought": true, "text": "Analyzing inputs..." },
+            { "thoughtSignature": "sig-abc", "text": "Let me look it up." },
+            { "functionCall": { "id": "ag_call_1", "name": "lookup", "args": { "key": "x" } } }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": [
+            { "functionResponse": { "id": "ag_call_1", "name": "lookup", "response": { "result": { "found": true } } } }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "name": "lookup",
+              "description": "Lookup key",
+              "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                  "key": {
+                    "type": "STRING",
+                    "enum": ["x", "y"],
+                    "enumDescriptions": ["first", "second"]
+                  },
+                  "tags": {
+                    "type": "ARRAY",
+                    "items": { "type": "STRING" }
+                  }
+                },
+                "required": ["key"]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "deepseek-v4-flash",
+  "provider": "openai-compatible-chat-custom",
+  "stream": true,
+  "body": {
+    "model": "deepseek-v4-flash",
+    "max_tokens": 131072,
+    "thinking": { "type": "enabled", "budget_tokens": 2048 },
+    "messages": [
+      { "role": "user", "content": "Explain mergesort." }
+    ]
+  }
+}

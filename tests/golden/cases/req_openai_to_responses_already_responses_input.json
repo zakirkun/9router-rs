@@ -1,0 +1,16 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai-responses",
+  "model": "gpt-5",
+  "provider": "codex",
+  "stream": true,
+  "body": {
+    "model": "old-model",
+    "stream": false,
+    "max_tokens": 300,
+    "input": [
+      { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Already responses" }] }
+    ]
+  }
+}

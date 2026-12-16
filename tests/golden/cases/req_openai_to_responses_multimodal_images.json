@@ -1,0 +1,29 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai-responses",
+  "model": "gpt-5",
+  "provider": "codex",
+  "stream": true,
+  "body": {
+    "model": "gpt-5",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          { "type": "text", "text": "Inspect images" },
+          { "type": "image_url", "image_url": { "url": "https://example.com/1.png", "detail": "low" } },
+          { "type": "image_url", "image_url": "data:image/png;base64,AAAA" },
+          { "type": "input_image", "image_url": "https://example.com/2.png", "detail": "high" },
+          { "type": "custom_block", "foo": "bar" }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          { "type": "text", "text": "Looks good." }
+        ]
+      }
+    ]
+  }
+}

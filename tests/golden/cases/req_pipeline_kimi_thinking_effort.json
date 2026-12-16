@@ -1,0 +1,14 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "kimi-k2.7-code(xhigh)",
+  "provider": "kimi-coding",
+  "stream": true,
+  "body": {
+    "model": "kimi-k2.7-code(xhigh)",
+    "messages": [
+      { "role": "user", "content": "Refactor this module." }
+    ]
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "body": {
+    "model": "gpt-5",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Inspect images"
+          },
+          {
+            "type": "input_image",
+            "image_url": "https://example.com/1.png",
+            "detail": "low"
+          },
+          {
+            "type": "input_image",
+            "image_url": "data:image/png;base64,AAAA",
+            "detail": "auto"
+          },
+          {
+            "type": "input_image",
+            "image_url": "https://example.com/2.png",
+            "detail": "high"
+          },
+          {
+            "type": "input_text",
+            "text": "{\"type\":\"custom_block\",\"foo\":\"bar\"}"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Looks good."
+          }
+        ]
+      }
+    ],
+    "stream": true,
+    "store": false,
+    "instructions": ""
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

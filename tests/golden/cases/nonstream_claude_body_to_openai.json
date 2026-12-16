@@ -1,0 +1,22 @@
+{
+  "kind": "nonstream",
+  "source": "openai",
+  "target": "claude",
+  "body": {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-4",
+    "content": [
+      {
+        "type": "text",
+        "text": "Hi"
+      }
+    ],
+    "stop_reason": "end_turn",
+    "usage": {
+      "input_tokens": 3,
+      "output_tokens": 1
+    }
+  }
+}

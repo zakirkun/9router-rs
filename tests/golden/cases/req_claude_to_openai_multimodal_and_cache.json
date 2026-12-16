@@ -1,0 +1,64 @@
+{
+  "kind": "request",
+  "source": "claude",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "x",
+    "max_tokens": 2048,
+    "temperature": 0.5,
+    "stop_sequences": ["STOP"],
+    "system": [
+      { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1;\nSystem line 1." },
+      { "type": "text", "text": "System line 2.", "cache_control": { "type": "ephemeral", "ttl": "1h" } }
+    ],
+    "tools": [
+      {
+        "name": "lookup",
+        "description": "Lookup item",
+        "input_schema": { "type": "object", "properties": { "id": { "type": "string" } } }
+      },
+      {
+        "name": "snap",
+        "description": "Capture screen",
+        "input_schema": { "type": "object", "properties": {} }
+      }
+    ],
+    "tool_choice": {
+      "type": "tool",
+      "name": "lookup"
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          { "type": "text", "text": "Check this photo" },
+          { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" } }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          { "type": "text", "text": "Running both tools." },
+          { "type": "tool_use", "id": "toolu_1", "name": "lookup", "input": { "id": "42" } },
+          { "type": "tool_use", "id": "toolu_2", "name": "snap", "input": {} }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": [
+              { "type": "text", "text": "Found item" },
+              { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "BBBB" } }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

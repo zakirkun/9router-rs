@@ -1,0 +1,58 @@
+{
+  "kind": "request",
+  "source": "gemini",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "systemInstruction": {
+      "parts": [{ "text": "Part 1. " }, { "text": "Part 2." }]
+    },
+    "generationConfig": {
+      "maxOutputTokens": 500,
+      "temperature": 0.3,
+      "topP": 0.85
+    },
+    "contents": [
+      {
+        "role": "user",
+        "parts": [
+          { "text": "Look at this:" },
+          { "inlineData": { "mimeType": "image/jpeg", "data": "/9j/4AAQ" } }
+        ]
+      },
+      {
+        "role": "model",
+        "parts": [
+          { "text": "Calling tools." },
+          { "functionCall": { "id": "fc_1", "name": "read_file", "args": { "path": "a.rs" } } },
+          { "functionCall": { "name": "list_dir", "args": {} } }
+        ]
+      },
+      {
+        "role": "user",
+        "parts": [
+          { "functionResponse": { "id": "fc_1", "name": "read_file", "response": { "result": "fn main() {}" } } },
+          { "functionResponse": { "name": "list_dir", "response": { "entries": ["a.rs"] } } },
+          { "text": "Now explain." }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "functionDeclarations": [
+          {
+            "name": "read_file",
+            "description": "Read a file",
+            "parameters": {
+              "type": "object",
+              "properties": { "path": { "type": "string" } },
+              "required": ["path"]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

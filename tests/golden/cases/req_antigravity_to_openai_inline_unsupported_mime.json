@@ -1,0 +1,22 @@
+{
+  "kind": "request",
+  "source": "antigravity",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "userAgent": "antigravity",
+    "request": {
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            { "text": "Read:" },
+            { "inlineData": { "mimeType": "application/octet-stream", "data": "AAEC" } }
+          ]
+        }
+      ]
+    }
+  }
+}

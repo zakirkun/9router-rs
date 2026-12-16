@@ -1,0 +1,49 @@
+{
+  "kind": "response",
+  "source": "openai",
+  "target": "ollama",
+  "model": "qwen3:8b",
+  "provider": "ollama",
+  "chunks": [
+    {
+      "model": "qwen3:8b",
+      "message": { "role": "assistant", "content": "" },
+      "done": false
+    },
+    {
+      "model": "qwen3:8b",
+      "message": { "role": "assistant", "thinking": "Step 1", "content": "" },
+      "done": false
+    },
+    {
+      "model": "qwen3:8b",
+      "message": { "role": "assistant", "content": "Checking..." },
+      "done": false
+    },
+    {
+      "model": "qwen3:8b",
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_explicit_0",
+            "function": { "index": 0, "name": "lookup", "arguments": { "q": "rust" } }
+          },
+          {
+            "function": { "name": "ping", "arguments": "{\"host\":\"8.8.8.8\"}" }
+          }
+        ]
+      },
+      "done": false
+    },
+    {
+      "model": "qwen3:8b",
+      "done": true,
+      "done_reason": "stop",
+      "prompt_eval_count": 42,
+      "eval_count": 18,
+      "prompt_eval_cached_count": 10
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "body": {
+    "model": "claude-sonnet-4-20250514",
+    "max_tokens": 32000,
+    "stream": true,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Find info"
+          }
+        ]
+      }
+    ],
+    "system": [
+      {
+        "type": "text",
+        "text": "You are Claude Code, Anthropic's official CLI for Claude."
+      },
+      {
+        "type": "text",
+        "text": "You must respond with valid JSON that strictly follows this JSON schema:\n```json\n{\n  \"type\": \"object\",\n  \"properties\": {\n    \"ok\": {\n      \"type\": \"boolean\"\n    }\n  },\n  \"required\": [\n    \"ok\"\n  ]\n}\n```\nRespond ONLY with the JSON object, no other text.",
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ],
+    "tools": [
+      {
+        "name": "search",
+        "description": "Search docs",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "q": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ]
+        },
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ],
+    "tool_choice": {
+      "type": "tool",
+      "name": "search"
+    }
+  },
+  "toolNameMap": {
+    "search": "search"
+  },
+  "customToolNames": []
+}

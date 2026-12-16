@@ -1,0 +1,55 @@
+{
+  "body": {
+    "model": "gpt-4o",
+    "messages": [
+      {
+        "role": "system",
+        "content": "Direct string system instruction"
+      },
+      {
+        "role": "user",
+        "content": "Check status"
+      },
+      {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "cli_1",
+            "type": "function",
+            "function": {
+              "name": "status",
+              "arguments": "{\"verbose\":true}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "cli_1",
+        "content": "\"ok\""
+      }
+    ],
+    "stream": false,
+    "max_tokens": 32000,
+    "temperature": 0.2,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "status",
+          "description": "",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "verbose": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

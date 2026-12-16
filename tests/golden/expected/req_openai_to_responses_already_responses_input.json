@@ -1,0 +1,21 @@
+{
+  "body": {
+    "model": "gpt-5",
+    "stream": true,
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Already responses"
+          }
+        ]
+      }
+    ],
+    "max_output_tokens": 300
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

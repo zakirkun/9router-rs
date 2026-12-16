@@ -1,0 +1,17 @@
+{
+  "body": {
+    "model": "meituan/longcat-2.0:free(auto)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Reason step by step."
+      }
+    ],
+    "reasoning": {
+      "enabled": true,
+      "effort": "medium"
+    }
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

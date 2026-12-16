@@ -1,0 +1,277 @@
+{
+  "body": {
+    "model": "claude-sonnet-4-20250514",
+    "max_tokens": 32000,
+    "stream": true,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hello world, please check the documentation for Rust."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "call_1",
+            "name": "Read",
+            "input": {
+              "file_path": "a.rs"
+            }
+          },
+          {
+            "type": "tool_use",
+            "id": "call_2",
+            "name": "fetch_docs_ide",
+            "input": {
+              "topic": "tokio"
+            },
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "call_1",
+            "content": "fn main() {}",
+            "is_error": false
+          },
+          {
+            "type": "tool_result",
+            "tool_use_id": "call_2",
+            "content": "Tokio async runtime.",
+            "is_error": false,
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ]
+      }
+    ],
+    "system": [
+      {
+        "type": "text",
+        "text": "x-anthropic-billing-header: cc_version=2.1.337.699; cc_entrypoint=cli; cch=00000;"
+      },
+      {
+        "type": "text",
+        "text": "You are Claude Code, Anthropic's official CLI for Claude."
+      },
+      {
+        "type": "text",
+        "text": "Help with coding.",
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ],
+    "tools": [
+      {
+        "name": "Read",
+        "description": "Read a file",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "file_path": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      {
+        "name": "fetch_docs_ide",
+        "description": "Fetch docs",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "topic": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      {
+        "type": "web_search_20250305",
+        "name": "web_search",
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      },
+      {
+        "name": "Task",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "TaskOutput",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "TaskStop",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "TaskCreate",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "TaskGet",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "TaskUpdate",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "TaskList",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Bash",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Glob",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Grep",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Edit",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Write",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "NotebookEdit",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "WebFetch",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "WebSearch",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "AskUserQuestion",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Skill",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "EnterPlanMode",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "ExitPlanMode",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      }
+    ],
+    "tool_choice": {
+      "type": "tool",
+      "name": "fetch_docs_ide"
+    },
+    "metadata": {
+      "user_id": "{\"device_id\":\"78cf0e3852283b8ba0c0ecb8aec341500f4f9dc7733aa7aa8740412a6f7b066d\",\"account_uuid\":\"bd809746-3ff2-4362-9ff9-072a54980a05\",\"session_id\":\"11111111-1111-4111-8111-111111111111\"}"
+    }
+  },
+  "toolNameMap": {
+    "fetch_docs_ide": "fetch_docs"
+  },
+  "customToolNames": []
+}

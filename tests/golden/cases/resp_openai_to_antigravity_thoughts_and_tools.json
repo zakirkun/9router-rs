@@ -1,0 +1,79 @@
+{
+  "kind": "response",
+  "source": "antigravity",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "toolNameMap": {
+    "bash_ide": "bash"
+  },
+  "chunks": [
+    {
+      "id": "chatcmpl-ag-1",
+      "model": "gpt-4o",
+      "choices": [{ "index": 0, "delta": { "role": "assistant" }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-ag-1",
+      "model": "gpt-4o",
+      "choices": [{ "index": 0, "delta": { "reasoning_content": "First think. " }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-ag-1",
+      "model": "gpt-4o",
+      "choices": [{ "index": 0, "delta": { "reasoning": "Second alias." }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-ag-1",
+      "model": "gpt-4o",
+      "choices": [{ "index": 0, "delta": { "content": "Running command." }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-ag-1",
+      "model": "gpt-4o",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              { "index": 0, "id": "call_a1", "function": { "name": "bash_", "arguments": "{\"cmd\":" } }
+            ]
+          },
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "chatcmpl-ag-1",
+      "model": "gpt-4o",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              { "index": 0, "function": { "name": "ide", "arguments": "\"ls -la\"}" } }
+            ]
+          },
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "chatcmpl-ag-1",
+      "model": "gpt-4o",
+      "choices": [],
+      "usage": {
+        "prompt_tokens": 50,
+        "completion_tokens": 20,
+        "total_tokens": 70,
+        "prompt_tokens_details": { "cached_tokens": 10 },
+        "completion_tokens_details": { "reasoning_tokens": 7 }
+      }
+    },
+    {
+      "id": "chatcmpl-ag-1",
+      "model": "gpt-4o",
+      "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+    }
+  ]
+}

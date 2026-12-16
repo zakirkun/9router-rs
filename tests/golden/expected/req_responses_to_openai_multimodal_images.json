@@ -1,0 +1,41 @@
+{
+  "body": {
+    "model": "gpt-4o",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Compare these two images:"
+          },
+          {
+            "type": "image_url",
+            "image_url": {
+              "url": "https://example.com/a.png",
+              "detail": "high"
+            }
+          },
+          {
+            "type": "image_url",
+            "image_url": {
+              "url": "file-abc123",
+              "detail": "auto"
+            }
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "The first is a cat."
+          }
+        ]
+      }
+    ]
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

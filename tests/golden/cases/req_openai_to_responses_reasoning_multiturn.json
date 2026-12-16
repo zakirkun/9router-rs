@@ -1,0 +1,31 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai-responses",
+  "model": "grok-4.5",
+  "provider": "grok-cli",
+  "stream": true,
+  "body": {
+    "model": "grok-4.5",
+    "messages": [
+      { "role": "user", "content": "hi" },
+      {
+        "role": "assistant",
+        "content": "hello",
+        "reasoning_content": "thinking hard about greeting",
+        "encrypted_content": "enc_blob_turn1"
+      },
+      { "role": "user", "content": "next" },
+      {
+        "role": "assistant",
+        "content": "ok",
+        "reasoning_encrypted_content": "alt_enc",
+        "reasoning_details": [
+          { "text": "detail one" },
+          { "content": "detail two" }
+        ]
+      },
+      { "role": "user", "content": "final" }
+    ]
+  }
+}

@@ -1,0 +1,90 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "claude",
+  "model": "claude-sonnet-4-20250514",
+  "provider": "anthropic",
+  "stream": true,
+  "credentials": {
+    "apiKey": "sk-ant-api-test"
+  },
+  "body": {
+    "model": "x",
+    "max_tokens": 500,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get weather",
+          "parameters": {
+            "type": "object",
+            "properties": { "city": { "type": "string" } }
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "screenshot",
+          "description": "Take screenshot",
+          "parameters": {
+            "type": "object",
+            "properties": { "url": { "type": "string" } }
+          }
+        }
+      }
+    ],
+    "tool_choice": "required",
+    "messages": [
+      {
+        "role": "system",
+        "content": [
+          { "type": "text", "text": "x-anthropic-billing-header: cc_version=1.0;\nYou are helpful." },
+          { "type": "text", "text": "Always cite sources." }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "Check Paris"
+      },
+      {
+        "role": "user",
+        "content": "and capture homepage."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          { "type": "thinking", "thinking": "Need two tools.", "cache_control": { "type": "ephemeral" } },
+          { "type": "text", "text": "Calling tools." }
+        ],
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "get_weather", "arguments": "{\"city\":\"Paris\"}" }
+          },
+          {
+            "id": "call_2",
+            "type": "function",
+            "function": { "name": "screenshot", "arguments": "{\"url\":\"https://example.com\"}" }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "is_error": true,
+        "content": "Timeout"
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_2",
+        "content": [
+          { "type": "text", "text": "Captured" },
+          { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }
+        ]
+      }
+    ]
+  }
+}

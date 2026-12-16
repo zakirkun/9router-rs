@@ -1,0 +1,17 @@
+{
+  "body": {
+    "model": "glm-5.3(none)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Compute 2+2."
+      }
+    ],
+    "thinking": {
+      "type": "enabled"
+    },
+    "reasoning_effort": "low"
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

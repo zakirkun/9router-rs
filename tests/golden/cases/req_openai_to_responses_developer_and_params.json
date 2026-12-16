@@ -1,0 +1,28 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai-responses",
+  "model": "gpt-5",
+  "provider": "codex",
+  "stream": true,
+  "body": {
+    "model": "gpt-5",
+    "messages": [
+      {
+        "role": "developer",
+        "content": [
+          { "type": "text", "text": "Rule 1." },
+          { "type": "text", "text": "Rule 2." }
+        ]
+      },
+      { "role": "system", "content": "Ignored second system prompt." },
+      { "role": "user", "content": "Hello" }
+    ],
+    "temperature": 0.2,
+    "top_p": 0.9,
+    "max_completion_tokens": 1024,
+    "reasoning_effort": "high",
+    "service_tier": "priority",
+    "prompt_cache_key": "sess-42"
+  }
+}

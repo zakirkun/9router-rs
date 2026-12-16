@@ -1,0 +1,143 @@
+{
+  "body": {
+    "model": "claude-sonnet-4-20250514",
+    "max_tokens": 32000,
+    "stream": true,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Check Paris"
+          },
+          {
+            "type": "text",
+            "text": "and capture homepage."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "thinking",
+            "thinking": "Need two tools."
+          },
+          {
+            "type": "text",
+            "text": "Calling tools."
+          },
+          {
+            "type": "tool_use",
+            "id": "call_1",
+            "name": "get_weather",
+            "input": {
+              "city": "Paris"
+            }
+          },
+          {
+            "type": "tool_use",
+            "id": "call_2",
+            "name": "screenshot",
+            "input": {
+              "url": "https://example.com"
+            },
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "call_1",
+            "content": "Timeout",
+            "is_error": true
+          },
+          {
+            "type": "tool_result",
+            "tool_use_id": "call_2",
+            "content": [
+              {
+                "type": "text",
+                "text": "Captured"
+              }
+            ],
+            "is_error": false
+          },
+          {
+            "type": "text",
+            "text": "[Image from tool result call_2]"
+          },
+          {
+            "type": "image",
+            "source": {
+              "type": "base64",
+              "media_type": "image/png",
+              "data": "iVBORw0KGgo="
+            },
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ]
+      }
+    ],
+    "system": [
+      {
+        "type": "text",
+        "text": "You are Claude Code, Anthropic's official CLI for Claude."
+      },
+      {
+        "type": "text",
+        "text": "You are helpful.\nAlways cite sources.",
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ],
+    "tools": [
+      {
+        "name": "get_weather",
+        "description": "Get weather",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      {
+        "name": "screenshot",
+        "description": "Take screenshot",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string"
+            }
+          }
+        },
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ],
+    "tool_choice": {
+      "type": "any"
+    }
+  },
+  "toolNameMap": {
+    "get_weather": "get_weather",
+    "screenshot": "screenshot"
+  },
+  "customToolNames": []
+}

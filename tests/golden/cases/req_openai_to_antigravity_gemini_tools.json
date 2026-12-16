@@ -1,0 +1,39 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "antigravity",
+  "model": "gemini-2.5-pro",
+  "provider": "antigravity",
+  "stream": true,
+  "credentials": {
+    "rawHeaders": {
+      "x-session-id": "ag-golden-session-gemini-1"
+    }
+  },
+  "body": {
+    "model": "gemini-2.5-pro",
+    "temperature": 0.5,
+    "max_tokens": 2048,
+    "messages": [
+      { "role": "system", "content": "Be helpful." },
+      { "role": "user", "content": "Search docs" }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "search_docs",
+          "description": "Search documentation",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "query": { "type": "string", "minLength": 1 }
+            },
+            "required": ["query"]
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "gpt-5",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "gpt-5",
+    "output_config": { "effort": "max" },
+    "messages": [
+      { "role": "user", "content": "Solve this hard problem." }
+    ]
+  }
+}

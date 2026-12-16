@@ -1,0 +1,15 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "gpt-5(high)",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "gpt-5(high)",
+    "reasoning_effort": "low",
+    "messages": [
+      { "role": "user", "content": "Think deeply." }
+    ]
+  }
+}

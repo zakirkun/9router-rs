@@ -1,0 +1,82 @@
+{
+  "outputs": [
+    [],
+    [],
+    [
+      {
+        "id": "chatcmpl-1797444514308",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gpt-5",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "reasoning_content": "Let me think..."
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-1797444514308",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gpt-5",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "Hello "
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-1797444514308",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gpt-5",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "world!"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [],
+    [
+      {
+        "id": "chatcmpl-1797444514308",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gpt-5",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 120,
+          "completion_tokens": 15,
+          "total_tokens": 135,
+          "prompt_tokens_details": {
+            "cached_tokens": 60
+          }
+        }
+      }
+    ],
+    []
+  ]
+}

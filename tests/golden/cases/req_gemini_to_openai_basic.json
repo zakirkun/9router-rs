@@ -1,0 +1,30 @@
+{
+  "kind": "request",
+  "source": "gemini",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "systemInstruction": {
+      "parts": [
+        {
+          "text": "Be brief."
+        }
+      ]
+    },
+    "contents": [
+      {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Hello"
+          }
+        ]
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 100
+    }
+  }
+}

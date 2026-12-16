@@ -1,0 +1,199 @@
+{
+  "outputs": [
+    [
+      {
+        "id": "chatcmpl-msg_tools_1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "claude-sonnet-4",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [],
+    [
+      {
+        "id": "chatcmpl-msg_tools_1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "claude-sonnet-4",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "reasoning_content": "Planning tool calls."
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [],
+    [],
+    [],
+    [],
+    [
+      {
+        "id": "chatcmpl-msg_tools_1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "claude-sonnet-4",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "tool_calls": [
+                {
+                  "index": 0,
+                  "id": "toolu_1",
+                  "type": "function",
+                  "function": {
+                    "name": "get_weather",
+                    "arguments": ""
+                  }
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-msg_tools_1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "claude-sonnet-4",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "tool_calls": [
+                {
+                  "index": 0,
+                  "id": "toolu_1",
+                  "function": {
+                    "arguments": "{\"city\":"
+                  }
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-msg_tools_1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "claude-sonnet-4",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "tool_calls": [
+                {
+                  "index": 0,
+                  "id": "toolu_1",
+                  "function": {
+                    "arguments": "\"Paris\"}"
+                  }
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [],
+    [
+      {
+        "id": "chatcmpl-msg_tools_1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "claude-sonnet-4",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "tool_calls": [
+                {
+                  "index": 1,
+                  "id": "toolu_2",
+                  "type": "function",
+                  "function": {
+                    "name": "ping",
+                    "arguments": ""
+                  }
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-msg_tools_1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "claude-sonnet-4",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "tool_calls": [
+                {
+                  "index": 1,
+                  "id": "toolu_2",
+                  "function": {
+                    "arguments": "{}"
+                  }
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-msg_tools_1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "claude-sonnet-4",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "tool_calls"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 220,
+          "completion_tokens": 45,
+          "total_tokens": 265,
+          "prompt_tokens_details": {
+            "cached_tokens": 80,
+            "cache_creation_tokens": 20
+          }
+        }
+      }
+    ],
+    [],
+    []
+  ]
+}

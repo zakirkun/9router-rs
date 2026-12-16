@@ -1,0 +1,14 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "glm-5.3(none)",
+  "provider": "glm",
+  "stream": true,
+  "body": {
+    "model": "glm-5.3(none)",
+    "messages": [
+      { "role": "user", "content": "Compute 2+2." }
+    ]
+  }
+}

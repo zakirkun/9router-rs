@@ -1,0 +1,72 @@
+{
+  "outputs": [
+    [
+      {
+        "id": "chatcmpl-r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-flash",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant"
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-flash",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "Hi"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-flash",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " there"
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-flash",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 4,
+          "completion_tokens": 2,
+          "total_tokens": 6
+        }
+      }
+    ],
+    []
+  ]
+}

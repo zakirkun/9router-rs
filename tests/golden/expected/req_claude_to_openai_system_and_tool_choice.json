@@ -1,0 +1,32 @@
+{
+  "body": {
+    "model": "gpt-4o",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are concise."
+      },
+      {
+        "role": "user",
+        "content": "Hello"
+      },
+      {
+        "role": "user",
+        "content": "<instructions>\nRemember JSON.\n</instructions>"
+      },
+      {
+        "role": "assistant",
+        "content": "Understood."
+      },
+      {
+        "role": "user",
+        "content": "Go."
+      }
+    ],
+    "stream": true,
+    "max_tokens": 4096,
+    "tool_choice": "required"
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

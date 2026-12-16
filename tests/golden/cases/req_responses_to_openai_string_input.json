@@ -1,0 +1,19 @@
+{
+  "kind": "request",
+  "source": "openai-responses",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "gpt-4o",
+    "instructions": "Answer concisely.",
+    "input": "What is 2 + 2?",
+    "max_output_tokens": 256,
+    "store": false,
+    "include": ["reasoning.encrypted_content"],
+    "prompt_cache_key": "cache-key-1",
+    "client_metadata": { "app": "codex" },
+    "reasoning": { "effort": "high", "summary": "auto" }
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "kind": "response",
+  "source": "openai",
+  "target": "openai-responses",
+  "model": "gpt-5",
+  "provider": "codex",
+  "chunks": [
+    {
+      "type": "response.output_item.added",
+      "item": { "id": "fc_0", "type": "function_call", "call_id": "call_0", "name": "read_file", "arguments": "" }
+    },
+    {
+      "type": "response.output_item.added",
+      "item": { "id": "ctc_1", "type": "custom_tool_call", "call_id": "call_1", "name": "exec", "input": "" }
+    },
+    {
+      "type": "response.output_item.added",
+      "item": { "id": "fc_2", "type": "function_call", "call_id": "call_2", "name": "stat", "arguments": "" }
+    },
+    {
+      "type": "response.custom_tool_call_input.delta",
+      "item_id": "ctc_1",
+      "delta": "return 1;"
+    },
+    {
+      "type": "response.function_call_arguments.delta",
+      "item_id": "fc_0",
+      "delta": "{\"path\":\"/a\"}"
+    },
+    {
+      "type": "response.output_item.done",
+      "item": { "id": "fc_0", "type": "function_call", "call_id": "call_0", "name": "read_file", "arguments": "{\"path\":\"/a\"}" }
+    },
+    {
+      "type": "response.output_item.done",
+      "item": { "id": "ctc_1", "type": "custom_tool_call", "call_id": "call_1", "name": "exec", "input": "return 1;" }
+    },
+    {
+      "type": "response.output_item.done",
+      "item": { "id": "fc_2", "type": "function_call", "call_id": "call_2", "name": "stat", "arguments": "{\"path\":\"/b\"}" }
+    }
+  ]
+}

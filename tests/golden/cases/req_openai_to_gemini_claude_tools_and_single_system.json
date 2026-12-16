@@ -1,0 +1,28 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "gemini",
+  "model": "gemini-2.5-flash",
+  "provider": "gemini",
+  "stream": false,
+  "body": {
+    "model": "gemini-2.5-flash",
+    "messages": [
+      { "role": "system", "content": "Only system message here." }
+    ],
+    "tools": [
+      {
+        "name": "claude_style_tool",
+        "description": "Direct Claude schema",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "query": { "type": "string", "description": "Search term" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+          },
+          "required": ["query"]
+        }
+      }
+    ]
+  }
+}

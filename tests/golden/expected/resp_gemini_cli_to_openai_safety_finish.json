@@ -1,0 +1,94 @@
+{
+  "outputs": [
+    [
+      {
+        "id": "chatcmpl-cli_r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-flash",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant"
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-cli_r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-flash",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "reasoning_content": "Checking safety"
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-cli_r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-flash",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "images": [
+                {
+                  "type": "image_url",
+                  "image_url": {
+                    "url": "data:image/jpeg;base64,/9j/4AAQ"
+                  }
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-cli_r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-flash",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "Partial text"
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-cli_r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-flash",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "content_filter"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 12,
+          "completion_tokens": 4,
+          "total_tokens": 16
+        }
+      }
+    ],
+    []
+  ]
+}

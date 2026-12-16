@@ -1,0 +1,262 @@
+{
+  "body": {
+    "model": "claude-sonnet-4-20250514",
+    "max_tokens": 8192,
+    "system": [
+      {
+        "type": "text",
+        "text": "x-anthropic-billing-header: cc_version=2.1.337.93a; cc_entrypoint=cli; cch=00000;"
+      },
+      {
+        "type": "text",
+        "text": "You are Claude Code, Anthropic's official CLI for Claude."
+      },
+      {
+        "type": "text",
+        "text": "Project instructions.",
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ],
+    "tools": [
+      {
+        "name": "Bash",
+        "description": "Run shell",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "my_query_ide",
+        "description": "Query db",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        },
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      },
+      {
+        "name": "deferred_tool_ide",
+        "defer_loading": true,
+        "description": "Deferred",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Task",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "TaskOutput",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "TaskStop",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "TaskCreate",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "TaskGet",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "TaskUpdate",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "TaskList",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Glob",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Grep",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Read",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Edit",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Write",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "NotebookEdit",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "WebFetch",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "WebSearch",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "AskUserQuestion",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "Skill",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "EnterPlanMode",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "ExitPlanMode",
+        "description": "This tool is currently unavailable.",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        }
+      }
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Run a database query for active users today."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "my_query_ide",
+            "input": {},
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": [
+              {
+                "type": "tool_reference",
+                "tool_name": "my_query_ide"
+              },
+              {
+                "type": "text",
+                "text": "42 rows"
+              }
+            ],
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ]
+      }
+    ],
+    "metadata": {
+      "user_id": "{\"device_id\":\"6264f2a0cf7d76a71971fcddb6f55d518ba3ab6e1e575995c5bf35e27531ee0d\",\"account_uuid\":\"73b00fbe-d8f0-4131-911f-c06f1fabcd32\",\"session_id\":\"22222222-2222-4222-8222-222222222222\"}"
+    }
+  },
+  "toolNameMap": {
+    "my_query_ide": "my_query",
+    "deferred_tool_ide": "deferred_tool"
+  },
+  "customToolNames": []
+}

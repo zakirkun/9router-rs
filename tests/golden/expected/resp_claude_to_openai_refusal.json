@@ -1,0 +1,58 @@
+{
+  "outputs": [
+    [
+      {
+        "id": "chatcmpl-msg_refuse_1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "claude-sonnet-4",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-msg_refuse_1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "claude-sonnet-4",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "I cannot assist with that request."
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-msg_refuse_1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "claude-sonnet-4",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "content_filter"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 15,
+          "completion_tokens": 8,
+          "total_tokens": 23
+        }
+      }
+    ],
+    [],
+    []
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "kind": "request",
+  "source": "gemini",
+  "target": "gemini",
+  "model": "gemini-4-hydrogen(none)",
+  "provider": "gemini",
+  "stream": true,
+  "body": {
+    "contents": [
+      { "role": "user", "parts": [{ "text": "Explain gravity." }] }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 2048
+    }
+  }
+}

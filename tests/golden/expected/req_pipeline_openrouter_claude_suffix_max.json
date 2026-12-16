@@ -1,0 +1,14 @@
+{
+  "body": {
+    "model": "claude-sonnet-4(max)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Analyze this carefully."
+      }
+    ],
+    "reasoning_effort": "max"
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

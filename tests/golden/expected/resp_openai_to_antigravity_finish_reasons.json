@@ -1,0 +1,51 @@
+{
+  "outputs": [
+    [
+      {
+        "response": {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "Hello"
+                  }
+                ]
+              }
+            }
+          ],
+          "modelVersion": "gpt-4o",
+          "responseId": "chatcmpl-ag-2"
+        }
+      }
+    ],
+    [
+      {
+        "response": {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": ""
+                  }
+                ]
+              },
+              "finishReason": "MAX_TOKENS"
+            }
+          ],
+          "modelVersion": "gpt-4o",
+          "responseId": "chatcmpl-ag-2",
+          "usageMetadata": {
+            "promptTokenCount": 5,
+            "candidatesTokenCount": 10,
+            "totalTokenCount": 15
+          }
+        }
+      }
+    ],
+    []
+  ]
+}

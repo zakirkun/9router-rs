@@ -1,0 +1,16 @@
+{
+  "kind": "nonstream",
+  "source": "openai",
+  "target": "ollama",
+  "body": {
+    "model": "llama3.2",
+    "message": {
+      "role": "assistant",
+      "content": ""
+    },
+    "done": true,
+    "done_reason": "length",
+    "prompt_eval_count": 10,
+    "eval_count": 20
+  }
+}

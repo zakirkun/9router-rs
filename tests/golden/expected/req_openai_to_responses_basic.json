@@ -1,0 +1,22 @@
+{
+  "body": {
+    "model": "gpt-5",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Hello"
+          }
+        ]
+      }
+    ],
+    "stream": true,
+    "store": false,
+    "instructions": "Be brief."
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

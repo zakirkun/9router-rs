@@ -1,0 +1,24 @@
+{
+  "kind": "nonstream",
+  "source": "openai",
+  "target": "ollama",
+  "body": {
+    "model": "qwen3:8b",
+    "message": {
+      "role": "assistant",
+      "thinking": "Need to fetch weather.",
+      "content": "Calling weather tool.",
+      "tool_calls": [
+        {
+          "id": "call_ns_1",
+          "function": { "index": 0, "name": "get_weather", "arguments": { "city": "Hanoi" } }
+        }
+      ]
+    },
+    "done": true,
+    "done_reason": "stop",
+    "prompt_eval_count": 25,
+    "eval_count": 15,
+    "prompt_eval_cached_count": 5
+  }
+}

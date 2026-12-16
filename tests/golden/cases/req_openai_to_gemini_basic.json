@@ -1,0 +1,23 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "gemini",
+  "model": "gemini-2.5-flash",
+  "provider": "gemini",
+  "stream": true,
+  "body": {
+    "model": "x",
+    "max_tokens": 300,
+    "temperature": 0.5,
+    "messages": [
+      {
+        "role": "system",
+        "content": "Be brief."
+      },
+      {
+        "role": "user",
+        "content": "Hello"
+      }
+    ]
+  }
+}

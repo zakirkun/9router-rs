@@ -1,0 +1,1002 @@
+//! Core chat orchestration shared across `/v1/chat/completions`, `/v1/messages`,
+//! `/v1/responses` and `/v1beta/models/*`
+//! (reference: `open-sse/handlers/chatCore.js`,
+//! `open-sse/handlers/chatCore/{streamingHandler,nonStreamingHandler}.js`,
+//! `open-sse/utils/toolDeduper.js`).
+
+use crate::db::usage::UsageEntry;
+use crate::error::{
+    error_response, format_provider_error, json_response, upstream_response_headers,
+};
+use crate::executor::{
+    get_target_format, parse_upstream_error, refresh_with_retry, resolve_transport,
+    DefaultExecutor, ExecuteRequest, ExecutorError, RefreshedCredentials,
+};
+use crate::formats::{detect_format, needs_translation, Format};
+use crate::handlers::bypass::handle_bypass_request;
+use crate::handlers::non_stream::translate_non_streaming_response;
+use crate::handlers::sse_to_json::parse_sse_to_openai_response;
+use crate::registry;
+use crate::routing::credentials::clear_account_error;
+use crate::state::AppState;
+use crate::stream::pipe::pipe_sse_response;
+use crate::stream::transform::{SseTransformer, StreamMode, StreamTransformConfig};
+use crate::translator::concerns::client::{detect_client_tool, is_native_passthrough};
+use crate::translator::concerns::thinking::{apply_thinking, strip_thinking_suffix};
+use crate::translator::concerns::tool_call::{
+    default_claude_tool_type, should_default_claude_tool_type,
+};
+use crate::translator::formats::claude::{
+    anchor_claude_cache, decloak_tool_names, normalize_claude_passthrough,
+};
+use crate::translator::formats::session::capture_session_id;
+use crate::translator::{translate_request, RequestCtx, TranslateError, TranslateRequestArgs};
+use crate::types::{Credentials, RawHeaders};
+use crate::usage::{add_buffer_to_usage, extract_usage_from_response, filter_usage_for_format};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::Response;
+use indexmap::{IndexMap, IndexSet};
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::time::Duration;
+
+/// Outcome of [`handle_chat_core`].
+pub enum ChatCoreResult {
+    /// Successful HTTP 2xx response (streaming SSE or JSON).
+    Success(Response),
+    /// Non-2xx or transport error, with metadata for account/combo fallback.
+    Error {
+        status: u16,
+        error: String,
+        resets_at_ms: Option<i64>,
+        headers: HeaderMap,
+        response: Response,
+    },
+}
+
+/// Inputs to [`handle_chat_core`].
+pub struct ChatCoreArgs {
+    pub body: Value,
+    pub provider: String,
+    pub model: String,
+    pub credentials: Credentials,
+    pub raw_headers: RawHeaders,
+    pub endpoint: String,
+    pub user_agent: String,
+    pub api_key: Option<String>,
+    pub cc_filter_naming: bool,
+    pub source_format_override: Option<Format>,
+    pub provider_thinking: Option<Value>,
+    pub provider_overrides: Option<Map<String, Value>>,
+}
+
+/// Remove translator-internal continuity fields before dispatching upstream.
+pub fn strip_continuity_fields(body: &mut Value) {
+    if let Some(Value::Array(messages)) = body.get_mut("messages") {
+        for msg in messages.iter_mut() {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.remove("encrypted_content");
+                obj.remove("reasoning_encrypted_content");
+            }
+        }
+    }
+}
+
+/// Tool normalization before dispatch (`dedupeTools` in `open-sse/utils/toolDeduper.js`).
+pub fn dedupe_tools(body: &mut Value, client_tool: Option<&str>, model: &str) {
+    let Some(tools) = body.get("tools").and_then(Value::as_array) else {
+        return;
+    };
+    if tools.is_empty() {
+        return;
+    }
+
+    let get_name = |t: &Value| -> String {
+        t.get("name")
+            .or_else(|| t.get("function").and_then(|f| f.get("name")))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let names: Vec<String> = tools.iter().map(get_name).collect();
+    let mut to_strip: HashSet<String> = HashSet::new();
+    let mut to_drop: HashSet<usize> = HashSet::new();
+
+    if client_tool == Some("claude") {
+        let has_exa = names
+            .iter()
+            .any(|n| n == "mcp__exa__web_search_exa" || n == "mcp__exa__web_fetch_exa");
+        let has_tavily = names
+            .iter()
+            .any(|n| n == "mcp__tavily__tavily_search" || n == "mcp__tavily__tavily_extract");
+        if has_exa || has_tavily {
+            for n in &names {
+                if n == "WebSearch" || n == "WebFetch" || n == "mcp__workspace__web_fetch" {
+                    to_strip.insert(n.clone());
+                }
+            }
+        }
+        if names.iter().any(|n| n.starts_with("mcp__browsermcp__")) {
+            for n in &names {
+                if n.starts_with("mcp__Claude_in_Chrome__") {
+                    to_strip.insert(n.clone());
+                }
+            }
+        }
+    }
+
+    if model.to_ascii_lowercase().contains("deepseek") {
+        let mut seen: HashSet<String> = HashSet::new();
+        for (i, n) in names.iter().enumerate() {
+            if !n.is_empty() && !seen.insert(n.clone()) {
+                to_drop.insert(i);
+            }
+        }
+    }
+
+    if to_strip.is_empty() && to_drop.is_empty() {
+        return;
+    }
+
+    // Clean stripped tool_reference blocks in message history.
+    if !to_strip.is_empty() {
+        if let Some(Value::Array(messages)) = body.get_mut("messages") {
+            for msg in messages.iter_mut() {
+                let Some(Value::Array(content)) = msg.get_mut("content") else {
+                    continue;
+                };
+                for block in content.iter_mut() {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                        continue;
+                    }
+                    let Some(Value::Array(parts)) = block.get_mut("content") else {
+                        continue;
+                    };
+                    let mut removed: Vec<String> = Vec::new();
+                    parts.retain(|p| {
+                        if p.get("type").and_then(Value::as_str) == Some("tool_reference") {
+                            if let Some(tn) = p.get("tool_name").and_then(Value::as_str) {
+                                if to_strip.contains(tn) {
+                                    removed.push(tn.to_string());
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    });
+                    if !removed.is_empty() && parts.is_empty() {
+                        let note = removed
+                            .iter()
+                            .map(|n| format!("[Tool {n} is unavailable]"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        parts.push(json!({ "type": "text", "text": note }));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(Value::Array(tools_arr)) = body.get_mut("tools") {
+        let mut idx = 0usize;
+        tools_arr.retain(|t| {
+            let i = idx;
+            idx += 1;
+            !to_drop.contains(&i) && !to_strip.contains(&get_name(t))
+        });
+    }
+}
+
+fn error_result(
+    status: u16,
+    message: String,
+    resets_at_ms: Option<i64>,
+    extra_headers: &[(String, String)],
+) -> ChatCoreResult {
+    let response = error_response(status, &message, extra_headers);
+    let headers = response.headers().clone();
+    ChatCoreResult::Error {
+        status,
+        error: message,
+        resets_at_ms,
+        headers,
+        response,
+    }
+}
+
+fn sanitize_non_sse_body(body_text: &str, content_type: &str) -> String {
+    let lower = body_text.to_ascii_lowercase();
+    if let Some(start) = lower.find("<title>") {
+        let after = start + 7;
+        if let Some(end_rel) = lower[after..].find("</title>") {
+            let raw = &body_text[after..after + end_rel];
+            let cleaned = strip_html_tags(raw)
+                .replace(['\r', '\n'], " ")
+                .trim()
+                .chars()
+                .take(160)
+                .collect::<String>();
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+    }
+    if body_text.len() < 200 {
+        let cleaned: String = strip_html_tags(body_text)
+            .trim()
+            .chars()
+            .take(160)
+            .collect();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    format!("Upstream returned non-SSE response ({content_type})")
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_image_gen_model(alias: &str, model: &str) -> bool {
+    if registry::models::get_model_type(alias, model).as_deref() == Some("imageGen") {
+        return true;
+    }
+    let lower = model.to_ascii_lowercase();
+    lower.contains("image") || lower.contains("imagen") || lower.contains("image-generation")
+}
+
+/// Core chat orchestration: format detection, translation, upstream execution,
+/// 401/403 token refresh retry, and streaming/non-streaming response handling.
+pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreResult {
+    let ChatCoreArgs {
+        mut body,
+        provider,
+        model,
+        mut credentials,
+        raw_headers,
+        endpoint,
+        user_agent,
+        api_key,
+        cc_filter_naming,
+        source_format_override,
+        provider_thinking,
+        provider_overrides,
+    } = args;
+
+    let connection_id = credentials.connection_id.clone();
+    let source_format = source_format_override.unwrap_or_else(|| detect_format(&body));
+    let session_seed = capture_session_id(
+        &body,
+        Some(&credentials),
+        connection_id.as_deref(),
+        source_format,
+    )
+    .or_else(|| connection_id.clone())
+    .unwrap_or_default();
+
+    // Check bypass patterns (Claude CLI warmup/skip/naming)
+    if let Some(bypass) = handle_bypass_request(&body, &model, &user_agent, cc_filter_naming) {
+        return ChatCoreResult::Success(bypass);
+    }
+
+    let alias = registry::provider_alias(&provider);
+    let model_target_format = registry::models::get_model_target_format(&alias, &model);
+    let model_supported_formats = registry::models::get_model_supported_formats(&alias, &model);
+    let runtime_transport = resolve_transport(&provider, source_format);
+    let model_target_transport = model_target_format.and_then(|f| resolve_transport(&provider, f));
+    let use_transport = match &model_supported_formats {
+        None => runtime_transport,
+        Some(supported) if supported.contains(&source_format) => runtime_transport,
+        Some(_) => model_target_transport,
+    };
+
+    let target_format = use_transport
+        .as_ref()
+        .and_then(|t| t.get("format").and_then(Value::as_str))
+        .and_then(|s| s.parse::<Format>().ok())
+        .or(model_target_format)
+        .unwrap_or_else(|| get_target_format(&provider, Some(&credentials)));
+    if let Some(rt) = use_transport {
+        credentials.runtime_transport = Some(rt);
+    }
+    let strip_list = registry::models::get_model_strip(&alias, &model);
+
+    // Provider-level thinking config override (only if client hasn't set)
+    if let Some(mode) = provider_thinking
+        .as_ref()
+        .and_then(|v| v.get("mode"))
+        .and_then(Value::as_str)
+    {
+        if mode != "auto" {
+            if let Some(obj) = body.as_object_mut() {
+                if mode == "on" && !obj.contains_key("thinking") {
+                    obj.insert(
+                        "thinking".into(),
+                        json!({ "type": "enabled", "budget_tokens": 10000 }),
+                    );
+                } else if mode == "off" && !obj.contains_key("thinking") {
+                    obj.insert("thinking".into(), json!({ "type": "disabled" }));
+                } else if mode != "on" && mode != "off" && !obj.contains_key("reasoning_effort") {
+                    obj.insert("reasoning_effort".into(), json!(mode));
+                }
+            }
+        }
+    }
+
+    let upstream_model = registry::models::get_model_upstream_id(&alias, &model, Some(&body));
+
+    let client_requested_streaming = body.get("stream") == Some(&Value::Bool(true))
+        || matches!(
+            source_format,
+            Format::Antigravity | Format::Gemini | Format::GeminiCli
+        );
+    let provider_requires_streaming =
+        registry::transport(&provider).is_some_and(|t| t.force_stream);
+    let mut stream = if provider_requires_streaming {
+        true
+    } else {
+        body.get("stream").and_then(Value::as_bool) != Some(false)
+    };
+
+    if is_image_gen_model(&alias, &model) && (provider == "antigravity" || provider == "gemini-cli")
+    {
+        stream = false;
+    }
+
+    let client_tool = detect_client_tool(&raw_headers, &body);
+    if client_tool.as_deref() == Some("deepseek-tui")
+        && body.get("stream") != Some(&Value::Bool(true))
+    {
+        stream = false;
+    }
+
+    let accept_header = raw_headers.get("accept").map(String::as_str).unwrap_or("");
+    let client_prefers_json = accept_header.contains("application/json");
+    let client_prefers_sse = accept_header.contains("text/event-stream");
+    if client_prefers_json
+        && !client_prefers_sse
+        && body.get("stream") != Some(&Value::Bool(true))
+        && !provider_requires_streaming
+    {
+        stream = false;
+    }
+
+    credentials.raw_headers = raw_headers;
+    let passthrough = is_native_passthrough(client_tool.as_deref(), &provider);
+
+    let (mut translated_body, tool_name_map, custom_tool_names) = if passthrough {
+        let mut b = body.clone();
+        if let Some(obj) = b.as_object_mut() {
+            obj.insert(
+                "model".into(),
+                json!(strip_thinking_suffix(&upstream_model)),
+            );
+        }
+        if provider == "codex" {
+            let mut suffix_thinking = json!({});
+            apply_thinking(
+                source_format,
+                &upstream_model,
+                &mut suffix_thinking,
+                Some(&provider),
+                None,
+            );
+            if let Some(effort) = suffix_thinking.get("reasoning_effort").cloned() {
+                if let Some(obj) = b.as_object_mut() {
+                    let mut reasoning = obj
+                        .get("reasoning")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    reasoning.insert("effort".into(), effort);
+                    obj.insert("reasoning".into(), Value::Object(reasoning));
+                    obj.remove("reasoning_effort");
+                }
+            }
+        }
+        if client_tool.as_deref() == Some("claude") {
+            let m = b
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            normalize_claude_passthrough(&mut b, &m, &provider);
+        }
+        (b, None, Vec::new())
+    } else {
+        let mut ctx = RequestCtx::new(Some(&provider));
+        ctx.credentials = Some(&mut credentials);
+        ctx.connection_id = connection_id.as_deref();
+        ctx.client_tool = client_tool.as_deref();
+        match translate_request(
+            body.clone(),
+            TranslateRequestArgs {
+                source: source_format,
+                target: target_format,
+                model: &upstream_model,
+                stream,
+                strip_list: &strip_list,
+                ctx,
+            },
+        ) {
+            Ok(mut res) => {
+                if let Some(obj) = res.body.as_object_mut() {
+                    obj.insert(
+                        "model".into(),
+                        json!(strip_thinking_suffix(&upstream_model)),
+                    );
+                }
+                strip_continuity_fields(&mut res.body);
+                (res.body, res.tool_name_map, res.custom_tool_names)
+            }
+            Err(TranslateError::InlineData(msg)) | Err(TranslateError::Invalid(msg)) => {
+                return error_result(400, msg, None, &[]);
+            }
+        }
+    };
+
+    dedupe_tools(&mut translated_body, client_tool.as_deref(), &model);
+
+    let final_format = if passthrough {
+        source_format
+    } else {
+        target_format
+    };
+
+    // TTS models don't support tool messages/function calling
+    if registry::models::get_model_type(&alias, &model).as_deref() == Some("tts") {
+        if let Some(obj) = translated_body.as_object_mut() {
+            if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
+                msgs.retain(|m| m.get("role").and_then(Value::as_str) != Some("tool"));
+            }
+            obj.remove("tools");
+        }
+    }
+
+    if should_default_claude_tool_type(&provider, final_format, translated_body.get("tools")) {
+        if let Some(obj) = translated_body.as_object_mut() {
+            if let Some(tools) = obj.remove("tools") {
+                obj.insert("tools".into(), default_claude_tool_type(tools));
+            }
+        }
+    }
+
+    if passthrough && client_tool.as_deref() == Some("claude") {
+        anchor_claude_cache(&mut translated_body);
+    }
+
+    let executor = DefaultExecutor::new(&provider);
+    let exec_res = executor
+        .execute(
+            &state.http,
+            &state.config,
+            ExecuteRequest {
+                model: &model,
+                body: translated_body.clone(),
+                stream,
+                credentials: &credentials,
+                provider_overrides: provider_overrides.as_ref(),
+            },
+        )
+        .await;
+
+    let mut exec_resp = match exec_res {
+        Ok(r) => r,
+        Err(ExecutorError::Config(msg)) => {
+            return error_result(400, msg, None, &[]);
+        }
+        Err(err) => {
+            let err_msg = format_provider_error(&err.to_string(), "502", None);
+            tracing::warn!(provider = %provider, model = %model, error = %err_msg, "upstream execute failed");
+            return error_result(502, err_msg, None, &[]);
+        }
+    };
+
+    let mut provider_response_format = exec_resp.response_format.unwrap_or(target_format);
+
+    // Handle 401/403 — try OAuth token refresh and retry once
+    let init_status = exec_resp.response.status().as_u16();
+    if !executor.no_auth && (init_status == 401 || init_status == 403) {
+        if let Some(refreshed) =
+            refresh_with_retry(&executor, &state.http, &mut credentials, 3).await
+        {
+            if refreshed.access_token.is_some() {
+                tracing::info!(provider = %provider, model = %model, "token refreshed");
+                apply_refreshed_credentials(&mut credentials, &refreshed);
+                if let Some(cid) = connection_id.as_deref() {
+                    let _ = persist_refreshed_credentials(&state.db, cid, &refreshed).await;
+                }
+                if let Ok(retry_res) = executor
+                    .execute(
+                        &state.http,
+                        &state.config,
+                        ExecuteRequest {
+                            model: &model,
+                            body: translated_body.clone(),
+                            stream,
+                            credentials: &credentials,
+                            provider_overrides: provider_overrides.as_ref(),
+                        },
+                    )
+                    .await
+                {
+                    if retry_res.response.status().is_success() {
+                        provider_response_format =
+                            retry_res.response_format.unwrap_or(target_format);
+                        exec_resp = retry_res;
+                    }
+                }
+            }
+        }
+    }
+
+    // Provider returned error
+    if !exec_resp.response.status().is_success() {
+        let forwarded = upstream_response_headers(exec_resp.response.headers());
+        let parsed = parse_upstream_error(exec_resp.response).await;
+        let err_msg = format_provider_error(&parsed.message, &parsed.status_code.to_string(), None);
+        tracing::warn!(
+            provider = %provider,
+            model = %model,
+            status = parsed.status_code,
+            error = %err_msg,
+            "upstream error"
+        );
+        return error_result(parsed.status_code, err_msg, parsed.resets_at_ms, &forwarded);
+    }
+
+    // Clear previous error state on success
+    if connection_id.is_some() {
+        let db = state.db.clone();
+        let creds_clone = credentials.clone();
+        let m = model.clone();
+        tokio::spawn(async move {
+            let _ = clear_account_error(&db, &creds_clone, Some(&m)).await;
+        });
+    }
+
+    let upstream_headers = upstream_response_headers(exec_resp.response.headers());
+    let upstream_ct = exec_resp
+        .response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // Provider forced streaming (or Responses wire) while client requested JSON
+    if !client_requested_streaming
+        && (provider_requires_streaming || provider_response_format == Format::OpenAiResponses)
+        && upstream_ct.contains("text/event-stream")
+    {
+        let sse_text = exec_resp.response.text().await.unwrap_or_default();
+        return match parse_sse_to_openai_response(&sse_text, &model) {
+            Some(parsed) => {
+                if let Some(err) = parsed.get("error") {
+                    let status = err
+                        .get("status")
+                        .and_then(Value::as_u64)
+                        .filter(|&s| (400..=599).contains(&s))
+                        .map(|s| s as u16)
+                        .unwrap_or(502);
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Upstream SSE stream failed")
+                        .to_string();
+                    return error_result(status, msg, None, &upstream_headers);
+                }
+                finalize_non_streaming_body(
+                    state,
+                    NonStreamFinalize {
+                        response_body: parsed,
+                        provider,
+                        model,
+                        source_format,
+                        target_format: Format::OpenAi,
+                        connection_id,
+                        api_key,
+                        endpoint,
+                        tool_name_map,
+                        custom_tool_names,
+                        upstream_headers,
+                    },
+                )
+            }
+            None => error_result(
+                502,
+                "Invalid SSE response for non-streaming request".to_string(),
+                None,
+                &upstream_headers,
+            ),
+        };
+    }
+
+    // True non-streaming response
+    if !stream {
+        let response_body = if upstream_ct.contains("text/event-stream") {
+            let sse_text = exec_resp.response.text().await.unwrap_or_default();
+            match parse_sse_to_openai_response(&sse_text, &model) {
+                Some(parsed) => {
+                    if let Some(err) = parsed.get("error") {
+                        let status = err
+                            .get("status")
+                            .and_then(Value::as_u64)
+                            .filter(|&s| (400..=599).contains(&s))
+                            .map(|s| s as u16)
+                            .unwrap_or(502);
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Upstream SSE stream failed")
+                            .to_string();
+                        return error_result(status, msg, None, &upstream_headers);
+                    }
+                    parsed
+                }
+                None => {
+                    return error_result(
+                        502,
+                        "Invalid SSE response for non-streaming request".to_string(),
+                        None,
+                        &upstream_headers,
+                    );
+                }
+            }
+        } else {
+            match exec_resp.response.json::<Value>().await {
+                Ok(v) => v,
+                Err(_) => {
+                    return error_result(
+                        502,
+                        format!("Invalid JSON response from {provider}"),
+                        None,
+                        &upstream_headers,
+                    );
+                }
+            }
+        };
+
+        return finalize_non_streaming_body(
+            state,
+            NonStreamFinalize {
+                response_body,
+                provider,
+                model,
+                source_format,
+                target_format: provider_response_format,
+                connection_id,
+                api_key,
+                endpoint,
+                tool_name_map,
+                custom_tool_names,
+                upstream_headers,
+            },
+        );
+    }
+
+    // Streaming response — block HTML/text error pages masquerading as 200
+    let is_ollama_ndjson = upstream_ct.contains("application/x-ndjson")
+        && registry::transport(&provider).is_some_and(|t| t.wire_format() == Format::Ollama);
+    if !upstream_ct.is_empty()
+        && !is_ollama_ndjson
+        && !upstream_ct.contains("text/event-stream")
+        && !upstream_ct.contains("application/json")
+    {
+        let status = exec_resp.response.status().as_u16();
+        let text = exec_resp.response.text().await.unwrap_or_default();
+        let short = sanitize_non_sse_body(&text, &upstream_ct);
+        let body = json!({ "error": { "message": format!("[{status}]: {short}") } });
+        let resp = json_response(
+            status,
+            &body,
+            &[("access-control-allow-origin".to_string(), "*".to_string())],
+        );
+        // Reference `streamingHandler.js` omits `status`/`error`, so `chat.js`
+        // returns this sanitized JSON response verbatim without locking the account.
+        return ChatCoreResult::Success(resp);
+    }
+
+    let transformer = build_stream_transformer(StreamBuildArgs {
+        provider: &provider,
+        source_format,
+        target_format: provider_response_format,
+        user_agent: &user_agent,
+        model: &model,
+        body,
+        tool_name_map,
+        custom_tool_names: custom_tool_names.into_iter().collect(),
+        session_id: Some(session_seed),
+    });
+
+    let stall_timeout = registry::transport(&provider)
+        .and_then(|t| t.stall_timeout_ms)
+        .map(Duration::from_millis)
+        .unwrap_or(state.config.stream_stall_timeout);
+
+    let db = state.db.clone();
+    let p_clone = provider.clone();
+    let m_clone = model.clone();
+    let cid_clone = connection_id.clone();
+    let key_clone = api_key.clone();
+    let ep_clone = endpoint.clone();
+
+    let stream_body = pipe_sse_response(
+        exec_resp.response,
+        transformer,
+        source_format,
+        provider_response_format,
+        stall_timeout,
+        move |summary| {
+            if let Some(usage) = summary.usage {
+                let rec = UsageEntry {
+                    timestamp: None,
+                    provider: Some(p_clone),
+                    model: Some(m_clone),
+                    connection_id: cid_clone,
+                    api_key: key_clone,
+                    endpoint: Some(ep_clone),
+                    tokens: usage,
+                    cost: 0.0,
+                    status: Some("success".to_string()),
+                };
+                tokio::spawn(async move {
+                    let _ = db.save_request_usage(rec).await;
+                });
+            }
+        },
+    );
+
+    let mut resp = Response::new(stream_body);
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    for (k, v) in upstream_headers {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::try_from(k.as_str()),
+            HeaderValue::try_from(v.as_str()),
+        ) {
+            h.insert(hn, hv);
+        }
+    }
+    ChatCoreResult::Success(resp)
+}
+
+struct StreamBuildArgs<'a> {
+    provider: &'a str,
+    source_format: Format,
+    target_format: Format,
+    user_agent: &'a str,
+    model: &'a str,
+    body: Value,
+    tool_name_map: Option<IndexMap<String, String>>,
+    custom_tool_names: IndexSet<String>,
+    session_id: Option<String>,
+}
+
+fn build_stream_transformer(args: StreamBuildArgs<'_>) -> SseTransformer {
+    let ua_lower = args.user_agent.to_ascii_lowercase();
+    let is_droid_cli = ua_lower.contains("droid") || ua_lower.contains("codex-cli");
+    let is_responses_provider = registry::transport(args.provider)
+        .is_some_and(|t| t.wire_format() == Format::OpenAiResponses);
+    let needs_codex_translation =
+        is_responses_provider && args.target_format == Format::OpenAiResponses && !is_droid_cli;
+
+    if needs_codex_translation {
+        let codex_target = match args.source_format {
+            Format::OpenAiResponses => Format::OpenAiResponses,
+            Format::Claude => Format::Claude,
+            Format::Antigravity | Format::Gemini | Format::GeminiCli => Format::Antigravity,
+            _ => Format::OpenAi,
+        };
+        return SseTransformer::new(StreamTransformConfig {
+            mode: StreamMode::Translate,
+            target_format: Format::OpenAiResponses,
+            source_format: codex_target,
+            provider: args.provider.to_string(),
+            model: args.model.to_string(),
+            body: args.body,
+            tool_name_map: args.tool_name_map,
+            custom_tool_names: args.custom_tool_names,
+            session_id: args.session_id,
+        });
+    }
+
+    if needs_translation(args.target_format, args.source_format) {
+        return SseTransformer::new(StreamTransformConfig {
+            mode: StreamMode::Translate,
+            target_format: args.target_format,
+            source_format: args.source_format,
+            provider: args.provider.to_string(),
+            model: args.model.to_string(),
+            body: args.body,
+            tool_name_map: args.tool_name_map,
+            custom_tool_names: args.custom_tool_names,
+            session_id: args.session_id,
+        });
+    }
+
+    SseTransformer::new(StreamTransformConfig {
+        mode: StreamMode::Passthrough,
+        target_format: args.target_format,
+        source_format: args.source_format,
+        provider: args.provider.to_string(),
+        model: args.model.to_string(),
+        body: args.body,
+        tool_name_map: args.tool_name_map,
+        custom_tool_names: args.custom_tool_names,
+        session_id: args.session_id,
+    })
+}
+
+struct NonStreamFinalize {
+    response_body: Value,
+    provider: String,
+    model: String,
+    source_format: Format,
+    target_format: Format,
+    connection_id: Option<String>,
+    api_key: Option<String>,
+    endpoint: String,
+    tool_name_map: Option<IndexMap<String, String>>,
+    custom_tool_names: Vec<String>,
+    upstream_headers: Vec<(String, String)>,
+}
+
+fn finalize_non_streaming_body(state: &AppState, args: NonStreamFinalize) -> ChatCoreResult {
+    let decloaked = decloak_tool_names(args.response_body, args.tool_name_map.as_ref());
+
+    // Extract usage and persist asynchronously
+    if let Some(usage) = extract_usage_from_response(&decloaked) {
+        let db = state.db.clone();
+        let rec = UsageEntry {
+            timestamp: None,
+            provider: Some(args.provider.clone()),
+            model: Some(args.model.clone()),
+            connection_id: args.connection_id.clone(),
+            api_key: args.api_key.clone(),
+            endpoint: Some(args.endpoint.clone()),
+            tokens: usage,
+            cost: 0.0,
+            status: Some("success".to_string()),
+        };
+        tokio::spawn(async move {
+            let _ = db.save_request_usage(rec).await;
+        });
+    }
+
+    let mut translated = if needs_translation(args.target_format, args.source_format) {
+        translate_non_streaming_response(
+            decloaked,
+            args.target_format,
+            args.source_format,
+            if args.custom_tool_names.is_empty() {
+                None
+            } else {
+                Some(&args.custom_tool_names)
+            },
+        )
+    } else {
+        decloaked
+    };
+
+    let is_claude_msg = args.source_format == Format::Claude
+        && translated.get("type").and_then(Value::as_str) == Some("message");
+    let is_responses_msg = args.source_format == Format::OpenAiResponses
+        && translated.get("object").and_then(Value::as_str) == Some("response");
+
+    // Fix finish_reason when tool_calls are present
+    if let Some(choice) = translated
+        .get_mut("choices")
+        .and_then(Value::as_array_mut)
+        .and_then(|a| a.first_mut())
+        .and_then(Value::as_object_mut)
+    {
+        let has_tools = choice
+            .get("message")
+            .and_then(|m| m.get("tool_calls"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if has_tools && choice.get("finish_reason").and_then(Value::as_str) != Some("tool_calls") {
+            choice.insert("finish_reason".into(), json!("tool_calls"));
+        }
+    }
+
+    if !is_claude_msg && !is_responses_msg {
+        if let Some(obj) = translated.as_object_mut() {
+            if !obj.contains_key("object") {
+                obj.insert("object".into(), json!("chat.completion"));
+            }
+            if !obj.contains_key("created") {
+                obj.insert("created".into(), json!(chrono::Utc::now().timestamp()));
+            }
+            obj.remove("prompt_filter_results");
+            if let Some(Value::Array(choices)) = obj.get_mut("choices") {
+                for choice in choices.iter_mut() {
+                    if let Some(cobj) = choice.as_object_mut() {
+                        cobj.remove("content_filter_results");
+                        if let Some(mobj) = cobj.get_mut("message").and_then(Value::as_object_mut) {
+                            let has_content = mobj
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty());
+                            if has_content && mobj.contains_key("reasoning_content") {
+                                mobj.remove("reasoning_content");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(usage_val) = translated.get("usage").filter(|v| v.is_object()).cloned() {
+        let buffered = add_buffer_to_usage(&usage_val);
+        let filtered = filter_usage_for_format(&buffered, args.source_format);
+        if let Some(obj) = translated.as_object_mut() {
+            obj.insert("usage".into(), filtered);
+        }
+    }
+
+    let mut headers = vec![("access-control-allow-origin".to_string(), "*".to_string())];
+    headers.extend(args.upstream_headers);
+    ChatCoreResult::Success(json_response(200, &translated, &headers))
+}
+
+fn apply_refreshed_credentials(creds: &mut Credentials, r: &RefreshedCredentials) {
+    if let Some(t) = &r.access_token {
+        creds.access_token = Some(t.clone());
+    }
+    if let Some(t) = &r.refresh_token {
+        creds.refresh_token = Some(t.clone());
+    }
+    if let Some(secs) = r.expires_in {
+        let exp = chrono::Utc::now() + chrono::Duration::seconds(secs);
+        creds.expires_at = Some(exp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+    }
+}
+
+async fn persist_refreshed_credentials(
+    db: &crate::db::Db,
+    conn_id: &str,
+    r: &RefreshedCredentials,
+) -> Result<(), crate::db::DbError> {
+    let mut patch = Map::new();
+    if let Some(t) = &r.access_token {
+        patch.insert("accessToken".into(), json!(t.expose()));
+    }
+    if let Some(t) = &r.refresh_token {
+        patch.insert("refreshToken".into(), json!(t.expose()));
+    }
+    if let Some(secs) = r.expires_in {
+        let exp = chrono::Utc::now() + chrono::Duration::seconds(secs);
+        patch.insert(
+            "expiresAt".into(),
+            json!(exp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()),
+        );
+    }
+    patch.insert("testStatus".into(), json!("active"));
+    db.update_provider_connection(conn_id, patch).await?;
+    Ok(())
+}

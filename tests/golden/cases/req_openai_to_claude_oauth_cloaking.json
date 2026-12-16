@@ -1,0 +1,66 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "claude",
+  "model": "claude-sonnet-4-20250514",
+  "provider": "claude",
+  "stream": true,
+  "credentials": {
+    "accessToken": "sk-ant-oat01-test-token-12345",
+    "rawHeaders": {
+      "x-claude-code-session-id": "11111111-1111-4111-8111-111111111111"
+    }
+  },
+  "body": {
+    "model": "x",
+    "max_tokens": 4096,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "Read",
+          "description": "Read a file",
+          "parameters": { "type": "object", "properties": { "file_path": { "type": "string" } } }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "fetch_docs",
+          "description": "Fetch docs",
+          "parameters": { "type": "object", "properties": { "topic": { "type": "string" } } }
+        }
+      },
+      {
+        "type": "web_search_20250305",
+        "name": "web_search"
+      }
+    ],
+    "tool_choice": {
+      "type": "function",
+      "function": { "name": "fetch_docs" }
+    },
+    "messages": [
+      { "role": "system", "content": "Help with coding." },
+      { "role": "user", "content": "Hello world, please check the documentation for Rust." },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "Read", "arguments": "{\"file_path\":\"a.rs\"}" }
+          },
+          {
+            "id": "call_2",
+            "type": "function",
+            "function": { "name": "fetch_docs", "arguments": "{\"topic\":\"tokio\"}" }
+          }
+        ]
+      },
+      { "role": "tool", "tool_call_id": "call_1", "content": "fn main() {}" },
+      { "role": "tool", "tool_call_id": "call_2", "content": "Tokio async runtime." }
+    ]
+  }
+}

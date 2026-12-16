@@ -1,0 +1,99 @@
+{
+  "outputs": [
+    [],
+    [
+      {
+        "id": "chatcmpl-1797444514236",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "qwen3:8b",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "reasoning_content": "Step 1"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-1797444514236",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "qwen3:8b",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "Checking..."
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-1797444514236",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "qwen3:8b",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "tool_calls": [
+                {
+                  "index": 0,
+                  "id": "call_explicit_0",
+                  "type": "function",
+                  "function": {
+                    "name": "lookup",
+                    "arguments": "{\"q\":\"rust\"}"
+                  }
+                },
+                {
+                  "index": 1,
+                  "id": "call_1_1797444514236",
+                  "type": "function",
+                  "function": {
+                    "name": "ping",
+                    "arguments": "{\"host\":\"8.8.8.8\"}"
+                  }
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-1797444514236",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "qwen3:8b",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "tool_calls"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 42,
+          "completion_tokens": 18,
+          "total_tokens": 60,
+          "prompt_tokens_details": {
+            "cached_tokens": 10
+          }
+        }
+      }
+    ],
+    []
+  ]
+}

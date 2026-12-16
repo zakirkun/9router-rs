@@ -1,0 +1,52 @@
+{
+  "body": {
+    "model": "gpt-4o",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Run tools"
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "function": {
+              "name": "read.file",
+              "arguments": "{\"path\":\"/etc/hosts\",\"limit\":10}"
+            },
+            "id": "call_msg1_tc0_readfile",
+            "type": "function"
+          },
+          {
+            "id": "badid1",
+            "function": {
+              "name": "ls",
+              "arguments": "{}"
+            },
+            "type": "function"
+          },
+          {
+            "id": "call_msg1_tc2_bash",
+            "type": "function",
+            "function": {
+              "name": "bash",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "badid1",
+        "content": "file1\nfile2"
+      },
+      {
+        "role": "user",
+        "content": "Thanks"
+      }
+    ]
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

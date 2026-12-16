@@ -1,0 +1,40 @@
+{
+  "kind": "request",
+  "source": "gemini-cli",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": false,
+  "body": {
+    "systemInstruction": "Direct string system instruction",
+    "generationConfig": {
+      "maxOutputTokens": 1024,
+      "temperature": 0.2
+    },
+    "contents": [
+      { "role": "user", "parts": [{ "text": "Check status" }] },
+      {
+        "role": "model",
+        "parts": [
+          { "functionCall": { "id": "cli_1", "name": "status", "args": { "verbose": true } } }
+        ]
+      },
+      {
+        "role": "user",
+        "parts": [
+          { "functionResponse": { "id": "cli_1", "name": "status", "response": { "result": "ok" } } }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "functionDeclarations": [
+          {
+            "name": "status",
+            "parameters": { "type": "object", "properties": { "verbose": { "type": "boolean" } } }
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "kind": "response",
+  "source": "openai",
+  "target": "openai-responses",
+  "model": "gpt-5",
+  "provider": "codex",
+  "chunks": [
+    {
+      "type": "response.created",
+      "response": { "id": "resp_1", "object": "response", "created_at": 1700000000, "status": "in_progress" }
+    },
+    {
+      "type": "response.in_progress",
+      "response": { "id": "resp_1", "object": "response", "created_at": 1700000000, "status": "in_progress" }
+    },
+    {
+      "type": "response.reasoning_summary_text.delta",
+      "item_id": "rs_1",
+      "delta": "Let me think..."
+    },
+    {
+      "type": "response.output_text.delta",
+      "item_id": "msg_1",
+      "delta": "Hello "
+    },
+    {
+      "type": "response.output_text.delta",
+      "item_id": "msg_1",
+      "delta": "world!"
+    },
+    {
+      "type": "response.output_text.done",
+      "item_id": "msg_1",
+      "text": "Hello world!"
+    },
+    {
+      "type": "response.completed",
+      "response": {
+        "id": "resp_1",
+        "status": "completed",
+        "usage": {
+          "input_tokens": 120,
+          "output_tokens": 15,
+          "total_tokens": 135,
+          "input_tokens_details": { "cached_tokens": 60 }
+        }
+      }
+    }
+  ]
+}

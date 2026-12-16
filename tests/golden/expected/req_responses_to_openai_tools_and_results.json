@@ -1,0 +1,88 @@
+{
+  "body": {
+    "model": "gpt-4o",
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Fetch weather",
+          "parameters": {
+            "type": "object",
+            "properties": {}
+          },
+          "strict": true
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "already_chat",
+          "description": "Already chat shape",
+          "parameters": {
+            "type": "object",
+            "properties": {}
+          }
+        }
+      }
+    ],
+    "messages": [
+      {
+        "role": "system",
+        "content": "Use tools carefully."
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Check weather in Hanoi and Tokyo"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"city\":\"Hanoi\"}"
+            }
+          },
+          {
+            "id": "call_2",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"city\":\"Tokyo\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "30C sunny"
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_2",
+        "content": "{\"temp\":22,\"sky\":\"clear\"}"
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hanoi is 30C and Tokyo is 22C."
+          }
+        ]
+      }
+    ]
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

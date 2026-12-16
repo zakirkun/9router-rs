@@ -1,0 +1,45 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "claude",
+  "model": "deepseek-chat",
+  "provider": "deepseek",
+  "stream": true,
+  "credentials": {
+    "apiKey": "sk-deepseek-test"
+  },
+  "body": {
+    "model": "deepseek-chat",
+    "max_tokens": 2048,
+    "context_management": { "edits": [] },
+    "tools": [
+      { "type": "web_search_20250305", "name": "web_search" },
+      { "type": "computer_20250124", "name": "computer" },
+      {
+        "type": "function",
+        "function": {
+          "name": "screenshot",
+          "description": "Capture screen",
+          "parameters": { "type": "object", "properties": {} }
+        }
+      }
+    ],
+    "messages": [
+      { "role": "user", "content": "Capture the page." },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          { "id": "call_1", "type": "function", "function": { "name": "screenshot", "arguments": "{}" } }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": [
+          { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }
+        ]
+      }
+    ]
+  }
+}

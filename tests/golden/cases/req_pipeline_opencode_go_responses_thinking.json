@@ -1,0 +1,15 @@
+{
+  "kind": "request",
+  "source": "openai-responses",
+  "target": "openai-responses",
+  "model": "deepseek-v4.1-flash",
+  "provider": "opencode-go",
+  "stream": true,
+  "body": {
+    "model": "deepseek-v4.1-flash",
+    "thinking": { "type": "enabled", "budget_tokens": 2048 },
+    "input": [
+      { "role": "user", "content": "Summarize this." }
+    ]
+  }
+}

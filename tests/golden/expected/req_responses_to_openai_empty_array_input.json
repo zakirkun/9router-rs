@@ -1,0 +1,19 @@
+{
+  "body": {
+    "model": "gpt-4o",
+    "max_tokens": 128,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "..."
+          }
+        ]
+      }
+    ]
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

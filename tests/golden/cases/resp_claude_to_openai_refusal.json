@@ -1,0 +1,33 @@
+{
+  "kind": "response",
+  "source": "openai",
+  "target": "claude",
+  "model": "claude-sonnet-4",
+  "provider": "anthropic",
+  "chunks": [
+    {
+      "type": "message_start",
+      "message": {
+        "id": "msg_refuse_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4",
+        "content": [],
+        "usage": { "input_tokens": 15, "output_tokens": 0 }
+      }
+    },
+    {
+      "type": "message_delta",
+      "delta": {
+        "stop_reason": "refusal",
+        "stop_details": {
+          "explanation": "I cannot assist with that request."
+        }
+      },
+      "usage": { "output_tokens": 8 }
+    },
+    {
+      "type": "message_stop"
+    }
+  ]
+}

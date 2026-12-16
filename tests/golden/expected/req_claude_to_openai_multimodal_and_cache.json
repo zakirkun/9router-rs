@@ -1,0 +1,112 @@
+{
+  "body": {
+    "model": "gpt-4o",
+    "messages": [
+      {
+        "role": "system",
+        "content": "System line 1.\nSystem line 2."
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Check this photo"
+          },
+          {
+            "type": "image_url",
+            "image_url": {
+              "url": "data:image/png;base64,AAAA"
+            }
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": "Running both tools.",
+        "tool_calls": [
+          {
+            "id": "toolu_1",
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "arguments": "{\"id\":\"42\"}"
+            }
+          },
+          {
+            "id": "toolu_2",
+            "type": "function",
+            "function": {
+              "name": "snap",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "toolu_1",
+        "content": "Found item"
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "toolu_2",
+        "content": "[No response received]"
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "[Image from tool result toolu_1]"
+          },
+          {
+            "type": "image_url",
+            "image_url": {
+              "url": "data:image/jpeg;base64,BBBB"
+            }
+          }
+        ]
+      }
+    ],
+    "stream": true,
+    "max_tokens": 32000,
+    "temperature": 0.5,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "lookup",
+          "description": "Lookup item",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "snap",
+          "description": "Capture screen",
+          "parameters": {
+            "type": "object",
+            "properties": {}
+          }
+        }
+      }
+    ],
+    "tool_choice": {
+      "type": "function",
+      "function": {
+        "name": "lookup"
+      }
+    }
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

@@ -1,0 +1,26 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "claude",
+  "model": "claude-sonnet-4-20250514",
+  "provider": "anthropic",
+  "stream": true,
+  "credentials": {
+    "apiKey": "sk-ant-api-test"
+  },
+  "body": {
+    "model": "x",
+    "max_tokens": 512,
+    "temperature": 0.2,
+    "messages": [
+      {
+        "role": "system",
+        "content": "Be brief."
+      },
+      {
+        "role": "user",
+        "content": "Hello"
+      }
+    ]
+  }
+}

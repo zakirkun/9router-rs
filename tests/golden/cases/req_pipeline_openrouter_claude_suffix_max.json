@@ -1,0 +1,14 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "claude-sonnet-4(max)",
+  "provider": "openrouter",
+  "stream": true,
+  "body": {
+    "model": "claude-sonnet-4(max)",
+    "messages": [
+      { "role": "user", "content": "Analyze this carefully." }
+    ]
+  }
+}

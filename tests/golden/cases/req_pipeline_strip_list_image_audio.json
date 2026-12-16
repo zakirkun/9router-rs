@@ -1,0 +1,28 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "stripList": ["image", "audio"],
+  "body": {
+    "model": "gpt-4o",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          { "type": "text", "text": "Describe this:" },
+          { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } },
+          { "type": "input_audio", "input_audio": { "data": "BBBB", "format": "wav" } }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          { "type": "image_url", "image_url": { "url": "https://example.com/x.png" } }
+        ]
+      }
+    ]
+  }
+}

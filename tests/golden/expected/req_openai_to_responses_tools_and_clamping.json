@@ -1,0 +1,59 @@
+{
+  "body": {
+    "model": "gpt-5",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Run tools"
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "name": "read_file",
+        "arguments": "{\"path\":\"/etc/hosts\"}"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_bad_json",
+        "name": "ping",
+        "arguments": "{}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "output": "127.0.0.1 localhost"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_bad_json",
+        "output": "{\"ok\":true}"
+      }
+    ],
+    "stream": true,
+    "store": false,
+    "instructions": "",
+    "tools": [
+      {
+        "type": "function",
+        "name": "read_file",
+        "description": "Read a file",
+        "parameters": {
+          "type": "object",
+          "properties": {}
+        },
+        "strict": true
+      },
+      {
+        "type": "web_search_preview"
+      }
+    ]
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

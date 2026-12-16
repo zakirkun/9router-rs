@@ -1,0 +1,359 @@
+# MIGRATION_AUDIT.md — 9router (JS/Next.js) → ninerouter (Rust)
+
+Reference: `https://github.com/decolua/9router` cloned (depth 1) into `./_reference_9router`
+(package `9router-app` v0.6.3, CLI package `9router`). This document is the Phase‑1 audit and
+the running log of every design decision, trade‑off and parity gap for the Rust rewrite.
+
+---
+
+## 1. What the reference is
+
+9Router is a **local AI routing gateway + Next.js dashboard**. It exposes OpenAI/Anthropic/
+Gemini/Responses‑compatible endpoints (`/v1/*`, `/v1beta/*`) and routes traffic across ~150
+upstream provider definitions with request/response format translation, model‑combo fallback,
+multi‑account fallback with per‑model cooldown locks, OAuth/API‑key credential management,
+token refresh, usage tracking and an optional cloud sync.
+
+### Size (non‑UI JavaScript, measured)
+
+| Area | Files | Lines |
+|---|---:|---:|
+| `open-sse/executors` | 68 | 21 568 |
+| `open-sse/services` | 70 | 13 049 |
+| `open-sse/translator` | 55 | 10 838 |
+| `open-sse/providers` (registry + caps + pricing) | 169 | 10 572 |
+| `open-sse/handlers` | 67 | 8 016 |
+| `open-sse/utils` | 41 | 7 795 |
+| `open-sse/{config,rtk,shared,lib,transformer}` | 66 | 7 337 |
+| `src/sse` (app glue) | 19 | 3 687 |
+| `src/lib` (DB, auth, network, oauth…) | 140 | 17 089 |
+| `src/app/api` (182 route handlers) | 182 | 17 501 |
+| `src/app` incl. React dashboard | 304 | 51 190 |
+| `src/shared`, `src/mitm`, `src/store` | 122 | 16 902 |
+| `cli/src` (npm launcher/tray) | 23 | 5 987 |
+| `tests/unit` (vitest) | 485 | 61 655 |
+
+≈150 k lines of runtime JS excluding the React UI and tests.
+
+### Runtime, entrypoints, build
+
+* Node ≥ 20.18 (`.nvmrc`), Next.js 16 (App Router, `output: "standalone"`), React 19.
+* `custom-server.js` wraps Next's HTTP server: derives the client IP from the TCP socket, strips
+  attacker‑controlled `X-Forwarded-For`/`x-9r-*` headers, stamps `x-9r-real-ip` +
+  per‑process `x-9r-peer-token`, sets `x-9r-via-proxy` when forwarding headers were present,
+  downgrades `h2c` upgrades, starts the background token refresher.
+* `next.config.mjs` rewrites: `/v1/v1/:p*→/api/v1/:p*`, `/v1/v1→/api/v1`, `/codex/:p*→/api/v1/responses`,
+  `/responses→/api/v1/responses`, `/systemone→/api/v1/systemone`, `/v1beta/:p*→/api/v1beta/:p*`,
+  `/v1beta→/api/v1beta`, `/v1/:p*→/api/v1/:p*`, `/v1→/api/v1`. Body limit
+  `NINEROUTER_PROXY_CLIENT_MAX_BODY_SIZE` (default `128mb`).
+* `src/proxy.js` + `src/dashboardGuard.js` = Next middleware (auth gate, see §5).
+* Dockerfile: node:22‑alpine multi‑stage, `PORT=20128 HOSTNAME=0.0.0.0 DATA_DIR=/app/data`,
+  `node custom-server.js`, `su-exec` to user `node`.
+* CLI (`cli/cli.js`, npm `9router`): `-p/--port` (20128), `-H/--host` (0.0.0.0), `-n/--no-browser`,
+  `-l/--log`, `-t/--tray`, `--skip-update`, `-h/--help`, `-v/--version`; subcommands
+  `xai video`, `connect <url>`, `show`. Spawns the standalone server, manages PID file, tray,
+  auto‑update, cloudflared tunnel.
+
+---
+
+## 2. End‑to‑end request lifecycle (`POST /v1/chat/completions`, `/v1/messages`, `/v1/responses`)
+
+1. **Middleware** (`dashboardGuard.proxy`): `/v1*`, `/api/v1*`, `/v1beta*`, `/codex*`, `/responses`
+   are “public LLM API”. Allowed if the request is local (loopback peer, no proxy hop, loopback
+   `Origin` if present), or carries the CLI token header `x-9r-cli-token`, or a valid API key
+   (`Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, `?key=`). Otherwise
+   `401 {"error":"API key required for remote API access"}`.
+2. **Route** (`src/app/api/v1/{chat/completions,messages,responses}/route.js`): `OPTIONS` → CORS
+   (`*`, `GET, POST, OPTIONS`, `*`); `POST` → `handleChat`.
+3. **`src/sse/handlers/chat.js` `handleChat`**
+   * parse JSON (`400 Invalid JSON body`), strip `[1m]` context marker from model,
+     Claude‑Code compaction model override header, session identity.
+   * `settings.requireApiKey` → `401 Missing API key` / `401 Invalid API key`
+     (key must exist, be active and not expired).
+   * missing model → `400 Missing model`; per‑key access allow list → `403`.
+   * bypass handler (warm‑up / title‑generation short‑circuit, `ccFilterNaming`).
+   * **combo** (`model` without `/` matching a combo name) → `handleComboChat`
+     (`fallback` | `round-robin` sticky | `smart` | `fusion`), per‑combo strategy in
+     `settings.comboStrategies[name]`.
+   * capacity adapter (vision/pdf/audio auto‑switch) for single models.
+   * `handleSingleModelChat`: `getModelInfo` → `{provider, model}`; account loop:
+     `getProviderCredentials(provider, excluded, model)` → `checkAndRefreshToken` →
+     `handleChatCore` → on failure `markAccountUnavailable` (+cooldown lock
+     `modelLock_<model>` in the connection row) and retry next account; all locked →
+     `503 {"error":{"message":"[p/m] … (reset after Xs)"}}` + `retry-after`; none →
+     `404 No active credentials for provider: X`.
+4. **`open-sse/handlers/chatCore.js` `handleChatCore`**
+   * source format = endpoint (`/v1/responses`→`openai-responses`, `/v1/messages`→`claude`,
+     chat + `input[]`→`openai`) else body sniffing (`detectFormat`).
+   * target format: per‑model `targetFormat`/`supportedFormats`, multi‑endpoint `transports[]`
+     matching the source format, else provider `format`; `openai-compatible-*` nodes use
+     `apiType` (`chat`|`responses`), `anthropic-compatible-*` → `claude`.
+   * provider‑level thinking override, upstream model id resolution (tier suffix `(high)`),
+     streaming decision (`body.stream !== false`, `forceStream`, `Accept: application/json`).
+   * native passthrough (Claude Code → claude/anthropic family, Codex → codex …) or
+     `translateRequest(source→openai→target)` + tool dedupe + token savers (RTK, headroom,
+     caveman, ponytail, custom prompt, pxpipe – all fail‑open).
+   * `executor.execute()` with connect timeout (`FETCH_CONNECT_TIMEOUT_MS`, 60 s) and status
+     retry table (`502×3/3s, 503×3/2s, 504×2/3s, 429×0`, provider overrides), multi‑URL fallback.
+   * 401/403 → `refreshCredentials` (×3) → retry once.
+   * upstream error → `parseUpstreamError` → `createErrorResult(status, "[status]: msg")`.
+   * forced SSE→JSON (provider forces streaming but client wants JSON), non‑streaming
+     translation, or streaming transform (`utils/stream.js`) with stall watchdog
+     (`STREAM_STALL_TIMEOUT_MS` 360 s) and terminal error frames.
+5. **Usage**: `extractUsage`/`mergeUsage`/`estimateUsage` (+2000 token buffer on client‑visible
+   usage), `usageHistory` row, request log line, request details (observability).
+
+### Combo + account fallback decision table (`open-sse/config/errorConfig.js`)
+
+Rules evaluated top→bottom; text rules match a lower‑cased substring of the error message:
+
+| Rule | Effect |
+|---|---|
+| provider‑scoped text rules (codex/codebuddy‑intl/nvidia) | fixed cooldown / backoff / model‑scoped |
+| `no credentials` | 2 min |
+| `request not allowed` | 5 s |
+| `improperly formed request` | 2 min |
+| `rate limit`, `too many requests`, `rate_limit_exceeded`, `tokens per minute`, `requests per minute`, `exceeded your current quota`, `quota exceeded`, `insufficient credit`, `credit balance is too low`, `capacity`, `overloaded` | exponential backoff (2 s·2^(level‑1), max 5 min, level ≤ 15) |
+| status 401/402/403/404 | 2 min |
+| status 429 | backoff |
+| other 4xx (not 401/402/403/429) | **request‑scoped**: no fallback, no cooldown (combo still advances) |
+| anything else | transient 30 s |
+
+Provider‑reported resets (`resetsAtMs`) override and are capped at 30 min except
+`antigravity`/`claude`. GitHub “additional usage limit” 402 locks the whole account until the
+next UTC month.
+
+Account selection: `fill-first` (priority order) or `round-robin` with sticky limit
+(`providerStrategies[id].stickyRoundRobinLimit` → `settings.stickyRoundRobinLimit` → 3),
+guarded by a global selection mutex. Locks are flat fields `modelLock_<model>` /
+`modelLock___all` holding ISO expiry timestamps inside the connection `data` JSON.
+
+---
+
+## 3. External compatibility contracts
+
+### HTTP surface (LLM)
+
+| Path | Method | Notes |
+|---|---|---|
+| `/v1/chat/completions` | POST, OPTIONS | OpenAI chat; also accepts Claude/Gemini/Responses bodies (auto‑detected) |
+| `/v1/messages` | POST, OPTIONS | Anthropic Messages |
+| `/v1/messages/count_tokens` | POST, OPTIONS | char/4 estimate `{"input_tokens":N}`; invalid JSON → `400 {"error":"Invalid JSON body"}` |
+| `/v1/responses` (+`/codex/*`, `/responses`) | POST, OPTIONS | OpenAI Responses API |
+| `/v1/models`, `/v1` | GET, OPTIONS | `{"object":"list","data":[…]}` |
+| `/v1/embeddings` | POST, OPTIONS | OpenAI embeddings |
+| `/v1beta/models`, `/v1beta/models/{model}:{generateContent|streamGenerateContent}` | GET/POST | Gemini native |
+| `/v1/audio/*`, `/v1/images/*`, `/v1/videos/*`, `/v1/search`, `/v1/web/fetch`, `/v1/systemone` | various | media/search modalities |
+
+Error envelope (`buildErrorBody`): `{"error":{"message","type","code"}}` with
+`400 invalid_request_error/bad_request`, `401 authentication_error/invalid_api_key`,
+`402 billing_error/payment_required`, `403 permission_error/insufficient_quota`,
+`404 invalid_request_error/model_not_found`, `406 …/model_not_supported`,
+`429 rate_limit_error/rate_limit_exceeded`, `500/502/503/504 server_error/…`; other ≥500 →
+`server_error/internal_server_error`, other 4xx → `invalid_request_error/""`.
+All error responses carry `Access-Control-Allow-Origin: *`. Streaming responses use
+`Content-Type: text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`,
+`Access-Control-Allow-Origin: *`. Upstream headers `retry-after`, `x-should-retry` and
+`anthropic-ratelimit-*` are forwarded.
+
+### Management API (dashboard)
+
+`/api/health` (`{"ok":true}`), `/api/version`, `/api/init`, `/api/auth/{login,logout,status}`,
+`/api/settings` (GET/PATCH), `/api/settings/require-login`, `/api/keys` + `/api/keys/[id]`,
+`/api/providers` + `/api/providers/[id]` (+test/models), `/api/provider-nodes(+/[id])`,
+`/api/combos(+/[id])`, `/api/models/alias`, `/api/models/custom`, `/api/models/disabled`,
+`/api/pricing`, `/api/usage/*`, `/api/oauth/[provider]/[action]`, `/api/cli-tools/*`,
+`/api/tunnel/*`, `/api/translator/*`, `/api/proxy-pools/*`, … (182 handlers).
+
+### Environment variables
+
+`PORT` (20128), `HOSTNAME` (0.0.0.0), `DATA_DIR` (Windows `%APPDATA%\9router`, else `~/.9router`),
+`JWT_SECRET` (else persisted `DATA_DIR/jwt-secret`), `INITIAL_PASSWORD` (`123456`),
+`API_KEY_SECRET` (`endpoint-proxy-api-key-secret`), `MACHINE_ID_SALT` (`endpoint-proxy-salt`),
+`AUTH_COOKIE_SECURE`, `TRUST_PROXY`, `ENABLE_REQUEST_LOGS`, `BASE_URL`/`NEXT_PUBLIC_BASE_URL`,
+`CLOUD_URL`/`NEXT_PUBLIC_CLOUD_URL`, `HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY` (+lowercase),
+`FETCH_CONNECT_TIMEOUT_MS` (60000), `STREAM_STALL_TIMEOUT_MS` (360000),
+`STREAM_FIRST_CHUNK_TIMEOUT_MS` (200000), `RESPONSES_JSON_IDLE_TIMEOUT_MS` (120000),
+`EMPTY_PEEK_DEADLINE_MS` (45000), `FETCH_KEEPALIVE_TIMEOUT_MS` (4000), `SEARXNG_URL`,
+`HEADROOM_URL`, `NINEROUTER_PROXY_CLIENT_MAX_BODY_SIZE` (128mb), `NODE_ENV`.
+
+### Persistence (SQLite, `DATA_DIR/db/data.sqlite`, schema version 2)
+
+Tables: `_meta(key,value)`, `settings(id=1,data JSON)`, `providerConnections(id, provider,
+authType, name, email, priority, isActive, data JSON, createdAt, updatedAt)`,
+`providerNodes(id,type,name,data,createdAt,updatedAt)`, `proxyPools`, `apiKeys(id, key UNIQUE,
+name, machineId, isActive, createdAt, accessRestricted, accessAllow, note, limitType,
+limitValue, limitReset, expiresAt)`, `combos(id, name UNIQUE, kind, models JSON, createdAt,
+updatedAt)`, `kv(scope,key,value)` (scopes `modelAliases`, `customModels`, `mitmAlias`,
+`pricing`, `disabledModels`…), `usageHistory`, `usageDaily`, `requestDetails`.
+PRAGMAs: WAL, synchronous NORMAL, foreign_keys ON, busy_timeout 5000.
+Connection rows are `{...data, id, provider, …}` (flat JSON merge; lock keys live in `data`).
+Settings = `{...DEFAULT_SETTINGS, ...stored}`; defaults include `requireLogin:true`,
+`requireApiKey:true`, `fallbackStrategy` (implicit `fill-first`), `stickyRoundRobinLimit:3`,
+`comboStrategy:"fallback"`, `comboStickyRoundRobinLimit:1`, `rtkEnabled:true`, …
+
+API keys: `sk-{machineId16}-{keyId6}-{hmac_sha256(API_KEY_SECRET, machineId+keyId)[0..8]}`;
+machine id = `sha256(rawMachineId + salt [+ cliSecret])[0..16]`, raw id persisted in
+`DATA_DIR/machine-id`.
+
+Dashboard auth: bcrypt `settings.password` (else `INITIAL_PASSWORD`/`123456`), HS256 JWT cookie
+`auth_token` (24 h, HttpOnly, SameSite=Lax, Secure if `AUTH_COOKIE_SECURE=true` or
+`x-forwarded-proto: https`), in‑memory progressive login lockout (5 fails → 30 s, 2 m, 10 m, 30 m;
+1 h window). Remote login with the untouched default password is refused (`403`,
+`mustChangePassword`).
+
+---
+
+## 4. File → feature mapping (reference → Rust target)
+
+| Reference file(s) | Feature | Rust module |
+|---|---|---|
+| `cli/cli.js` (flags), `custom-server.js` | CLI flags, server bootstrap, peer‑IP hygiene | `src/cli.rs`, `src/main.rs`, `src/server/peer.rs` |
+| `next.config.mjs` rewrites | path aliases `/v1/v1`, `/codex/*`, `/responses`, `/v1beta` | `src/server/mod.rs` |
+| `src/dashboardGuard.js`, `src/proxy.js` | auth gate (public LLM API, protected API, local‑only) | `src/server/guard.rs` |
+| `src/lib/dataDir.js`, `src/lib/db/*` | data dir, SQLite schema, repos | `src/config.rs`, `src/db/*` |
+| `src/lib/auth/*`, `api/auth/*` | JWT cookie session, login limiter, bcrypt | `src/auth/*`, `src/server/api/auth.rs` |
+| `src/shared/utils/apiKey.js`, `machineId.js`, `keyLimits.js`, `keyAccess.js` | API key format/validation, machine id | `src/auth/api_key.rs`, `src/auth/machine_id.rs` |
+| `open-sse/providers/registry/*`, `providers/index.js`, `config/providerModels.js` | provider registry/transport/model tables | `assets/registry.json` + `src/registry/*` |
+| `open-sse/services/model.js`, `src/sse/services/model.js` | model parsing/alias/combo/node resolution | `src/routing/model.rs` |
+| `open-sse/services/accountFallback.js`, `config/errorConfig.js` | error classification, backoff, locks | `src/routing/fallback.rs` |
+| `src/sse/services/auth.js` | credential selection, mark/clear unavailable | `src/routing/credentials.rs` |
+| `open-sse/services/combo.js` | combo fallback/round‑robin | `src/routing/combo.rs` |
+| `open-sse/services/provider.js`, `translator/formats.js` | format detection, target format | `src/formats.rs` |
+| `open-sse/translator/**` | request/response translation | `src/translator/**` |
+| `open-sse/executors/base.js`, `default.js` | upstream HTTP call, auth headers, retries, refresh | `src/executor/*` |
+| `open-sse/utils/stream*.js`, `sse*.js`, `usageTracking.js`, `streamHandler.js` | SSE transform, usage, stall watchdog | `src/stream/*`, `src/usage.rs` |
+| `open-sse/handlers/chatCore*.js` | core orchestration, non‑stream, sse→json | `src/handlers/chat_core.rs`, `src/handlers/non_stream.rs` |
+| `src/sse/handlers/chat.js` | request entry, auth, combo, account loop | `src/handlers/chat.rs` |
+| `api/v1/messages/count_tokens` | token estimate | `src/handlers/count_tokens.rs` |
+| `api/v1/models` | model listing | `src/handlers/models.rs` |
+| `src/sse/handlers/embeddings.js`, `handlers/embeddingsCore.js` | embeddings | `src/handlers/embeddings.rs` |
+| `api/keys`, `api/combos`, `api/providers`, `api/provider-nodes`, `api/models/alias`, `api/settings` | management CRUD | `src/server/api/*` |
+| `open-sse/utils/error.js` | error envelopes | `src/error.rs` |
+| React dashboard `src/app/(dashboard)` | UI | static asset fallback (`--static-dir`) + embedded minimal status page |
+
+---
+
+## 5. Edge cases captured for parity
+
+* `detectFormat` precedence: Responses (`input` w/o `messages`) → Antigravity envelope →
+  Gemini `contents[]` → OpenAI‑only fields (`stream_options`, `response_format`, `logprobs`,
+  `n`, penalties, `logit_bias`, `user`) → Claude heuristics → OpenAI default.
+* `/v1/chat/completions` with `input[]` is treated as **openai** (Cursor CLI quirk).
+* Combo lookup only for model strings without `/`; provider‑node prefixes never shadow built‑in
+  provider ids/aliases; bare `claude-*` falls back to the `claude` OAuth provider when no
+  `anthropic` connection is active.
+* Model prefix inference: `codex-auto-review`, `gpt-5.x/6.x/daybreak/reserve`→codex,
+  `claude-`→anthropic, Bedrock profile ids → bedrock, `gemini-`, `gpt-`, `o1/o3/o4`→openai,
+  `deepseek-`→openrouter, else openai.
+* Passthrough SSE: invalid ids (`chat`, `completion`, `<8 chars`) are rewritten to
+  `chatcmpl-…`; missing `object`/`created` injected; Azure `prompt_filter_results`/
+  `content_filter_results` stripped; empty `tool_calls: []` deltas stripped; non‑JSON data
+  lines dropped; tool‑call ids minted per index; finish chunk gets usage (estimated or
+  buffered +2000); `[DONE]` appended unless upstream sent it (not for Gemini family).
+* Non‑SSE upstream content type on a streaming request (HTML error page) → JSON error with
+  sanitized `<title>` (≤160 chars).
+* Streaming abort after headers → terminal frame: OpenAI `data: {"error":…}` + `[DONE]`,
+  Claude `event: error`, Responses `response.failed` + `[DONE]`.
+* `unavailableResponse` uses lower‑case `retry-after` seconds (≥1) and message suffix
+  `(reset after 1m 5s)`.
+* `formatRetryAfter`: `reset after 1h 2m 3s`, `reset after 0s` when past.
+
+---
+
+## 6. Scope decisions & trade‑offs (Rust rewrite)
+
+The reference is ~150 k lines of runtime JS spanning 150 providers, ~60 bespoke executors,
+browser automation (Playwright for “web” providers), an HTTPS MITM proxy, tunnels, tray UI and
+cloud sync. A literal line‑for‑line port in one run is not feasible; the rewrite therefore
+targets **behavioral parity of the gateway core** with every deferral documented here and in
+the README parity matrix. Decisions:
+
+1. **Provider registry is data, not code.** `scripts/export_registry.mjs` evaluates the JS
+   registry (through a small ESM loader that resolves the `@/` alias) and snapshots the
+   *computed* `PROVIDERS`, `PROVIDER_MODELS`, `PROVIDER_OAUTH` tables into
+   `assets/registry.json`, which is embedded with `include_str!`. This yields exact parity of
+   base URLs, formats, headers, auth descriptors, retry overrides and model tables for all
+   providers without hand‑porting 151 files.
+2. **Golden‑fixture differential testing.** `scripts/parity/gen_golden.mjs` runs the
+   reference translators (unmodified JS) over a fixture corpus and writes expected outputs
+   into `tests/golden/`. Rust tests replay the same inputs and compare JSON (volatile ids and
+   timestamps normalized). This is the primary parity mechanism for translation.
+3. **SQLite schema is byte‑compatible** with the reference (same tables/columns/JSON
+   encodings) so an existing `DATA_DIR/db/data.sqlite` can be opened by either
+   implementation. `rusqlite` (bundled) behind `spawn_blocking`.
+4. **Executors.** The generic `DefaultExecutor` (OpenAI‑compatible, Claude‑format,
+   Gemini‑format, multi‑transport, `openai-compatible-*`/`anthropic-compatible-*` nodes,
+   registry auth descriptors and header hooks, retry table, multi‑URL fallback, connect
+   timeout, generic OAuth refresh grants) is ported. Bespoke binary/browser executors
+   (cursor protobuf, kiro EventStream, *‑web Playwright providers, windsurf, qoder,
+   antigravity cloaking, bedrock SigV4, …) are **deferred**; those providers fall back to the
+   default executor, matching how the reference treats unknown providers.
+5. **Token savers** (RTK, headroom, caveman, ponytail, pxpipe, custom prompt) are fail‑open
+   optimizations; deferred (requests are forwarded unmodified, which is the reference
+   behavior when the savers are disabled).
+6. **Dashboard UI.** The Next.js dashboard depends on React Server Components and Next route
+   handlers; it is not statically exportable. The Rust binary keeps the management API
+   contracts and serves static assets from `--static-dir` / `NINEROUTER_STATIC_DIR` with SPA
+   fallback, plus a small embedded status page (rust‑embed) at `/` when no static dir is set.
+7. **Out of scope** (documented as deferred): MITM proxy (`src/mitm`), tunnels/tailscale,
+   tray, auto‑update, cloud sync, OIDC/SAML SSO, media modalities (TTS/STT/image/video/
+   search/fetch/systemone), smart/fusion combo strategies, capacity adapter, quota
+   recovery probes, Playwright runtime, MCP plugins, translator console.
+
+Further decisions are appended in §8 as implementation proceeds.
+
+---
+
+## 7. Differential / parity verification log
+
+### 7.1 Golden translator differential harness (unmodified JS vs Rust)
+Every golden expectation file in `tests/golden/expected/*.json` is generated directly by executing the unmodified reference JavaScript translators under `./_reference_9router` via Node.js (`node --no-warnings --import ./scripts/parity/register.mjs scripts/parity/gen_golden.mjs`) and compared structurally (including JSON key insertion order via `serde_json` `preserve_order`) by `cargo test --test golden`:
+
+| Suite / Area | Golden Cases | Result | Coverage |
+|---|---|---|---|
+| Pipeline & shared concerns (M2) | 20 | **PASS** | `thinkingUnified` capture/apply/extract, tool-call repair, `filterToOpenAIFormat`, session IDs, capability overrides |
+| Claude bidirectional + cloaking (M3) | 26 | **PASS** | `openai ↔ claude` request & streaming SSE response, OAuth cloaking & CCH signing, cache anchoring, thinking signatures, non-stream body conversion |
+| Gemini / Gemini CLI / Antigravity / Vertex / Ollama (M4) | 26 | **PASS** | `openai ↔ gemini`, `gemini-cli` envelope, `antigravity`, `vertex`, `ollama` request & streaming SSE response |
+| OpenAI Responses API & SSE→JSON folding (M5) | 25 | **PASS** | `openai ↔ openai-responses` request & streaming SSE response, custom freeform tools, reasoning continuity, SSE-to-JSON response folding |
+| **Total golden fixtures** | **92** *(overlapping cross-format cases)* | **92 / 92 PASS** (`0.48s`) | Verified against unmodified `./_reference_9router` JS outputs (`2` intentional invalid-input throw assertions also verified) |
+
+### 7.2 End-to-end integration & unit suites
+- **Unit tests (`cargo test --lib`)**: **170 / 170 PASS** (`1.38s`) covering format detection, registry lookups, error envelopes, SQLite schema/repos, auth/JWT/bcrypt/lockout, routing/fallback/credentials/combos, executor HTTP/proxy/retries, SSE streaming/usage, and all translator edge cases.
+- **Integration tests (`cargo test --test integration`)**: **11 / 11 PASS** (`13.12s`) against local `axum` mock upstream servers covering:
+  1. CLI flags, `RuntimeConfig` precedence, `/api/health`, `/api/init`, `/api/version`, embedded UI & `--static-dir` SPA fallback.
+  2. `dashboardGuard` peer-IP hygiene (spoofed `X-Forwarded-For` ignored from non-loopback), 5-fail progressive login lockout, remote default-password `403 mustChangePassword`, full `/api/{settings,providers,provider-nodes,combos,keys,models/alias,usage/history}` CRUD.
+  3. OpenAI chat completions (non-stream & SSE streaming) with `/v1/v1/*` and `/api/v1/*` rewrites and SQLite usage recording.
+  4. Bidirectional cross-format translation (OpenAI ↔ Claude) end-to-end across HTTP + SSE.
+  5. Multi-account fallback, per-model cooldown lock (`modelLock_*`) isolation, and `503` + `Retry-After` when exhausted.
+  6. Combo fallback and zero-content stream failover across seats.
+  7. Upstream HTTP 200 HTML error page blocking (sanitized verbatim JSON response without false cooldown) and stream stall watchdog terminal SSE error frame.
+  8. Restricted API key enforcement (`403` on disallowed model, filtered `/v1/models`), `/v1/messages/count_tokens`, `/v1/embeddings`, and `/v1beta/models/{model}:generateContent`.
+  9. Upstream `502` automatic retry and connect-header timeout failover (`503` + `"did not send response headers"`).
+  10. Sticky round-robin combo seat rotation.
+  11. OpenAI Responses API + `/codex/*` rewrites + forced-stream SSE→JSON folding.
+- **Frontend verification (`web/`)**: `svelte-check --tsconfig ./tsconfig.json` (**0 errors, 0 warnings**) and `vite build` (`@sveltejs/adapter-static` → `ui/`, 24.87 kB CSS / 5.51 kB gzip).
+
+### 7.3 Release build & smoke benchmark (`x86_64-pc-windows-msvc`)
+Built with `[profile.release]` (`lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`, `opt-level = 3`), embedding `assets/registry.json`, bundled SQLite 3, and the compiled SvelteKit + Tailwind CSS dashboard (`ui/`):
+
+| Metric | Measured Value |
+|---|---|
+| Release binary size (`target/release/ninerouter.exe`) | **10.77 MB** (`11,291,136 bytes`) |
+| Cold startup (fresh `DATA_DIR`, SQLite v2 migration, JWT/machine-id init → `GET /api/health` 200) | **654 ms** |
+| Idle memory footprint (post-start) | **11.27 MB** Working Set / **3.05 MB** Private Memory |
+| Memory footprint after serving dashboard, CSS asset & `/v1/models` | **15.84 MB** Working Set / **7.14 MB** Private Memory |
+| Embedded asset caching (`/_app/immutable/*`) | `200 OK`, `Cache-Control: public, max-age=31536000, immutable` |
+
+---
+
+## 8. Implementation decision log
+
+1. **Compile-time provider registry snapshot (`assets/registry.json`)**: Rather than executing 151 JS registry files at runtime, `scripts/export_registry.mjs` exports the exact computed `PROVIDERS`, `PROVIDER_MODELS`, `PROVIDER_OAUTH`, and `REGISTRY` metadata from `./_reference_9router` into `assets/registry.json`, embedded with `include_str!`. Re-running the script refreshes the snapshot deterministically.
+2. **Exact JSON key insertion order (`serde_json/preserve_order`)**: Enabled `preserve_order` across the crate so translated OpenAI/Claude/Gemini/Responses JSON objects preserve exact JS property insertion order for byte-accurate golden parity and prompt-cache prefix stability.
+3. **Zero-unsafe & panic-free runtime policy**: Enforced `#![forbid(unsafe_code)]` and clippy warnings-as-errors (`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro`) across all non-test runtime code.
+4. **Blocking SQLite isolation (`spawn_blocking`)**: `rusqlite` runs behind a dedicated `std::sync::Mutex<Connection>` accessed solely inside `tokio::task::spawn_blocking`, ensuring no `std::sync::MutexGuard` is ever held across an `.await` point while keeping WAL schema v2 byte-compatible with `decolua/9router`'s `DATA_DIR/db/data.sqlite`.
+5. **Streaming HTTP 200 HTML error page parity**: During M15 integration testing, verified `chat_core.rs` returns a sanitized JSON error body directly (matching `streamingHandler.js`) when an upstream returns HTTP 200 with `text/html` instead of treating it as a retryable account cooldown error.
+6. **SvelteKit + Tailwind CSS management dashboard (`web/` → `ui/`)**: Added a full static SPA dashboard built with SvelteKit 2, Svelte 5 runes, Tailwind CSS v4, and `@sveltejs/adapter-static` covering Login, Overview, Providers & Custom Nodes, Model Combos, API Keys (with model allow-lists and USD/token quota progress), Models & Aliases, Usage History, and Settings & Password Rotation. Compiled assets live in `ui/` and are embedded directly into the Rust binary via `rust-embed` (with `--static-dir` override preserved and `immutable` caching on `/_app/immutable/*`). Multi-stage `Dockerfile` builds `web/` in a `node:22-alpine` stage before compiling the Rust binary.
+7. **Deferred non-core subsystems**: Per §6.5, optional desktop/host subsystems (MITM proxy, tunnels/Tailscale, tray app, cloud sync, OIDC/SAML SSO, token-saver sidecars, Playwright web providers, TTS/STT/image/video/search modalities, and LLM-judge `smart`/`fusion` combo strategies) remain cleanly deferred out of the lean single-binary gateway while keeping all SQLite tables and management API contracts forward-compatible.
+8. **Zero third-party OAuth secrets in source control**: `scripts/export_registry.mjs` strips `clientSecret` fields and third-party Google OAuth client IDs/secrets (`*.apps.googleusercontent.com`, `GOCSPX-*`) from `assets/registry.json`. Operators enabling OAuth token refresh for providers like Gemini/iFlow/Kimi supply credentials at runtime via `NINEROUTER_OAUTH_<PROVIDER>_CLIENT_ID` and `NINEROUTER_OAUTH_<PROVIDER>_CLIENT_SECRET`.

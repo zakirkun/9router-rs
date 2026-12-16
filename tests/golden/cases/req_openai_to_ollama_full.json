@@ -1,0 +1,60 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "ollama",
+  "model": "qwen3:8b",
+  "provider": "ollama",
+  "stream": true,
+  "body": {
+    "model": "qwen3:8b",
+    "temperature": 0.25,
+    "max_tokens": 512,
+    "top_p": 0.8,
+    "messages": [
+      { "role": "system", "content": "System prompt" },
+      { "role": "user", "content": "" },
+      {
+        "role": "user",
+        "content": [
+          { "type": "text", "text": "Line 1" },
+          { "type": "image_url", "image_url": { "url": "data:image/png;base64,QUFBQQ==" } },
+          { "type": "image_url", "image_url": "data:image/jpeg;base64,QkJCQg==" },
+          { "type": "text", "text": "Line 2" }
+        ]
+      },
+      { "role": "assistant", "content": "" },
+      {
+        "role": "assistant",
+        "content": "Calling tools",
+        "tool_calls": [
+          {
+            "id": "ol_call_1",
+            "index": 1,
+            "type": "function",
+            "function": { "name": "weather", "arguments": "{\"city\":\"Tokyo\"}" }
+          },
+          {
+            "id": "ol_call_2",
+            "type": "function",
+            "function": { "name": "broken_args", "arguments": "{not valid json" }
+          }
+        ]
+      },
+      { "role": "tool", "tool_call_id": "ol_call_1", "content": "Sunny 22C" },
+      { "role": "tool", "tool_call_id": "orphan_named", "name": "fallback_tool", "content": "ok" },
+      { "role": "tool", "tool_call_id": "orphan_unnamed", "content": "ok2" },
+      { "role": "tool", "tool_call_id": "empty_tool", "content": "" }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "weather",
+          "description": "Get weather",
+          "parameters": { "type": "object", "properties": { "city": { "type": "string" } } }
+        }
+      }
+    ],
+    "tool_choice": "auto"
+  }
+}

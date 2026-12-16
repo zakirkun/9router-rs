@@ -1,0 +1,20 @@
+{
+  "kind": "request",
+  "source": "claude",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "x",
+    "max_tokens": 4096,
+    "system": "x-anthropic-billing-header: cc_version=2.1;\nYou are concise.",
+    "tool_choice": { "type": "any" },
+    "messages": [
+      { "role": "user", "content": { "type": "text", "text": "Hello" } },
+      { "role": "system", "content": { "type": "text", "text": "Remember JSON." } },
+      { "role": "assistant", "content": [{ "type": "text", "text": "Understood." }] },
+      { "role": "user", "content": "Go." }
+    ]
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "gpt-4o",
+    "messages": [
+      { "role": "user", "content": "Run tools" },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "function": {
+              "name": "read.file",
+              "arguments": { "path": "/etc/hosts", "limit": 10 }
+            }
+          },
+          {
+            "id": "bad:id/1",
+            "function": {
+              "name": "ls",
+              "arguments": "{}"
+            }
+          },
+          {
+            "id": "!!!",
+            "type": "function",
+            "function": {
+              "name": "bash",
+              "arguments": "{}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "bad:id/1",
+        "content": "file1\nfile2"
+      },
+      {
+        "role": "user",
+        "content": "Thanks"
+      }
+    ]
+  }
+}

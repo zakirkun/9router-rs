@@ -1,0 +1,23 @@
+{
+  "body": {
+    "contents": [
+      {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Explain gravity."
+          }
+        ]
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 8192,
+      "thinkingConfig": {
+        "thinkingLevel": "low",
+        "includeThoughts": true
+      }
+    }
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

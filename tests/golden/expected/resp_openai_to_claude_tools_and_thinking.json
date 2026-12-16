@@ -1,0 +1,140 @@
+{
+  "outputs": [
+    [
+      {
+        "type": "message_start",
+        "message": {
+          "id": "1234567890",
+          "type": "message",
+          "role": "assistant",
+          "model": "gpt-4o",
+          "content": [],
+          "stop_reason": null,
+          "stop_sequence": null,
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0
+          }
+        }
+      },
+      {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {
+          "type": "thinking",
+          "thinking": ""
+        }
+      },
+      {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {
+          "type": "thinking_delta",
+          "thinking": "Let me think. "
+        }
+      }
+    ],
+    [
+      {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {
+          "type": "thinking_delta",
+          "thinking": "Reading file now."
+        }
+      }
+    ],
+    [
+      {
+        "type": "content_block_stop",
+        "index": 0
+      },
+      {
+        "type": "content_block_start",
+        "index": 1,
+        "content_block": {
+          "type": "text",
+          "text": ""
+        }
+      },
+      {
+        "type": "content_block_delta",
+        "index": 1,
+        "delta": {
+          "type": "text_delta",
+          "text": "Opening files."
+        }
+      }
+    ],
+    [
+      {
+        "type": "content_block_stop",
+        "index": 1
+      },
+      {
+        "type": "content_block_start",
+        "index": 2,
+        "content_block": {
+          "type": "tool_use",
+          "id": "call_read_1",
+          "name": "Read",
+          "input": {}
+        }
+      }
+    ],
+    [
+      {
+        "type": "content_block_start",
+        "index": 3,
+        "content_block": {
+          "type": "tool_use",
+          "id": "call_search_2",
+          "name": "search",
+          "input": {}
+        }
+      }
+    ],
+    [
+      {
+        "type": "content_block_delta",
+        "index": 2,
+        "delta": {
+          "type": "input_json_delta",
+          "partial_json": "{\"file_path\":\"src/main.rs\",\"limit\":2000,\"offset\":0}"
+        }
+      },
+      {
+        "type": "content_block_stop",
+        "index": 2
+      },
+      {
+        "type": "content_block_delta",
+        "index": 3,
+        "delta": {
+          "type": "input_json_delta",
+          "partial_json": "{\"q\":\"rust\"}"
+        }
+      },
+      {
+        "type": "content_block_stop",
+        "index": 3
+      },
+      {
+        "type": "message_delta",
+        "delta": {
+          "stop_reason": "tool_use"
+        },
+        "usage": {
+          "input_tokens": 125,
+          "output_tokens": 50,
+          "cache_read_input_tokens": 60,
+          "cache_creation_input_tokens": 15
+        }
+      },
+      {
+        "type": "message_stop"
+      }
+    ],
+    []
+  ]
+}

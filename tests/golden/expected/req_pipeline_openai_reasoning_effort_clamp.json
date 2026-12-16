@@ -1,0 +1,14 @@
+{
+  "body": {
+    "model": "gpt-5",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Solve this hard problem."
+      }
+    ],
+    "reasoning_effort": "xhigh"
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

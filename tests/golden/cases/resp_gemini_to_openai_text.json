@@ -1,0 +1,47 @@
+{
+  "kind": "response",
+  "source": "openai",
+  "target": "gemini",
+  "model": "gemini-2.5-flash",
+  "provider": "gemini",
+  "chunks": [
+    {
+      "candidates": [
+        {
+          "content": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Hi"
+              }
+            ]
+          }
+        }
+      ],
+      "modelVersion": "gemini-2.5-flash",
+      "responseId": "r1"
+    },
+    {
+      "candidates": [
+        {
+          "content": {
+            "role": "model",
+            "parts": [
+              {
+                "text": " there"
+              }
+            ]
+          },
+          "finishReason": "STOP"
+        }
+      ],
+      "usageMetadata": {
+        "promptTokenCount": 4,
+        "candidatesTokenCount": 2,
+        "totalTokenCount": 6
+      },
+      "modelVersion": "gemini-2.5-flash",
+      "responseId": "r1"
+    }
+  ]
+}

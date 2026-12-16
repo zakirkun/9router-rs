@@ -1,0 +1,35 @@
+{
+  "kind": "response",
+  "source": "openai-responses",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "customToolNames": ["exec"],
+  "chunks": [
+    {
+      "id": "chatcmpl-tools",
+      "choices": [{ "index": 0, "delta": { "content": "Running both tools." }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-tools",
+      "choices": [{ "index": 0, "delta": { "tool_calls": [{ "index": 0, "id": "call_search", "type": "function", "function": { "name": "search", "arguments": "{\"q\":" } }] }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-tools",
+      "choices": [{ "index": 0, "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": "\"rust\"}" } }] }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-tools",
+      "choices": [{ "index": 0, "delta": { "tool_calls": [{ "index": 1, "id": "call_exec_1", "type": "function", "function": { "arguments": "" } }] }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-tools",
+      "choices": [{ "index": 0, "delta": { "tool_calls": [{ "index": 1, "function": { "name": "exec", "arguments": "{\"input\":\"return 42;\"}" } }] }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-tools",
+      "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+      "usage": { "prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70 }
+    }
+  ]
+}

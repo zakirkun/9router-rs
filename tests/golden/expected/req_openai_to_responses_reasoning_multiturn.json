@@ -1,0 +1,82 @@
+{
+  "body": {
+    "model": "grok-4.5",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "hi"
+          }
+        ]
+      },
+      {
+        "type": "reasoning",
+        "summary": [
+          {
+            "type": "summary_text",
+            "text": "thinking hard about greeting"
+          }
+        ],
+        "encrypted_content": "enc_blob_turn1"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "hello"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "next"
+          }
+        ]
+      },
+      {
+        "type": "reasoning",
+        "summary": [
+          {
+            "type": "summary_text",
+            "text": "detail one\ndetail two"
+          }
+        ],
+        "encrypted_content": "alt_enc"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "ok"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "final"
+          }
+        ]
+      }
+    ],
+    "stream": true,
+    "store": false,
+    "instructions": ""
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

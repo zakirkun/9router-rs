@@ -1,0 +1,332 @@
+//! In-memory store for signed Claude thinking blocks and seen signatures
+//! (reference: `open-sse/services/claudeThinkingStore.js`).
+
+use indexmap::IndexMap;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+
+const TTL_MS: i64 = 1000 * 60 * 60;
+const MAX_ENTRIES: usize = 1000;
+const MAX_ENTRY_CHARS: usize = 2 * 1024 * 1024;
+const MAX_TOTAL_CHARS: usize = 64 * 1024 * 1024;
+
+const SEEN_TTL_MS: i64 = 1000 * 60 * 60 * 12;
+const MAX_SEEN: usize = 50_000;
+
+static SUFFIX_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\s*(\([^()]*\)|\[[^\[\]]*\])\s*$").ok());
+static DATE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"-\d{8}$").ok());
+
+#[derive(Debug, Clone)]
+pub struct StoredSegment {
+    pub tool_use_id: String,
+    pub blocks: Vec<Value>,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    key: String,
+    segments: Vec<StoredSegment>,
+    size: usize,
+    expires_at: i64,
+}
+
+#[derive(Default)]
+struct Store {
+    entries: IndexMap<String, Entry>,
+    seen_signatures: IndexMap<String, i64>,
+    total_chars: usize,
+}
+
+static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::default()));
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn normalize_model(model: &str) -> String {
+    let trimmed = model.trim().to_ascii_lowercase();
+    let leaf = trimmed.rsplit('/').next().unwrap_or(&trimmed);
+    let step1 = match SUFFIX_RE.as_ref() {
+        Some(re) => re.replace(leaf, "").into_owned(),
+        None => leaf.to_string(),
+    };
+    match DATE_RE.as_ref() {
+        Some(re) => re.replace(&step1, "").into_owned(),
+        None => step1,
+    }
+}
+
+fn binding_key(
+    provider: Option<&str>,
+    model: Option<&str>,
+    connection_id: Option<&str>,
+) -> Option<String> {
+    let provider = provider.filter(|s| !s.is_empty())?;
+    let m = normalize_model(model?);
+    if m.is_empty() {
+        return None;
+    }
+    let conn = connection_id.filter(|s| !s.is_empty())?;
+    Some(format!("{provider}\0{m}\0{conn}"))
+}
+
+fn block_size(block: &Value) -> usize {
+    if block.get("type").and_then(Value::as_str) == Some("thinking") {
+        let t = block
+            .get("thinking")
+            .and_then(Value::as_str)
+            .map(str::len)
+            .unwrap_or(0);
+        let s = block
+            .get("signature")
+            .and_then(Value::as_str)
+            .map(str::len)
+            .unwrap_or(0);
+        t + s
+    } else {
+        block
+            .get("data")
+            .and_then(Value::as_str)
+            .map(str::len)
+            .unwrap_or(0)
+    }
+}
+
+fn replayable_block(block: &Value) -> Option<Value> {
+    match block.get("type").and_then(Value::as_str) {
+        Some("thinking") => {
+            let sig = block.get("signature").and_then(Value::as_str)?;
+            if sig.is_empty() {
+                return None;
+            }
+            let thinking = block.get("thinking").and_then(Value::as_str).unwrap_or("");
+            let mut m = Map::new();
+            m.insert("type".into(), json!("thinking"));
+            m.insert("thinking".into(), Value::String(thinking.to_string()));
+            m.insert("signature".into(), Value::String(sig.to_string()));
+            Some(Value::Object(m))
+        }
+        Some("redacted_thinking") => {
+            let data = block.get("data").and_then(Value::as_str)?;
+            if data.is_empty() {
+                return None;
+            }
+            let mut m = Map::new();
+            m.insert("type".into(), json!("redacted_thinking"));
+            m.insert("data".into(), Value::String(data.to_string()));
+            Some(Value::Object(m))
+        }
+        _ => None,
+    }
+}
+
+fn collect_segments(content: &[Value]) -> Option<(Vec<StoredSegment>, usize)> {
+    let mut segments = Vec::new();
+    let mut pending = Vec::new();
+    let mut size = 0usize;
+    for block in content {
+        match block.get("type").and_then(Value::as_str) {
+            Some("thinking") | Some("redacted_thinking") => {
+                let replayable = replayable_block(block)?;
+                size += block_size(&replayable);
+                pending.push(replayable);
+            }
+            Some("tool_use") => {
+                if let Some(id) = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    segments.push(StoredSegment {
+                        tool_use_id: id.to_string(),
+                        blocks: std::mem::take(&mut pending),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if segments.is_empty() || !pending.is_empty() || size == 0 || size > MAX_ENTRY_CHARS {
+        return None;
+    }
+    Some((segments, size))
+}
+
+impl Store {
+    fn delete_key(&mut self, key: &str) {
+        if let Some(entry) = self.entries.shift_remove(key) {
+            self.total_chars = self.total_chars.saturating_sub(entry.size);
+        }
+    }
+
+    fn prune(&mut self, now: i64) {
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.expires_at <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            self.delete_key(&k);
+        }
+        while self.entries.len() > MAX_ENTRIES || self.total_chars > MAX_TOTAL_CHARS {
+            let Some(oldest) = self.entries.keys().next().cloned() else {
+                break;
+            };
+            self.delete_key(&oldest);
+        }
+    }
+}
+
+fn seen_key(
+    provider: Option<&str>,
+    model: Option<&str>,
+    signature: Option<&str>,
+) -> Option<String> {
+    let provider = provider.filter(|s| !s.is_empty())?;
+    let m = normalize_model(model?);
+    if m.is_empty() {
+        return None;
+    }
+    let sig = signature.filter(|s| !s.is_empty())?;
+    let digest = hex::encode(Sha256::digest(sig.as_bytes()));
+    Some(format!("{provider}\0{m}\0{digest}"))
+}
+
+pub fn store_claude_thinking(
+    content: &[Value],
+    provider: Option<&str>,
+    model: Option<&str>,
+    connection_id: Option<&str>,
+) -> bool {
+    let Some(key) = binding_key(provider, model, connection_id) else {
+        return false;
+    };
+    let Some((segments, size)) = collect_segments(content) else {
+        return false;
+    };
+    let now = now_ms();
+    let Ok(mut store) = STORE.lock() else {
+        return false;
+    };
+    for seg in &segments {
+        store.delete_key(&seg.tool_use_id);
+        store.entries.insert(
+            seg.tool_use_id.clone(),
+            Entry {
+                key: key.clone(),
+                segments: segments.clone(),
+                size,
+                expires_at: now + TTL_MS,
+            },
+        );
+        store.total_chars += size;
+    }
+    store.prune(now);
+    true
+}
+
+pub fn restore_claude_thinking(
+    tool_use_ids: &[String],
+    provider: Option<&str>,
+    model: Option<&str>,
+    connection_id: Option<&str>,
+) -> Option<Vec<StoredSegment>> {
+    let key = binding_key(provider, model, connection_id)?;
+    if tool_use_ids.is_empty() {
+        return None;
+    }
+    let now = now_ms();
+    let Ok(mut store) = STORE.lock() else {
+        return None;
+    };
+    store.prune(now);
+    for id in tool_use_ids {
+        if let Some(entry) = store.entries.get(id) {
+            if entry.key != key {
+                return None;
+            }
+            return Some(entry.segments.clone());
+        }
+    }
+    None
+}
+
+pub fn forget_claude_thinking(tool_use_ids: &[String]) {
+    let Ok(mut store) = STORE.lock() else {
+        return;
+    };
+    let mut doomed = HashSet::new();
+    for id in tool_use_ids {
+        if let Some(entry) = store.entries.get(id) {
+            for seg in &entry.segments {
+                doomed.insert(seg.tool_use_id.clone());
+            }
+        }
+    }
+    for id in doomed {
+        store.delete_key(&id);
+    }
+}
+
+pub fn remember_claude_signatures(content: &[Value], provider: Option<&str>, model: Option<&str>) {
+    let now = now_ms();
+    let Ok(mut store) = STORE.lock() else {
+        return;
+    };
+    for block in content {
+        if block.get("type").and_then(Value::as_str) != Some("thinking") {
+            continue;
+        }
+        let Some(key) = seen_key(
+            provider,
+            model,
+            block.get("signature").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        store.seen_signatures.shift_remove(&key);
+        store.seen_signatures.insert(key, now + SEEN_TTL_MS);
+    }
+    let mut to_remove = Vec::new();
+    let total = store.seen_signatures.len();
+    for (idx, (k, &exp)) in store.seen_signatures.iter().enumerate() {
+        if exp > now && total - idx <= MAX_SEEN {
+            break;
+        }
+        to_remove.push(k.clone());
+    }
+    for k in to_remove {
+        store.seen_signatures.shift_remove(&k);
+    }
+}
+
+pub fn is_known_claude_signature(
+    signature: Option<&str>,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> bool {
+    let Some(key) = seen_key(provider, model, signature) else {
+        return false;
+    };
+    let Ok(store) = STORE.lock() else {
+        return false;
+    };
+    store
+        .seen_signatures
+        .get(&key)
+        .is_some_and(|&exp| exp > now_ms())
+}
+
+#[cfg(test)]
+pub fn clear_claude_thinking_store() {
+    if let Ok(mut store) = STORE.lock() {
+        store.entries.clear();
+        store.seen_signatures.clear();
+        store.total_chars = 0;
+    }
+}

@@ -1,0 +1,18 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "gpt-4o",
+    "reasoning_effort": "high",
+    "thinking": { "type": "enabled", "budget_tokens": 4096 },
+    "enable_thinking": true,
+    "thinking_budget": 4096,
+    "messages": [
+      { "role": "user", "content": "Hello" }
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "body": {
+    "model": "gpt-5(max)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Deep analysis."
+      }
+    ],
+    "reasoning_effort": "max"
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

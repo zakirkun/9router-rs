@@ -1,0 +1,52 @@
+{
+  "body": {
+    "id": "resp_ns1",
+    "object": "response",
+    "created_at": 1700000000,
+    "model": "gpt-4o",
+    "status": "completed",
+    "background": false,
+    "error": null,
+    "output": [
+      {
+        "type": "reasoning",
+        "summary": [
+          {
+            "type": "summary_text",
+            "text": "plan carefully"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Running tools",
+            "annotations": []
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "id": "fc_call_1",
+        "call_id": "call_1",
+        "name": "search",
+        "arguments": "{\"q\":\"a\"}"
+      },
+      {
+        "type": "custom_tool_call",
+        "id": "ctc_call_2",
+        "call_id": "call_2",
+        "name": "exec",
+        "input": "return 7;"
+      }
+    ],
+    "usage": {
+      "input_tokens": 20,
+      "output_tokens": 10,
+      "total_tokens": 30
+    }
+  }
+}

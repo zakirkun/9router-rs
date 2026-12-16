@@ -1,0 +1,40 @@
+{
+  "kind": "response",
+  "source": "claude",
+  "target": "openai",
+  "model": "deepseek-r1",
+  "provider": "openai",
+  "chunks": [
+    {
+      "id": "chat",
+      "extend_fields": { "requestId": "req_trace_987654" },
+      "object": "chat.completion.chunk",
+      "created": 50,
+      "model": "deepseek-r1",
+      "choices": [
+        {
+          "index": 0,
+          "delta": { "reasoning_details": [{ "text": "Step A" }, " Step B"] },
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "chat",
+      "object": "chat.completion.chunk",
+      "created": 50,
+      "model": "deepseek-r1",
+      "choices": [
+        {
+          "index": 0,
+          "delta": { "content": "Partial answer" },
+          "finish_reason": "length"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 40,
+        "completion_tokens": 100
+      }
+    }
+  ]
+}

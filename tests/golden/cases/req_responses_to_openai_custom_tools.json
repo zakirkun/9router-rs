@@ -1,0 +1,59 @@
+{
+  "kind": "request",
+  "source": "openai-responses",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "gpt-4o",
+    "input": [
+      {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [
+          {
+            "type": "custom",
+            "name": "exec",
+            "description": "Run JS orchestrator.",
+            "format": {
+              "type": "grammar",
+              "syntax": "lark",
+              "definition": "start: /(.|\\n)+/"
+            }
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [{ "type": "input_text", "text": "Run pwd" }]
+      },
+      {
+        "type": "custom_tool_call",
+        "call_id": "call_exec_1",
+        "name": "exec",
+        "input": "return await tools.shell({command: 'pwd'});"
+      },
+      {
+        "type": "custom_tool_call_output",
+        "call_id": "call_exec_1",
+        "output": "/srv/app"
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [{ "type": "input_text", "text": "Continue" }]
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "name": "search",
+        "description": "Search workspace",
+        "parameters": { "type": "object", "properties": { "q": { "type": "string" } } }
+      }
+    ],
+    "tool_choice": "auto"
+  }
+}

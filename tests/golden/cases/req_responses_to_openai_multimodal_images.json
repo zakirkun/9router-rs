@@ -1,0 +1,29 @@
+{
+  "kind": "request",
+  "source": "openai-responses",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "gpt-4o",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          { "type": "input_text", "text": "Compare these two images:" },
+          { "type": "input_image", "image_url": "https://example.com/a.png", "detail": "high" },
+          { "type": "input_image", "file_id": "file-abc123" }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          { "type": "output_text", "text": "The first is a cat." }
+        ]
+      }
+    ]
+  }
+}

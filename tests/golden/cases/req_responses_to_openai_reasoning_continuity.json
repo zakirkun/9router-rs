@@ -1,0 +1,45 @@
+{
+  "kind": "request",
+  "source": "openai-responses",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "gpt-4o",
+    "input": [
+      { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] },
+      {
+        "type": "reasoning",
+        "summary": [{ "type": "summary_text", "text": "step 1" }],
+        "encrypted_content": "enc_turn_1"
+      },
+      {
+        "type": "reasoning",
+        "content": [{ "type": "text", "text": "step 2" }]
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": "hello" }]
+      },
+      { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "call tool" }] },
+      {
+        "type": "reasoning",
+        "summary": [{ "type": "summary_text", "text": "need lookup" }],
+        "encrypted_content": "enc_turn_2"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_lookup",
+        "name": "lookup",
+        "arguments": "{\"id\":1}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_lookup",
+        "output": "found"
+      }
+    ]
+  }
+}

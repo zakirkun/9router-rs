@@ -1,0 +1,27 @@
+{
+  "body": {
+    "userAgent": "antigravity",
+    "request": {
+      "sessionId": "-987654321",
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "Plan the architecture."
+            }
+          ]
+        }
+      ],
+      "generationConfig": {
+        "thinkingConfig": {
+          "thinkingLevel": "max",
+          "includeThoughts": true
+        },
+        "maxOutputTokens": 65535
+      }
+    }
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

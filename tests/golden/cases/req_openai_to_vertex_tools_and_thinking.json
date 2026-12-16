@@ -1,0 +1,44 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "vertex",
+  "model": "gemini-2.5-pro",
+  "provider": "vertex",
+  "stream": true,
+  "body": {
+    "model": "gemini-2.5-pro",
+    "temperature": 0.3,
+    "max_tokens": 1024,
+    "messages": [
+      { "role": "system", "content": "Vertex system prompt." },
+      { "role": "user", "content": "Call search" },
+      {
+        "role": "assistant",
+        "reasoning_content": "Need to search first.",
+        "tool_calls": [
+          {
+            "id": "v_call_1",
+            "type": "function",
+            "function": { "name": "search", "arguments": "{\"q\":\"vertex\"}" }
+          }
+        ]
+      },
+      { "role": "tool", "tool_call_id": "v_call_1", "content": "{\"hits\":3}" },
+      { "role": "user", "content": "Report results." }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "search",
+          "description": "Search index",
+          "parameters": {
+            "type": "object",
+            "properties": { "q": { "type": "string" } },
+            "required": ["q"]
+          }
+        }
+      }
+    ]
+  }
+}

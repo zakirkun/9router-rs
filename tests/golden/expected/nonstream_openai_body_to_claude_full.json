@@ -1,0 +1,38 @@
+{
+  "body": {
+    "id": "xyz987654",
+    "type": "message",
+    "role": "assistant",
+    "model": "gpt-4o",
+    "content": [
+      {
+        "type": "thinking",
+        "thinking": "Thinking step."
+      },
+      {
+        "type": "text",
+        "text": "Calling two tools."
+      },
+      {
+        "type": "tool_use",
+        "id": "call_a",
+        "name": "get_weather",
+        "input": {
+          "city": "Tokyo"
+        }
+      },
+      {
+        "type": "tool_use",
+        "id": "toolu_1797444513742_3",
+        "name": "broken_args",
+        "input": {}
+      }
+    ],
+    "stop_reason": "tool_use",
+    "stop_sequence": null,
+    "usage": {
+      "input_tokens": 30,
+      "output_tokens": 12
+    }
+  }
+}

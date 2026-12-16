@@ -1,0 +1,17 @@
+{
+  "body": {
+    "model": "deepseek-v4.1-flash",
+    "input": [
+      {
+        "role": "user",
+        "content": "Summarize this."
+      }
+    ],
+    "reasoning": {
+      "effort": "low",
+      "summary": "auto"
+    }
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

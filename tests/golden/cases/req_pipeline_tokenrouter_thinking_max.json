@@ -1,0 +1,14 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "gpt-5(max)",
+  "provider": "tokenrouter",
+  "stream": true,
+  "body": {
+    "model": "gpt-5(max)",
+    "messages": [
+      { "role": "user", "content": "Deep analysis." }
+    ]
+  }
+}

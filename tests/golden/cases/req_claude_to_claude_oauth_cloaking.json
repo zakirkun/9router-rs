@@ -1,0 +1,52 @@
+{
+  "kind": "request",
+  "source": "claude",
+  "target": "claude",
+  "model": "claude-sonnet-4-20250514",
+  "provider": "claude",
+  "stream": true,
+  "credentials": {
+    "accessToken": "sk-ant-oat01-test-token-99999",
+    "rawHeaders": {
+      "x-claude-code-session-id": "22222222-2222-4222-8222-222222222222"
+    }
+  },
+  "body": {
+    "model": "claude-sonnet-4-20250514",
+    "max_tokens": 8192,
+    "system": [
+      { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": { "type": "ephemeral" } },
+      { "type": "text", "text": "Project instructions." }
+    ],
+    "tools": [
+      { "name": "Bash", "description": "Run shell", "input_schema": { "type": "object", "properties": {} } },
+      { "name": "my_query", "description": "Query db", "input_schema": { "type": "object", "properties": {} } },
+      { "name": "deferred_tool", "defer_loading": true, "cache_control": { "type": "ephemeral" }, "description": "Deferred", "input_schema": { "type": "object", "properties": {} } }
+    ],
+    "messages": [
+      { "role": "user", "content": "Run a database query for active users today." },
+      { "role": "user", "content": "   " },
+      {
+        "role": "assistant",
+        "content": [
+          { "type": "thinking", "thinking": "bad sig", "signature": "invalid-sig" },
+          { "type": "tool_use", "id": "toolu_1", "name": "my_query", "input": {} },
+          { "type": "text", "text": "trailing text after tool_use should drop" }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": [
+              { "type": "tool_reference", "tool_name": "my_query" },
+              { "type": "text", "text": "42 rows" }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "kind": "request",
+  "source": "openai-responses",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "gpt-4o",
+    "input": [],
+    "max_tokens": 128,
+    "max_output_tokens": 512,
+    "tools": [
+      { "type": "web_search_preview" }
+    ]
+  }
+}

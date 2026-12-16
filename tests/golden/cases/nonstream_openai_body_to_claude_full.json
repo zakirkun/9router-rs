@@ -1,0 +1,44 @@
+{
+  "kind": "nonstream",
+  "source": "claude",
+  "target": "openai",
+  "body": {
+    "id": "chatcmpl-xyz987654",
+    "object": "chat.completion",
+    "created": 10,
+    "model": "gpt-4o",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "reasoning_content": "Thinking step.",
+          "content": "Calling two tools.",
+          "tool_calls": [
+            {
+              "id": "call_a",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\":\"Tokyo\"}"
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "broken_args",
+                "arguments": "{invalid"
+              }
+            }
+          ]
+        },
+        "finish_reason": "tool_calls"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 30,
+      "completion_tokens": 12,
+      "total_tokens": 42
+    }
+  }
+}

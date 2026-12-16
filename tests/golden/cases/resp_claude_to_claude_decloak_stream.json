@@ -1,0 +1,32 @@
+{
+  "kind": "response",
+  "source": "claude",
+  "target": "claude",
+  "model": "claude-sonnet-4",
+  "provider": "claude",
+  "toolNameMap": {
+    "get_weather_ide": "get_weather"
+  },
+  "chunks": [
+    {
+      "type": "content_block_start",
+      "index": 0,
+      "content_block": { "type": "tool_use", "id": "toolu_1", "name": "get_weather_ide", "input": {} }
+    },
+    {
+      "type": "content_block_start",
+      "index": 1,
+      "content_block": { "type": "tool_use", "id": "toolu_2", "name": "custom_op_ide", "input": {} }
+    },
+    {
+      "type": "content_block_start",
+      "index": 2,
+      "content_block": { "type": "tool_use", "id": "toolu_3", "name": "Bash", "input": {} }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": { "type": "input_json_delta", "partial_json": "{}" }
+    }
+  ]
+}

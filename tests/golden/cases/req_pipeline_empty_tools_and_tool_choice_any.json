@@ -1,0 +1,16 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "gpt-4o",
+    "messages": [
+      { "role": "user", "content": "Hi" }
+    ],
+    "tools": [],
+    "tool_choice": { "type": "any" }
+  }
+}

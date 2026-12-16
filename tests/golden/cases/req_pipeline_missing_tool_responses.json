@@ -1,0 +1,38 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "gpt-4o",
+  "provider": "openai",
+  "stream": true,
+  "body": {
+    "model": "gpt-4o",
+    "messages": [
+      { "role": "user", "content": "Check two files" },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          { "id": "call_a", "type": "function", "function": { "name": "read", "arguments": "{\"p\":\"a\"}" } },
+          { "id": "call_b", "type": "function", "function": { "name": "read", "arguments": "{\"p\":\"b\"}" } }
+        ]
+      },
+      { "role": "user", "content": "Never mind, try c instead" },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          { "id": "call_c", "type": "function", "function": { "name": "read", "arguments": "{\"p\":\"c\"}" } }
+        ]
+      },
+      { "role": "tool", "tool_call_id": "call_c", "content": "contents of c" },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          { "id": "call_trailing", "type": "function", "function": { "name": "done", "arguments": "{}" } }
+        ]
+      }
+    ]
+  }
+}

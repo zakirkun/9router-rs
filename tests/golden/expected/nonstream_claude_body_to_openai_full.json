@@ -1,0 +1,34 @@
+{
+  "body": {
+    "id": "chatcmpl-msg_full_1",
+    "object": "chat.completion",
+    "created": 1797444513,
+    "model": "claude-sonnet-4",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "{\"ok\":true}",
+          "reasoning_content": "Checking JSON schema.",
+          "tool_calls": [
+            {
+              "id": "toolu_1",
+              "type": "function",
+              "function": {
+                "name": "confirm",
+                "arguments": "{\"ok\":true}"
+              }
+            }
+          ]
+        },
+        "finish_reason": "tool_calls"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 25,
+      "completion_tokens": 14,
+      "total_tokens": 39
+    }
+  }
+}

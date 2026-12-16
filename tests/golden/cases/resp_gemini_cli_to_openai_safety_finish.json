@@ -1,0 +1,46 @@
+{
+  "kind": "response",
+  "source": "openai",
+  "target": "gemini-cli",
+  "model": "gemini-2.5-flash",
+  "provider": "gemini-cli",
+  "chunks": [
+    {
+      "response": {
+        "responseId": "cli_r1",
+        "modelVersion": "gemini-2.5-flash",
+        "candidates": [
+          {
+            "content": {
+              "role": "model",
+              "parts": [
+                { "thought": true, "thought_signature": "sig_snake", "text": "Checking safety" },
+                { "inline_data": { "mime_type": "image/jpeg", "data": "/9j/4AAQ" } }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "response": {
+        "responseId": "cli_r1",
+        "modelVersion": "gemini-2.5-flash",
+        "candidates": [
+          {
+            "content": {
+              "role": "model",
+              "parts": [{ "text": "Partial text" }]
+            },
+            "finishReason": "SAFETY"
+          }
+        ],
+        "usageMetadata": {
+          "promptTokenCount": 12,
+          "candidatesTokenCount": 4,
+          "totalTokenCount": 16
+        }
+      }
+    }
+  ]
+}

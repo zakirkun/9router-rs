@@ -1,0 +1,35 @@
+{
+  "body": {
+    "model": "qwen3.7-plus(high)",
+    "messages": [
+      {
+        "role": "system",
+        "content": [
+          {
+            "type": "text",
+            "text": "Cached system instructions.",
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hello",
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ]
+      }
+    ],
+    "enable_thinking": true,
+    "thinking_budget": 24576
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

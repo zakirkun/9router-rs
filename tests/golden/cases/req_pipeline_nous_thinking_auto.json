@@ -1,0 +1,14 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "meituan/longcat-2.0:free(auto)",
+  "provider": "nous",
+  "stream": true,
+  "body": {
+    "model": "meituan/longcat-2.0:free(auto)",
+    "messages": [
+      { "role": "user", "content": "Reason step by step." }
+    ]
+  }
+}

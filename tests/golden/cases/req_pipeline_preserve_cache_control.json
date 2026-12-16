@@ -1,0 +1,30 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "openai",
+  "model": "qwen3.7-plus(high)",
+  "provider": "alicode",
+  "stream": true,
+  "body": {
+    "model": "qwen3.7-plus(high)",
+    "messages": [
+      {
+        "role": "system",
+        "content": [
+          {
+            "type": "text",
+            "text": "Cached system instructions.",
+            "signature": "strip_me",
+            "cache_control": { "type": "ephemeral" }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          { "type": "text", "text": "Hello", "cache_control": { "type": "ephemeral" } }
+        ]
+      }
+    ]
+  }
+}

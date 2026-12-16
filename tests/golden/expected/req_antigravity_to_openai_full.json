@@ -1,0 +1,91 @@
+{
+  "body": {
+    "model": "gpt-4o",
+    "messages": [
+      {
+        "role": "system",
+        "content": "Be concise."
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Check these:"
+          },
+          {
+            "type": "image_url",
+            "image_url": {
+              "url": "data:image/png;base64,iVBORw0KGgo="
+            }
+          },
+          {
+            "type": "text",
+            "text": "# Hướng dẫn\n"
+          },
+          {
+            "type": "text",
+            "text": "Café"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": "Let me look it up.",
+        "reasoning_content": "Analyzing inputs...",
+        "tool_calls": [
+          {
+            "id": "ag_call_1",
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "arguments": "{\"key\":\"x\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "ag_call_1",
+        "content": "{\"found\":true}"
+      }
+    ],
+    "stream": true,
+    "max_tokens": 32000,
+    "temperature": 0.4,
+    "top_p": 0.9,
+    "top_k": 20,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "lookup",
+          "description": "Lookup key",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string",
+                "enum": [
+                  "x",
+                  "y"
+                ]
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "key"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

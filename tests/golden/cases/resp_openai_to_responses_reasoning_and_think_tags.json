@@ -1,0 +1,35 @@
+{
+  "kind": "response",
+  "source": "openai-responses",
+  "target": "openai",
+  "model": "deepseek-r1",
+  "provider": "deepseek",
+  "chunks": [
+    {
+      "id": "chatcmpl-think",
+      "object": "chat.completion.chunk",
+      "created": 1700000000,
+      "model": "deepseek-r1",
+      "choices": [{ "index": 0, "delta": { "role": "assistant", "reasoning_content": "first thought", "tool_calls": [] }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-think",
+      "choices": [{ "index": 0, "delta": { "content": "<think>more thought</think>Final ", "tool_calls": [] }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-think",
+      "choices": [{ "index": 0, "delta": { "content": "answer!", "tool_calls": [] }, "finish_reason": null }]
+    },
+    {
+      "id": "chatcmpl-think",
+      "choices": [{ "index": 0, "delta": { "tool_calls": [] }, "finish_reason": "stop" }],
+      "usage": {
+        "prompt_tokens": 884,
+        "completion_tokens": 37,
+        "total_tokens": 999,
+        "prompt_tokens_details": { "cached_tokens": 256 },
+        "completion_tokens_details": { "reasoning_tokens": 12 }
+      }
+    }
+  ]
+}

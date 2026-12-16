@@ -1,0 +1,24 @@
+{
+  "outputs": [
+    [],
+    [
+      {
+        "id": "chatcmpl-1797444514296",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gpt-5",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "[Error] Model gpt-99 not found"
+            },
+            "finish_reason": "stop"
+          }
+        ]
+      }
+    ],
+    [],
+    []
+  ]
+}

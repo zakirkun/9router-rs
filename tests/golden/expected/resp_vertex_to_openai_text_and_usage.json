@@ -1,0 +1,90 @@
+{
+  "outputs": [
+    [
+      {
+        "id": "chatcmpl-vtx_r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-pro",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant"
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-vtx_r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-pro",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "reasoning_content": "Reasoning on Vertex"
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-vtx_r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-pro",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "Answer part 1"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "id": "chatcmpl-vtx_r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-pro",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " and part 2."
+            },
+            "finish_reason": null
+          }
+        ]
+      },
+      {
+        "id": "chatcmpl-vtx_r1",
+        "object": "chat.completion.chunk",
+        "created": 1797444514,
+        "model": "gemini-2.5-pro",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 30,
+          "completion_tokens": 20,
+          "total_tokens": 50,
+          "completion_tokens_details": {
+            "reasoning_tokens": 5
+          }
+        }
+      }
+    ],
+    []
+  ]
+}

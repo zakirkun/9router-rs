@@ -1,0 +1,18 @@
+{
+  "body": {
+    "model": "deepseek-v4-flash",
+    "max_tokens": 8192,
+    "messages": [
+      {
+        "role": "user",
+        "content": "Explain quicksort."
+      }
+    ],
+    "thinking": {
+      "type": "enabled"
+    },
+    "reasoning_effort": "high"
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

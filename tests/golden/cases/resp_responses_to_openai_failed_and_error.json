@@ -1,0 +1,25 @@
+{
+  "kind": "response",
+  "source": "openai",
+  "target": "openai-responses",
+  "model": "gpt-5",
+  "provider": "codex",
+  "chunks": [
+    {
+      "type": "response.created",
+      "response": { "id": "resp_err", "object": "response", "created_at": 1700000000, "status": "in_progress" }
+    },
+    {
+      "type": "error",
+      "error": { "type": "invalid_request_error", "code": "model_not_found", "message": "Model gpt-99 not found" }
+    },
+    {
+      "type": "response.failed",
+      "response": {
+        "id": "resp_err",
+        "status": "failed",
+        "error": { "code": "model_not_found", "message": "Model gpt-99 not found" }
+      }
+    }
+  ]
+}

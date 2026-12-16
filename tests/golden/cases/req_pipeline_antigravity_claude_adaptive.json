@@ -1,0 +1,17 @@
+{
+  "kind": "request",
+  "source": "antigravity",
+  "target": "antigravity",
+  "model": "claude-opus-5.5(max)",
+  "provider": "antigravity",
+  "stream": true,
+  "body": {
+    "userAgent": "antigravity",
+    "request": {
+      "sessionId": "-987654321",
+      "contents": [
+        { "role": "user", "parts": [{ "text": "Plan the architecture." }] }
+      ]
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "body": {
+    "model": "deepseek-v4-pro",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Start a story"
+      },
+      {
+        "role": "assistant",
+        "content": "Once upon a time"
+      }
+    ]
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

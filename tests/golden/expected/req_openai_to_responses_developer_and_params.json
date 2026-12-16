@@ -1,0 +1,28 @@
+{
+  "body": {
+    "model": "gpt-5",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Hello"
+          }
+        ]
+      }
+    ],
+    "stream": true,
+    "store": false,
+    "instructions": "Rule 1.\nRule 2.",
+    "temperature": 0.2,
+    "max_output_tokens": 1024,
+    "top_p": 0.9,
+    "service_tier": "priority",
+    "prompt_cache_key": "sess-42",
+    "reasoning_effort": "high"
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

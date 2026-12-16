@@ -1,0 +1,19 @@
+{
+  "body": {
+    "model": "deepseek-v4-flash",
+    "max_tokens": 131072,
+    "messages": [
+      {
+        "role": "user",
+        "content": "Explain mergesort."
+      }
+    ],
+    "thinking": {
+      "type": "enabled",
+      "budget_tokens": 2048
+    },
+    "reasoning_effort": "high"
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

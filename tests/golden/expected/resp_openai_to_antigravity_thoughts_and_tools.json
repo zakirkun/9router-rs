@@ -1,0 +1,104 @@
+{
+  "outputs": [
+    [],
+    [
+      {
+        "response": {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "thought": true,
+                    "text": "First think. "
+                  }
+                ]
+              }
+            }
+          ],
+          "modelVersion": "gpt-4o",
+          "responseId": "chatcmpl-ag-1"
+        }
+      }
+    ],
+    [
+      {
+        "response": {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "thought": true,
+                    "text": "Second alias."
+                  }
+                ]
+              }
+            }
+          ],
+          "modelVersion": "gpt-4o",
+          "responseId": "chatcmpl-ag-1"
+        }
+      }
+    ],
+    [
+      {
+        "response": {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "Running command."
+                  }
+                ]
+              }
+            }
+          ],
+          "modelVersion": "gpt-4o",
+          "responseId": "chatcmpl-ag-1"
+        }
+      }
+    ],
+    [],
+    [],
+    [],
+    [
+      {
+        "response": {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "functionCall": {
+                      "name": "bash",
+                      "args": {
+                        "cmd": "ls -la"
+                      }
+                    }
+                  }
+                ]
+              },
+              "finishReason": "STOP"
+            }
+          ],
+          "modelVersion": "gpt-4o",
+          "responseId": "chatcmpl-ag-1",
+          "usageMetadata": {
+            "promptTokenCount": 50,
+            "candidatesTokenCount": 20,
+            "totalTokenCount": 70,
+            "thoughtsTokenCount": 7,
+            "cachedContentTokenCount": 10
+          }
+        }
+      }
+    ],
+    []
+  ]
+}

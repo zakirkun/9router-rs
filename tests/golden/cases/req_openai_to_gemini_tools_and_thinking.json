@@ -1,0 +1,102 @@
+{
+  "kind": "request",
+  "source": "openai",
+  "target": "gemini",
+  "model": "gemini-2.5-pro",
+  "provider": "gemini",
+  "stream": true,
+  "body": {
+    "model": "gemini-2.5-pro",
+    "temperature": 0.4,
+    "top_p": 0.9,
+    "top_k": 32,
+    "max_tokens": 1024,
+    "messages": [
+      { "role": "system", "content": "You are a precise assistant." },
+      { "role": "user", "content": "Run two tools and inspect schema." },
+      {
+        "role": "assistant",
+        "reasoning_content": "I should call edit and read.",
+        "content": "Checking files.",
+        "tool_calls": [
+          {
+            "id": "call_dup_1",
+            "type": "function",
+            "function": { "name": "123.bad/tool", "arguments": "{\"path\":\"a.txt\"}" }
+          },
+          {
+            "id": "call_sib_2",
+            "type": "function",
+            "function": { "name": "webfetch", "arguments": "{\"url\":\"https://example.com/schema\"}" }
+          }
+        ]
+      },
+      { "role": "tool", "tool_call_id": "call_dup_1", "content": "plain output" },
+      {
+        "role": "tool",
+        "tool_call_id": "call_sib_2",
+        "content": "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$ref\":\"#/$defs/Cfg\",\"nested\":[{\"$ref\":\"#/$defs/Sub\"}]}"
+      },
+      { "role": "user", "content": "Run again with same id." },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_dup_1",
+            "type": "function",
+            "function": { "name": "bash", "arguments": "{\"cmd\":\"echo 42\"}" }
+          }
+        ]
+      },
+      { "role": "tool", "tool_call_id": "call_dup_1", "content": "42" },
+      { "role": "user", "content": "Summarize." }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "123.bad/tool",
+          "description": "Complex MCP schema",
+          "parameters": {
+            "type": "object",
+            "errorMessage": "bad",
+            "~optional": true,
+            "allOf": [
+              {
+                "properties": {
+                  "path": { "type": ["string", "null"], "minLength": 1, "markdownDescription": "Path" }
+                },
+                "required": ["path", "missing_field"]
+              },
+              {
+                "properties": {
+                  "tuple": {
+                    "type": "array",
+                    "prefixItems": [{ "type": "string" }, { "type": "integer" }]
+                  },
+                  "union": {
+                    "anyOf": [
+                      { "type": "null" },
+                      { "type": "object", "properties": { "k": { "type": "string", "const": "v" } } }
+                    ]
+                  },
+                  "tags": { "type": "array", "items": {} },
+                  "multi": { "type": ["null", "boolean", "object", "array", "number", "string"], "items": {} }
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "empty_tool",
+          "description": "No params",
+          "parameters": { "type": "object", "properties": {} }
+        }
+      }
+    ]
+  }
+}

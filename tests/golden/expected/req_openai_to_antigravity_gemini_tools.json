@@ -1,0 +1,61 @@
+{
+  "body": {
+    "project": "",
+    "model": "gemini-2.5-pro",
+    "userAgent": "antigravity",
+    "requestId": "agent-66f5e4e6-1d44-4fbd-8fd1-403952f6a036",
+    "request": {
+      "sessionId": "-7386705591327194444",
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "Search docs"
+            }
+          ]
+        }
+      ],
+      "systemInstruction": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Be helpful."
+          }
+        ]
+      },
+      "generationConfig": {
+        "temperature": 0.5,
+        "maxOutputTokens": 2048
+      },
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "name": "search_docs",
+              "description": "Search documentation",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "toolConfig": {
+        "functionCallingConfig": {
+          "mode": "VALIDATED"
+        }
+      }
+    }
+  },
+  "toolNameMap": null,
+  "customToolNames": []
+}

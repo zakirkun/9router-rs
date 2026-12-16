@@ -1,0 +1,28 @@
+{
+  "kind": "nonstream",
+  "source": "openai-responses",
+  "target": "openai",
+  "customToolNames": ["exec"],
+  "body": {
+    "id": "chatcmpl-ns1",
+    "object": "chat.completion",
+    "created": 1700000000,
+    "model": "gpt-4o",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "reasoning_content": "plan carefully",
+          "content": "Running tools",
+          "tool_calls": [
+            { "id": "call_1", "type": "function", "function": { "name": "search", "arguments": "{\"q\":\"a\"}" } },
+            { "id": "call_2", "type": "function", "function": { "name": "exec", "arguments": "{\"input\":\"return 7;\"}" } }
+          ]
+        },
+        "finish_reason": "tool_calls"
+      }
+    ],
+    "usage": { "prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30 }
+  }
+}

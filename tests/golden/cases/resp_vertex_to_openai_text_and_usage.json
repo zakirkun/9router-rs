@@ -1,0 +1,43 @@
+{
+  "kind": "response",
+  "source": "openai",
+  "target": "vertex",
+  "model": "gemini-2.5-pro",
+  "provider": "vertex",
+  "chunks": [
+    {
+      "candidates": [
+        {
+          "content": {
+            "role": "model",
+            "parts": [
+              { "thought": true, "text": "Reasoning on Vertex" },
+              { "text": "Answer part 1" }
+            ]
+          }
+        }
+      ],
+      "modelVersion": "gemini-2.5-pro",
+      "responseId": "vtx_r1"
+    },
+    {
+      "candidates": [
+        {
+          "content": {
+            "role": "model",
+            "parts": [{ "text": " and part 2." }]
+          },
+          "finishReason": "MAX_TOKENS"
+        }
+      ],
+      "usageMetadata": {
+        "promptTokenCount": 30,
+        "candidatesTokenCount": 15,
+        "thoughtsTokenCount": 5,
+        "totalTokenCount": 50
+      },
+      "modelVersion": "gemini-2.5-pro",
+      "responseId": "vtx_r1"
+    }
+  ]
+}

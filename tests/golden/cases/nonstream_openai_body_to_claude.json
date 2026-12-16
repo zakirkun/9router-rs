@@ -1,0 +1,26 @@
+{
+  "kind": "nonstream",
+  "source": "claude",
+  "target": "openai",
+  "body": {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-4o",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "Hi"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 3,
+      "completion_tokens": 1,
+      "total_tokens": 4
+    }
+  }
+}
