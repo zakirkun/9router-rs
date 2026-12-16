@@ -451,6 +451,12 @@ async fn probe_connection(
     let provider = conn.provider.as_str();
     let timeout = std::time::Duration::from_secs(15);
 
+    // AWS Bedrock SigV4 credential probe (`GET bedrock.{region}/foundation-models`)
+    if crate::executor::bedrock::is_bedrock_provider(provider) {
+        let creds = crate::types::Credentials::from_connection(conn);
+        return crate::executor::bedrock::probe_bedrock_credentials(&state.http, &creds).await;
+    }
+
     // OAuth expiry check if token + expiry exist without a dedicated probe endpoint
     if conn.auth_type == "oauth" && matches!(provider, "claude" | "kiro" | "kimi" | "kimi-coding") {
         let has_tok = conn.access_token().is_some();
@@ -621,4 +627,211 @@ pub async fn update_provider_overrides(
         Ok(_) => json_response(200, &json!({ "provider": id, "overrides": value }), &[]),
         Err(e) => json_response(500, &json!({ "error": e.to_string() }), &[]),
     }
+}
+
+/// `POST /api/providers/validate` — validate an API key or AWS Bedrock credentials before saving.
+pub async fn validate_provider(State(state): State<AppState>, body_bytes: Bytes) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
+        return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
+    };
+    let raw_provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_provider.is_empty() {
+        return json_response(
+            400,
+            &json!({ "error": "Provider and API key required" }),
+            &[],
+        );
+    }
+    let provider = registry::resolve_provider_alias(raw_provider);
+    let api_key = body
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let psd = body
+        .get("providerSpecificData")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let is_no_auth = registry::is_no_auth_provider(&provider) || provider == "ollama-local";
+    let is_bedrock = crate::executor::bedrock::is_bedrock_provider(&provider);
+    if !is_no_auth && !is_bedrock && api_key.is_empty() {
+        return json_response(
+            400,
+            &json!({ "error": "Provider and API key required" }),
+            &[],
+        );
+    }
+
+    let mut data = Map::new();
+    data.insert("id".into(), json!("validate-probe"));
+    data.insert("provider".into(), json!(provider));
+    data.insert("authType".into(), json!("apikey"));
+    if !api_key.is_empty() {
+        data.insert("apiKey".into(), json!(api_key));
+    }
+    data.insert("providerSpecificData".into(), Value::Object(psd.clone()));
+    let synthetic = Connection::from_value(&data);
+
+    let (valid, err_msg) = probe_connection(&state, &synthetic, &psd).await;
+    json_response(
+        200,
+        &json!({
+            "valid": valid,
+            "error": if valid { Value::Null } else { json!(err_msg.unwrap_or_else(|| "Invalid API key".into())) },
+        }),
+        &[],
+    )
+}
+
+/// `POST /api/providers/test-batch` — test active connections filtered by `mode`
+/// (`provider`, `oauth`, `free`, `apikey`, `compatible`, `all`).
+pub async fn test_batch(State(state): State<AppState>, body_bytes: Bytes) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
+        return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
+    };
+    let Some(mode) = body.get("mode").and_then(Value::as_str).map(str::trim) else {
+        return json_response(400, &json!({ "error": "mode is required" }), &[]);
+    };
+    let provider_id = body
+        .get("providerId")
+        .and_then(Value::as_str)
+        .map(registry::resolve_provider_alias);
+
+    let all = match state
+        .db
+        .get_provider_connections(ConnectionFilter {
+            provider: None,
+            is_active: Some(true),
+        })
+        .await
+    {
+        Ok(list) => list,
+        Err(_) => return json_response(500, &json!({ "error": "Batch test failed" }), &[]),
+    };
+
+    let targets: Vec<Connection> = match mode {
+        "provider" => all
+            .into_iter()
+            .filter(|c| provider_id.as_deref() == Some(c.provider.as_str()))
+            .collect(),
+        "oauth" => all.into_iter().filter(|c| c.auth_type == "oauth").collect(),
+        "free" => all
+            .into_iter()
+            .filter(|c| {
+                registry::entry(&c.provider).and_then(|e| e.category.as_deref()) == Some("free")
+            })
+            .collect(),
+        "apikey" => all
+            .into_iter()
+            .filter(|c| c.auth_type == "apikey")
+            .collect(),
+        "compatible" => all
+            .into_iter()
+            .filter(|c| {
+                registry::is_openai_compatible(&c.provider)
+                    || registry::is_anthropic_compatible(&c.provider)
+            })
+            .collect(),
+        "all" => all,
+        _ => {
+            return json_response(
+                400,
+                &json!({ "error": "Invalid mode. Use: provider, oauth, free, apikey, compatible, all" }),
+                &[],
+            )
+        }
+    };
+
+    let mut results = Vec::with_capacity(targets.len());
+    let mut passed = 0usize;
+    for conn in &targets {
+        let started = std::time::Instant::now();
+        let psd = conn.provider_specific_data();
+        let (valid, err_msg) = probe_connection(&state, conn, &psd).await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        if valid {
+            passed += 1;
+        }
+        let tested_at = crate::db::now_iso();
+        let mut patch = Map::new();
+        patch.insert(
+            "testStatus".into(),
+            json!(if valid { "active" } else { "error" }),
+        );
+        patch.insert("lastTested".into(), json!(tested_at));
+        patch.insert(
+            "lastError".into(),
+            err_msg.as_deref().map(|m| json!(m)).unwrap_or(Value::Null),
+        );
+        let _ = state.db.update_provider_connection(&conn.id, patch).await;
+
+        results.push(json!({
+            "provider": conn.provider,
+            "connectionId": conn.id,
+            "connectionName": conn.display_name(),
+            "authType": conn.auth_type,
+            "valid": valid,
+            "latencyMs": latency_ms,
+            "error": err_msg,
+            "testedAt": tested_at,
+        }));
+    }
+
+    let total = results.len();
+    json_response(
+        200,
+        &json!({
+            "mode": mode,
+            "providerId": provider_id,
+            "results": results,
+            "testedAt": crate::db::now_iso(),
+            "summary": {
+                "total": total,
+                "passed": passed,
+                "failed": total.saturating_sub(passed),
+            },
+        }),
+        &[],
+    )
+}
+
+/// `POST /api/providers/reorder` — update connection priorities in order (`{ ids: [...] }`).
+pub async fn reorder_providers(State(state): State<AppState>, body_bytes: Bytes) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
+        return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
+    };
+    let ids = body
+        .get("ids")
+        .or_else(|| body.get("order"))
+        .or_else(|| body.get("connectionIds"))
+        .and_then(Value::as_array);
+    let Some(ids) = ids else {
+        return json_response(400, &json!({ "error": "ids array is required" }), &[]);
+    };
+
+    let mut updated = 0usize;
+    for (idx, id_val) in ids.iter().enumerate() {
+        let Some(id) = id_val.as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let mut patch = Map::new();
+        patch.insert("priority".into(), json!((idx + 1) as i64));
+        if state
+            .db
+            .update_provider_connection(id, patch)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            updated += 1;
+        }
+    }
+    json_response(200, &json!({ "success": true, "updated": updated }), &[])
 }

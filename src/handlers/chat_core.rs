@@ -9,8 +9,9 @@ use crate::error::{
     error_response, format_provider_error, json_response, upstream_response_headers,
 };
 use crate::executor::{
-    get_target_format, parse_upstream_error, refresh_with_retry, resolve_transport,
-    DefaultExecutor, ExecuteRequest, ExecutorError, RefreshedCredentials,
+    get_target_format, is_antigravity_prompt_rejection, move_system_instruction_to_contents,
+    parse_upstream_error, refresh_with_retry, resolve_transport, DefaultExecutor, ExecuteRequest,
+    ExecutorError, RefreshedCredentials, ANTIGRAVITY_PROMPT_REJECTED_MESSAGE,
 };
 use crate::formats::{detect_format, needs_translation, Format};
 use crate::handlers::bypass::handle_bypass_request;
@@ -19,7 +20,7 @@ use crate::handlers::sse_to_json::parse_sse_to_openai_response;
 use crate::registry;
 use crate::routing::credentials::clear_account_error;
 use crate::state::AppState;
-use crate::stream::pipe::pipe_sse_response;
+use crate::stream::pipe::{pipe_eventstream_response, pipe_sse_response};
 use crate::stream::transform::{SseTransformer, StreamMode, StreamTransformConfig};
 use crate::translator::concerns::client::{detect_client_tool, is_native_passthrough};
 use crate::translator::concerns::thinking::{apply_thinking, strip_thinking_suffix};
@@ -27,7 +28,8 @@ use crate::translator::concerns::tool_call::{
     default_claude_tool_type, should_default_claude_tool_type,
 };
 use crate::translator::formats::claude::{
-    anchor_claude_cache, decloak_tool_names, normalize_claude_passthrough,
+    anchor_claude_cache, build_thinking_recovery_body, decloak_tool_names,
+    normalize_claude_passthrough, remember_claude_signatures, store_claude_thinking,
 };
 use crate::translator::formats::session::capture_session_id;
 use crate::translator::{translate_request, RequestCtx, TranslateError, TranslateRequestArgs};
@@ -68,6 +70,7 @@ pub struct ChatCoreArgs {
     pub source_format_override: Option<Format>,
     pub provider_thinking: Option<Value>,
     pub provider_overrides: Option<Map<String, Value>>,
+    pub enable_observability: bool,
 }
 
 /// Remove translator-internal continuity fields before dispatching upstream.
@@ -273,7 +276,19 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
         source_format_override,
         provider_thinking,
         provider_overrides,
+        enable_observability,
     } = args;
+
+    let started = std::time::Instant::now();
+    let capture_details = enable_observability || state.config.enable_request_logs;
+    let req_headers_snapshot: Map<String, Value> = if capture_details {
+        raw_headers
+            .iter()
+            .map(|(k, v)| (k.clone(), json!(v)))
+            .collect()
+    } else {
+        Map::new()
+    };
 
     let connection_id = credentials.connection_id.clone();
     let source_format = source_format_override.unwrap_or_else(|| detect_format(&body));
@@ -542,7 +557,154 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
         }
     }
 
-    // Provider returned error
+    // Provider returned error (with Claude thinking recovery & Antigravity prompt-rejection recovery)
+    if !exec_resp.response.status().is_success() {
+        let err_status = exec_resp.response.status().as_u16();
+        let mut forwarded = upstream_response_headers(exec_resp.response.headers());
+
+        // Claude executor safety net: if Anthropic rejected a restored thinking signature (HTTP 400),
+        // forget those blocks and retry once without them.
+        if provider == "claude" && err_status == 400 {
+            let err_text = exec_resp.response.text().await.unwrap_or_default();
+            if let Some(recovery_body) = build_thinking_recovery_body(&err_text, &translated_body) {
+                tracing::warn!(provider = %provider, model = %model, "claude rejected restored thinking; resending without it");
+                match executor
+                    .execute(
+                        &state.http,
+                        &state.config,
+                        ExecuteRequest {
+                            model: &model,
+                            body: recovery_body,
+                            stream,
+                            credentials: &credentials,
+                            provider_overrides: provider_overrides.as_ref(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(retry_res) if retry_res.response.status().is_success() => {
+                        provider_response_format =
+                            retry_res.response_format.unwrap_or(target_format);
+                        exec_resp = retry_res;
+                    }
+                    Ok(retry_res) => {
+                        forwarded = upstream_response_headers(retry_res.response.headers());
+                        let parsed = parse_upstream_error(retry_res.response).await;
+                        let err_msg = format_provider_error(
+                            &parsed.message,
+                            &parsed.status_code.to_string(),
+                            None,
+                        );
+                        spawn_record_detail(
+                            state,
+                            capture_details,
+                            DetailRecordArgs {
+                                provider: provider.clone(),
+                                model: model.clone(),
+                                connection_id: connection_id.clone(),
+                                status: "error".into(),
+                                latency_ms: started.elapsed().as_millis() as u64,
+                                tokens: json!({}),
+                                endpoint: endpoint.clone(),
+                                req_headers: req_headers_snapshot,
+                                upstream_url: exec_resp.url.clone(),
+                                error_message: Some(err_msg.clone()),
+                            },
+                        );
+                        return error_result(
+                            parsed.status_code,
+                            err_msg,
+                            parsed.resets_at_ms,
+                            &forwarded,
+                        );
+                    }
+                    Err(err) => {
+                        let err_msg = format_provider_error(&err.to_string(), "502", None);
+                        return error_result(502, err_msg, None, &forwarded);
+                    }
+                }
+            } else {
+                let err_msg = format_provider_error(&err_text, "400", None);
+                spawn_record_detail(
+                    state,
+                    capture_details,
+                    DetailRecordArgs {
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        connection_id: connection_id.clone(),
+                        status: "error".into(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        tokens: json!({}),
+                        endpoint: endpoint.clone(),
+                        req_headers: req_headers_snapshot,
+                        upstream_url: exec_resp.url.clone(),
+                        error_message: Some(err_msg.clone()),
+                    },
+                );
+                return error_result(400, err_msg, None, &forwarded);
+            }
+        } else if provider == "antigravity" && err_status == 429 {
+            // Antigravity bare 429 RESOURCE_EXHAUSTED recovery: move systemInstruction into user turn
+            let err_text = exec_resp.response.text().await.unwrap_or_default();
+            if is_antigravity_prompt_rejection(429, &err_text) {
+                if let Some(moved) = move_system_instruction_to_contents(&translated_body) {
+                    tracing::warn!(provider = %provider, model = %model, "antigravity prompt rejected; retrying with systemInstruction moved into user turn");
+                    match executor
+                        .execute(
+                            &state.http,
+                            &state.config,
+                            ExecuteRequest {
+                                model: &model,
+                                body: moved,
+                                stream,
+                                credentials: &credentials,
+                                provider_overrides: provider_overrides.as_ref(),
+                            },
+                        )
+                        .await
+                    {
+                        Ok(retry_res) if retry_res.response.status().is_success() => {
+                            provider_response_format =
+                                retry_res.response_format.unwrap_or(target_format);
+                            exec_resp = retry_res;
+                        }
+                        Ok(retry_res) => {
+                            let retry_status = retry_res.response.status().as_u16();
+                            forwarded = upstream_response_headers(retry_res.response.headers());
+                            let retry_text = retry_res.response.text().await.unwrap_or_default();
+                            if is_antigravity_prompt_rejection(retry_status, &retry_text) {
+                                return error_result(
+                                    400,
+                                    ANTIGRAVITY_PROMPT_REJECTED_MESSAGE.to_string(),
+                                    None,
+                                    &forwarded,
+                                );
+                            }
+                            let err_msg =
+                                format_provider_error(&retry_text, &retry_status.to_string(), None);
+                            return error_result(retry_status, err_msg, None, &forwarded);
+                        }
+                        Err(err) => {
+                            let err_msg = format_provider_error(&err.to_string(), "502", None);
+                            return error_result(502, err_msg, None, &forwarded);
+                        }
+                    }
+                } else {
+                    // Request-scoped 400 so account is not locked and combo moves to next model
+                    return error_result(
+                        400,
+                        ANTIGRAVITY_PROMPT_REJECTED_MESSAGE.to_string(),
+                        None,
+                        &forwarded,
+                    );
+                }
+            } else {
+                let err_msg = format_provider_error(&err_text, "429", None);
+                return error_result(429, err_msg, None, &forwarded);
+            }
+        }
+    }
+
     if !exec_resp.response.status().is_success() {
         let forwarded = upstream_response_headers(exec_resp.response.headers());
         let parsed = parse_upstream_error(exec_resp.response).await;
@@ -553,6 +715,22 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
             status = parsed.status_code,
             error = %err_msg,
             "upstream error"
+        );
+        spawn_record_detail(
+            state,
+            capture_details,
+            DetailRecordArgs {
+                provider: provider.clone(),
+                model: model.clone(),
+                connection_id: connection_id.clone(),
+                status: "error".into(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                tokens: json!({}),
+                endpoint: endpoint.clone(),
+                req_headers: req_headers_snapshot,
+                upstream_url: exec_resp.url.clone(),
+                error_message: Some(err_msg.clone()),
+            },
         );
         return error_result(parsed.status_code, err_msg, parsed.resets_at_ms, &forwarded);
     }
@@ -598,7 +776,7 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                         .to_string();
                     return error_result(status, msg, None, &upstream_headers);
                 }
-                finalize_non_streaming_body(
+                return finalize_non_streaming_body(
                     state,
                     NonStreamFinalize {
                         response_body: parsed,
@@ -612,8 +790,13 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                         tool_name_map,
                         custom_tool_names,
                         upstream_headers,
+                        client_tool,
+                        capture_details,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        req_headers: req_headers_snapshot,
+                        upstream_url: exec_resp.url,
                     },
-                )
+                );
             }
             None => error_result(
                 502,
@@ -683,6 +866,11 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                 tool_name_map,
                 custom_tool_names,
                 upstream_headers,
+                client_tool,
+                capture_details,
+                latency_ms: started.elapsed().as_millis() as u64,
+                req_headers: req_headers_snapshot,
+                upstream_url: exec_resp.url,
             },
         );
     }
@@ -690,8 +878,10 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
     // Streaming response — block HTML/text error pages masquerading as 200
     let is_ollama_ndjson = upstream_ct.contains("application/x-ndjson")
         && registry::transport(&provider).is_some_and(|t| t.wire_format() == Format::Ollama);
+    let is_aws_eventstream = upstream_ct.contains("application/vnd.amazon.eventstream");
     if !upstream_ct.is_empty()
         && !is_ollama_ndjson
+        && !is_aws_eventstream
         && !upstream_ct.contains("text/event-stream")
         && !upstream_ct.contains("application/json")
     {
@@ -732,32 +922,74 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
     let cid_clone = connection_id.clone();
     let key_clone = api_key.clone();
     let ep_clone = endpoint.clone();
+    let url_clone = exec_resp.url.clone();
+    let max_detail_records: usize = 500;
+    let max_detail_bytes: usize = 1024 * 1024;
 
-    let stream_body = pipe_sse_response(
-        exec_resp.response,
-        transformer,
-        source_format,
-        provider_response_format,
-        stall_timeout,
-        move |summary| {
-            if let Some(usage) = summary.usage {
-                let rec = UsageEntry {
-                    timestamp: None,
-                    provider: Some(p_clone),
-                    model: Some(m_clone),
-                    connection_id: cid_clone,
-                    api_key: key_clone,
-                    endpoint: Some(ep_clone),
-                    tokens: usage,
-                    cost: 0.0,
-                    status: Some("success".to_string()),
-                };
-                tokio::spawn(async move {
-                    let _ = db.save_request_usage(rec).await;
-                });
+    let on_complete = move |summary: crate::stream::transform::StreamSummary| {
+        let usage_json = Value::Object(summary.usage.clone().unwrap_or_default());
+        if let Some(usage) = summary.usage {
+            let db_u = db.clone();
+            let rec = UsageEntry {
+                timestamp: None,
+                provider: Some(p_clone.clone()),
+                model: Some(m_clone.clone()),
+                connection_id: cid_clone.clone(),
+                api_key: key_clone,
+                endpoint: Some(ep_clone.clone()),
+                tokens: usage,
+                cost: 0.0,
+                status: Some("success".to_string()),
+            };
+            tokio::spawn(async move {
+                let _ = db_u.save_request_usage(rec).await;
+            });
+        }
+        if capture_details {
+            let mut item = Map::new();
+            item.insert("provider".into(), json!(p_clone));
+            item.insert("model".into(), json!(m_clone));
+            if let Some(cid) = cid_clone {
+                item.insert("connectionId".into(), json!(cid));
             }
-        },
-    );
+            item.insert("status".into(), json!("success"));
+            item.insert(
+                "latency".into(),
+                json!({ "totalMs": started.elapsed().as_millis() as u64 }),
+            );
+            item.insert("tokens".into(), usage_json);
+            item.insert(
+                "request".into(),
+                json!({ "endpoint": ep_clone, "headers": req_headers_snapshot }),
+            );
+            item.insert("providerRequest".into(), json!({ "url": url_clone }));
+            tokio::spawn(async move {
+                let _ = db
+                    .save_request_detail(item, max_detail_records, max_detail_bytes)
+                    .await;
+            });
+        }
+    };
+
+    let stream_body = if is_aws_eventstream {
+        pipe_eventstream_response(
+            exec_resp.response,
+            transformer,
+            source_format,
+            provider_response_format,
+            stall_timeout,
+            on_complete,
+        )
+    } else {
+        pipe_sse_response(
+            exec_resp.response,
+            transformer,
+            source_format,
+            provider_response_format,
+            stall_timeout,
+            on_complete,
+        )
+    };
 
     let mut resp = Response::new(stream_body);
     *resp.status_mut() = StatusCode::OK;
@@ -862,13 +1094,83 @@ struct NonStreamFinalize {
     tool_name_map: Option<IndexMap<String, String>>,
     custom_tool_names: Vec<String>,
     upstream_headers: Vec<(String, String)>,
+    client_tool: Option<String>,
+    capture_details: bool,
+    latency_ms: u64,
+    req_headers: Map<String, Value>,
+    upstream_url: String,
+}
+
+struct DetailRecordArgs {
+    provider: String,
+    model: String,
+    connection_id: Option<String>,
+    status: String,
+    latency_ms: u64,
+    tokens: Value,
+    endpoint: String,
+    req_headers: Map<String, Value>,
+    upstream_url: String,
+    error_message: Option<String>,
+}
+
+fn spawn_record_detail(state: &AppState, enabled: bool, args: DetailRecordArgs) {
+    if !enabled {
+        return;
+    }
+    let db = state.db.clone();
+    let max_records: usize = 500;
+    let max_bytes: usize = 1024 * 1024;
+    let mut item = Map::new();
+    item.insert("provider".into(), json!(args.provider));
+    item.insert("model".into(), json!(args.model));
+    if let Some(cid) = args.connection_id {
+        item.insert("connectionId".into(), json!(cid));
+    }
+    item.insert("status".into(), json!(args.status));
+    item.insert("latency".into(), json!({ "totalMs": args.latency_ms }));
+    item.insert("tokens".into(), args.tokens);
+    item.insert(
+        "request".into(),
+        json!({ "endpoint": args.endpoint, "headers": args.req_headers }),
+    );
+    item.insert(
+        "providerRequest".into(),
+        json!({ "url": args.upstream_url }),
+    );
+    if let Some(err) = args.error_message {
+        item.insert("response".into(), json!({ "error": err }));
+    }
+    tokio::spawn(async move {
+        let _ = db.save_request_detail(item, max_records, max_bytes).await;
+    });
 }
 
 fn finalize_non_streaming_body(state: &AppState, args: NonStreamFinalize) -> ChatCoreResult {
     let decloaked = decloak_tool_names(args.response_body, args.tool_name_map.as_ref());
 
+    // Capture signed Claude thinking blocks & signatures for subsequent tool turns
+    if args.provider == "claude" {
+        if let Some(content) = decloaked.get("content").and_then(Value::as_array) {
+            let model_name = decloaked
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(&args.model);
+            remember_claude_signatures(content, Some(&args.provider), Some(model_name));
+            if args.client_tool.as_deref() != Some("claude") {
+                store_claude_thinking(
+                    content,
+                    Some(&args.provider),
+                    Some(model_name),
+                    args.connection_id.as_deref(),
+                );
+            }
+        }
+    }
+
     // Extract usage and persist asynchronously
-    if let Some(usage) = extract_usage_from_response(&decloaked) {
+    let extracted_usage = extract_usage_from_response(&decloaked);
+    if let Some(usage) = extracted_usage.clone() {
         let db = state.db.clone();
         let rec = UsageEntry {
             timestamp: None,
@@ -885,6 +1187,22 @@ fn finalize_non_streaming_body(state: &AppState, args: NonStreamFinalize) -> Cha
             let _ = db.save_request_usage(rec).await;
         });
     }
+    spawn_record_detail(
+        state,
+        args.capture_details,
+        DetailRecordArgs {
+            provider: args.provider.clone(),
+            model: args.model.clone(),
+            connection_id: args.connection_id.clone(),
+            status: "success".into(),
+            latency_ms: args.latency_ms,
+            tokens: Value::Object(extracted_usage.unwrap_or_default()),
+            endpoint: args.endpoint.clone(),
+            req_headers: args.req_headers,
+            upstream_url: args.upstream_url,
+            error_message: None,
+        },
+    );
 
     let mut translated = if needs_translation(args.target_format, args.source_format) {
         translate_non_streaming_response(

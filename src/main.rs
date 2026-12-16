@@ -36,6 +36,11 @@ async fn main() -> anyhow::Result<()> {
 
     let state = AppState::new(cfg, db, http, machine);
     let shutdown_notify = std::sync::Arc::clone(&state.shutdown_notify);
+    let _bg_refresh =
+        ninerouter::auth::background_refresh::spawn_background_token_refresh(state.clone());
+    let _bg_refresh = ninerouter::auth::background_refresh::spawn_background_token_refresh(
+        state.clone(),
+    );
     let app = build_router(state);
 
     tracing::info!(

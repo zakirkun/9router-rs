@@ -254,3 +254,65 @@ pub async fn delete_node(State(state): State<AppState>, Path(id): Path<String>) 
         ),
     }
 }
+
+/// `POST /api/provider-nodes/validate` — validate a custom OpenAI/Anthropic-compatible base URL & API key.
+pub async fn validate_node(State(state): State<AppState>, body_bytes: Bytes) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
+        return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
+    };
+    let Some(base_url) = body
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_response(400, &json!({ "error": "baseUrl is required" }), &[]);
+    };
+    let api_key = body
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let node_type = body
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("openai-compatible");
+    let root = base_url.trim_end_matches('/');
+    let probe_url = format!("{root}/models");
+    let client = match state.http.client_for(&probe_url, None) {
+        Ok(c) => c,
+        Err(e) => return json_response(200, &json!({ "valid": false, "error": e }), &[]),
+    };
+    let mut req = client.get(&probe_url).header("User-Agent", "9Router");
+    if node_type == "anthropic-compatible" {
+        if !api_key.is_empty() {
+            req = req
+                .header("x-api-key", api_key)
+                .header("Authorization", format!("Bearer {api_key}"));
+        }
+        req = req.header("anthropic-version", "2023-06-01");
+    } else if !api_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {api_key}"));
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(10), req.send()).await {
+        Ok(Ok(resp)) => {
+            let status = resp.status().as_u16();
+            let valid = status != 401 && status != 403 && status < 500;
+            json_response(
+                200,
+                &json!({
+                    "valid": valid,
+                    "status": status,
+                    "error": if valid { Value::Null } else { json!(format!("Upstream returned HTTP {status}")) },
+                }),
+                &[],
+            )
+        }
+        Ok(Err(e)) => json_response(200, &json!({ "valid": false, "error": e.to_string() }), &[]),
+        Err(_) => json_response(
+            200,
+            &json!({ "valid": false, "error": "Node validation timed out" }),
+            &[],
+        ),
+    }
+}

@@ -6,7 +6,14 @@ use crate::error::{error_response, unavailable_response, upstream_response_heade
 use crate::formats::detect_format_by_endpoint;
 use crate::handlers::bypass::handle_bypass_request;
 use crate::handlers::chat_core::{handle_chat_core, ChatCoreArgs, ChatCoreResult};
-use crate::routing::combo::{handle_combo_chat, normalize_sticky_limit};
+use crate::routing::capacity_adapter::{
+    augment_models_with_capacity_adapter, detect_required_capabilities, maybe_strip_for_adapter,
+};
+use crate::routing::combo::{
+    extract_prompt_state, handle_combo_chat_with_options, handle_fusion_chat,
+    normalize_sticky_limit, order_models_by_choice, parse_smart_route_answer, ComboOptions,
+    FusionTuning, DEFAULT_SYSTEMONE_ROUTER_MODEL, MAX_STATE_CHARS,
+};
 use crate::routing::credentials::{mark_account_unavailable, CredentialLookup};
 use crate::routing::key_access::get_key_access_context;
 use crate::routing::model::{get_combo_models, get_model_info};
@@ -18,10 +25,12 @@ use axum::body::Bytes;
 use axum::extract::{OriginalUri, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
+use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 const MAX_COMBO_DEPTH: usize = 8;
 
@@ -52,7 +61,7 @@ pub async fn handle_chat_body(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let (original_model, context_marker) = strip_model_context_marker(&raw_model);
+    let (mut original_model, context_marker) = strip_model_context_marker(&raw_model);
     if context_marker.is_some() {
         if let Some(obj) = body.as_object_mut() {
             obj.insert("model".into(), json!(original_model));
@@ -68,6 +77,34 @@ pub async fn handle_chat_body(
         };
         if !state.db.validate_api_key(key).await.unwrap_or(false) {
             return error_response(401, "Invalid API key", &[]);
+        }
+    }
+
+    // Claude Code compaction routing override (`x-9router-compact-model` or `settings.compactModel`)
+    let is_compaction = headers
+        .get("x-claude-code-compaction")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    if is_compaction {
+        let compact_override = headers
+            .get("x-9router-compact-model")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                settings
+                    .str_key("compactModel")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        if let Some(cm) = compact_override {
+            tracing::info!(from = %original_model, to = %cm, "compaction routing override");
+            original_model = cm;
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("model".into(), json!(original_model));
+            }
         }
     }
 
@@ -114,15 +151,60 @@ pub async fn handle_chat_body(
     }
 
     let raw_headers = header_map_to_raw(headers);
+    let session_id = raw_headers
+        .get("x-session-id")
+        .or_else(|| raw_headers.get("x-claude-code-session-id"))
+        .or_else(|| raw_headers.get("x-conversation-id"))
+        .cloned()
+        .or_else(|| {
+            body.get("metadata")
+                .and_then(|m| m.get("user_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
     let req_ctx = ChatRequestMeta {
         endpoint: endpoint.to_string(),
         user_agent,
         api_key,
         raw_headers,
+        session_id,
     };
+
+    let required_caps = detect_required_capabilities(&body);
 
     if let Ok(Some(combo_models)) = get_combo_models(&state.db, &original_model).await {
         return run_combo(state, &body, &original_model, &combo_models, &req_ctx, 0).await;
+    }
+
+    // Capacity adapter for single-model requests when required hard modality is unsupported
+    if !required_caps.is_empty() {
+        let single_list = vec![original_model.clone()];
+        let (augmented, adapter_models) =
+            augment_models_with_capacity_adapter(&single_list, &required_caps, &settings);
+        if !adapter_models.is_empty() {
+            let adapters = Arc::new(adapter_models);
+            let req_ref = &req_ctx;
+            let body_for_seats = body.clone();
+            return handle_combo_chat_with_options(
+                &state.combo_rotation,
+                ComboOptions {
+                    combo_name: "__capacity_adapter__",
+                    models: &augmented,
+                    strategy: "fallback",
+                    sticky_limit: 1,
+                    auto_switch: false,
+                    request_body: Some(&body),
+                    preordered_models: Some(augmented.clone()),
+                    smart_session_id: None,
+                    active_sticky_model: None,
+                },
+                move |seat_model| {
+                    let b = maybe_strip_for_adapter(body_for_seats.clone(), &seat_model, &adapters);
+                    handle_single_model_chat(state, b, seat_model, req_ref, 1)
+                },
+            )
+            .await;
+        }
     }
 
     handle_single_model_chat(state, body, original_model, &req_ctx, 0).await
@@ -133,6 +215,7 @@ struct ChatRequestMeta {
     user_agent: String,
     api_key: Option<String>,
     raw_headers: RawHeaders,
+    session_id: Option<String>,
 }
 
 fn run_combo<'a>(
@@ -148,29 +231,234 @@ fn run_combo<'a>(
             return error_response(400, "Combo nesting depth exceeded", &[]);
         }
         let settings = state.db.get_settings().await.unwrap_or_default();
-        let combo_strategy = settings
+        let combo_cfg = settings
             .get("comboStrategies")
             .and_then(|v| v.get(combo_name))
-            .and_then(|v| v.get("fallbackStrategy"))
+            .and_then(Value::as_object);
+
+        let combo_strategy = combo_cfg
+            .and_then(|o| o.get("fallbackStrategy"))
             .and_then(Value::as_str)
             .or_else(|| settings.get("comboStrategy").and_then(Value::as_str))
             .unwrap_or("fallback")
             .to_string();
-        let sticky_limit = normalize_sticky_limit(settings.get("comboStickyRoundRobinLimit"));
+        let sticky_limit = normalize_sticky_limit(
+            combo_cfg
+                .and_then(|o| o.get("stickyRoundRobinLimit"))
+                .or_else(|| settings.get("comboStickyRoundRobinLimit")),
+        );
+        let auto_switch = combo_cfg
+            .and_then(|o| o.get("autoSwitch"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
-        handle_combo_chat(
+        // Fusion strategy: parallel panel fan-out + judge synthesis
+        if combo_strategy == "fusion" {
+            let judge_model = combo_cfg
+                .and_then(|o| o.get("judgeModel"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let mut tuning = FusionTuning::default();
+            if let Some(mp) = combo_cfg
+                .and_then(|o| o.get("minPanel"))
+                .and_then(Value::as_u64)
+            {
+                tuning.min_panel = (mp as usize).max(2);
+            }
+            if let Some(gr) = combo_cfg
+                .and_then(|o| o.get("stragglerGraceMs"))
+                .and_then(Value::as_u64)
+            {
+                tuning.straggler_grace_ms = gr;
+            }
+            if let Some(to) = combo_cfg
+                .and_then(|o| o.get("panelHardTimeoutMs"))
+                .and_then(Value::as_u64)
+            {
+                tuning.panel_hard_timeout_ms = to;
+            }
+            return handle_fusion_chat(
+                combo_name,
+                body,
+                combo_models,
+                judge_model.as_deref(),
+                tuning,
+                |call_body, seat_model| {
+                    handle_single_model_chat(state, call_body, seat_model, meta, depth + 1)
+                },
+            )
+            .await;
+        }
+
+        // Capacity adapter augmentation if combo lacks a required hard modality
+        let required_caps = detect_required_capabilities(body);
+        let (effective_models, adapter_models) =
+            augment_models_with_capacity_adapter(combo_models, &required_caps, &settings);
+
+        // Smart strategy: resolve router model choice with session stickiness
+        let mut preordered_models: Option<Vec<String>> = None;
+        let mut active_sticky_model: Option<String> = None;
+
+        if combo_strategy == "smart" {
+            let policy = combo_cfg
+                .and_then(|o| o.get("smartPolicy"))
+                .and_then(Value::as_str)
+                .unwrap_or("smart")
+                .to_ascii_lowercase();
+            let session_sticky = combo_cfg
+                .and_then(|o| o.get("sessionSticky"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let is_per_turn = policy == "per-turn" || !session_sticky;
+            let is_strict = policy == "strict";
+            let threshold = combo_cfg
+                .and_then(|o| o.get("confidenceThreshold"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(match policy.as_str() {
+                    "smart-switch-70" => 0.7,
+                    "smart-switch-90" => 0.9,
+                    _ => 0.8,
+                });
+            let router_model = combo_cfg
+                .and_then(|o| o.get("routerModel"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_SYSTEMONE_ROUTER_MODEL)
+                .to_string();
+
+            if !is_per_turn {
+                if let Some(sid) = meta.session_id.as_deref() {
+                    active_sticky_model =
+                        state
+                            .combo_rotation
+                            .get_sticky_model(combo_name, sid, &effective_models);
+                }
+            }
+
+            if let Some(ref sticky) = active_sticky_model {
+                if is_strict {
+                    let mut list = vec![sticky.clone()];
+                    list.extend(effective_models.iter().filter(|m| *m != sticky).cloned());
+                    preordered_models = Some(list);
+                } else if let Some(choice) =
+                    resolve_smart_choice(state, body, &effective_models, &router_model, meta, depth)
+                        .await
+                {
+                    if choice.choice != *sticky
+                        && effective_models.contains(&choice.choice)
+                        && choice.confidence.is_some_and(|c| c >= threshold)
+                    {
+                        if let Some(sid) = meta.session_id.as_deref() {
+                            state
+                                .combo_rotation
+                                .set_sticky_model(combo_name, sid, &choice.choice);
+                        }
+                        active_sticky_model = Some(choice.choice.clone());
+                        preordered_models =
+                            Some(order_models_by_choice(&effective_models, &choice));
+                    } else {
+                        let mut list = vec![sticky.clone()];
+                        list.extend(effective_models.iter().filter(|m| *m != sticky).cloned());
+                        preordered_models = Some(list);
+                    }
+                } else {
+                    let mut list = vec![sticky.clone()];
+                    list.extend(effective_models.iter().filter(|m| *m != sticky).cloned());
+                    preordered_models = Some(list);
+                }
+            } else if let Some(choice) =
+                resolve_smart_choice(state, body, &effective_models, &router_model, meta, depth)
+                    .await
+            {
+                let passes_threshold = choice.confidence.is_none_or(|c| c >= threshold);
+                if passes_threshold && effective_models.contains(&choice.choice) {
+                    if !is_per_turn {
+                        if let Some(sid) = meta.session_id.as_deref() {
+                            state
+                                .combo_rotation
+                                .set_sticky_model(combo_name, sid, &choice.choice);
+                        }
+                        active_sticky_model = Some(choice.choice.clone());
+                    }
+                    preordered_models = Some(order_models_by_choice(&effective_models, &choice));
+                }
+            }
+        }
+
+        let adapters = Arc::new(adapter_models);
+        handle_combo_chat_with_options(
             &state.combo_rotation,
-            combo_name,
-            combo_models,
-            &combo_strategy,
-            sticky_limit,
+            ComboOptions {
+                combo_name,
+                models: &effective_models,
+                strategy: &combo_strategy,
+                sticky_limit,
+                auto_switch,
+                request_body: Some(body),
+                preordered_models,
+                smart_session_id: meta.session_id.as_deref(),
+                active_sticky_model: active_sticky_model.as_deref(),
+            },
             move |seat_model| {
-                let b = body.clone();
+                let b = maybe_strip_for_adapter(body.clone(), &seat_model, &adapters);
                 handle_single_model_chat(state, b, seat_model, meta, depth + 1)
             },
         )
         .await
     })
+}
+
+async fn resolve_smart_choice(
+    state: &AppState,
+    body: &Value,
+    candidates: &[String],
+    router_model: &str,
+    meta: &ChatRequestMeta,
+    depth: usize,
+) -> Option<crate::routing::combo::SmartRouteChoice> {
+    let prompt_state = extract_prompt_state(body, MAX_STATE_CHARS);
+    if prompt_state.is_empty() || candidates.len() <= 1 {
+        return None;
+    }
+    let list_str = candidates.join(", ");
+    let router_body = json!({
+        "model": router_model,
+        "stream": false,
+        "max_tokens": 120,
+        "temperature": 0,
+        "messages": [
+            {
+                "role": "system",
+                "content": format!(
+                    "You are a fast model router. Choose the single best model from [{list_str}] for the user prompt. Reply ONLY with JSON: {{\"choice\":\"<exact model from list>\",\"confidence\":0.9}}."
+                )
+            },
+            {
+                "role": "user",
+                "content": prompt_state
+            }
+        ]
+    });
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        handle_single_model_chat(
+            state,
+            router_body,
+            router_model.to_string(),
+            meta,
+            depth + 1,
+        ),
+    )
+    .await
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.into_body().collect().await.ok()?.to_bytes();
+    let parsed: Value = serde_json::from_slice(&bytes).ok()?;
+    parse_smart_route_answer(&parsed, candidates)
 }
 
 fn handle_single_model_chat<'a>(
@@ -255,6 +543,8 @@ fn handle_single_model_chat<'a>(
                 .and_then(|v| v.get(&provider))
                 .and_then(Value::as_object)
                 .cloned();
+            let enable_observability =
+                settings.get("enableObservability") == Some(&Value::Bool(true));
 
             let mut call_body = body.clone();
             if let Some(obj) = call_body.as_object_mut() {
@@ -277,6 +567,7 @@ fn handle_single_model_chat<'a>(
                     source_format_override: source_override,
                     provider_thinking,
                     provider_overrides,
+                    enable_observability,
                 },
             )
             .await;

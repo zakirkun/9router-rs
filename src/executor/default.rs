@@ -625,6 +625,12 @@ impl<'a> DefaultExecutor<'a> {
                 }
             });
 
+        if crate::executor::bedrock::is_bedrock_provider(self.provider) {
+            return self
+                .execute_bedrock(clients, timeout, model, body, stream, credentials)
+                .await;
+        }
+
         let mut last_error: Option<ExecutorError> = None;
         let mut last_status: u16 = 0;
 
@@ -743,6 +749,86 @@ impl<'a> DefaultExecutor<'a> {
                 "All {fallback_count} URLs failed with status {last_status}"
             ))
         }))
+    }
+
+    async fn execute_bedrock(
+        &self,
+        clients: &HttpClients,
+        timeout: Duration,
+        model: &str,
+        body: Value,
+        stream: bool,
+        credentials: &Credentials,
+    ) -> Result<ExecuteResponse, ExecutorError> {
+        use crate::executor::bedrock::{
+            bedrock_wire_format, build_bedrock_url, resolve_aws_credentials, sign_aws_request,
+            transform_bedrock_request, validate_bedrock_model_family, BEDROCK_SERVICE,
+        };
+        if credentials.psd_str("baseUrl").is_none() {
+            validate_bedrock_model_family(self.provider, model)?;
+        }
+        let aws_creds = resolve_aws_credentials(credentials)?;
+        let (url, region) = build_bedrock_url(model, stream, credentials)?;
+        let transformed = transform_bedrock_request(self.provider, body);
+        let body_bytes = serde_json::to_vec(&transformed)?;
+
+        let mut base_headers = IndexMap::new();
+        base_headers.insert("content-type".to_string(), "application/json".to_string());
+        base_headers.insert(
+            "accept".to_string(),
+            if stream {
+                "application/vnd.amazon.eventstream".to_string()
+            } else {
+                "application/json".to_string()
+            },
+        );
+        let signed = sign_aws_request(
+            "POST",
+            &url,
+            &base_headers,
+            &body_bytes,
+            &region,
+            BEDROCK_SERVICE,
+            &aws_creds,
+            true,
+            chrono::Utc::now(),
+        )?;
+
+        let client = clients
+            .client_for(&url, Some(credentials))
+            .map_err(ExecutorError::Proxy)?;
+        let mut hmap = HeaderMap::new();
+        for (k, v) in &signed {
+            if k.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::try_from(k.as_str()),
+                HeaderValue::try_from(v.as_str()),
+            ) {
+                hmap.insert(hn, hv);
+            }
+        }
+        let resp = tokio::time::timeout(
+            timeout,
+            client.post(&url).headers(hmap).body(body_bytes).send(),
+        )
+        .await
+        .map_err(|_| {
+            ExecutorError::Timeout(format!(
+                "Upstream did not send response headers within {} ms",
+                timeout.as_millis()
+            ))
+        })?
+        .map_err(|e| ExecutorError::Transport(e.to_string()))?;
+
+        Ok(ExecuteResponse {
+            response: resp,
+            url,
+            headers: signed,
+            transformed_body: transformed,
+            response_format: Some(bedrock_wire_format(self.provider)),
+        })
     }
 
     fn oauth_env_var(&self, suffix: &str) -> Option<String> {
@@ -1527,6 +1613,75 @@ fn normalize_codex_request_body(body: &mut Value) {
             true
         });
     }
+}
+
+/// Error message returned when Antigravity still refuses a request even after moving
+/// `systemInstruction` into the first user turn (`ANTIGRAVITY_PROMPT_REJECTED_MESSAGE`).
+pub const ANTIGRAVITY_PROMPT_REJECTED_MESSAGE: &str = "Antigravity rejected this request (upstream 429 RESOURCE_EXHAUSTED with no quota details, so this is not your quota). Antigravity refuses system prompts that carry certain third-party agent text. 9router retries a refused prompt once with the system text moved into the first user turn, but this request was still refused.";
+
+/// Detect Antigravity's bare `429 RESOURCE_EXHAUSTED` prompt rejection (no `details` array).
+pub fn is_antigravity_prompt_rejection(status: u16, body_text: &str) -> bool {
+    if status != 429 || body_text.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(body_text) else {
+        return false;
+    };
+    let Some(err) = parsed.get("error").and_then(Value::as_object) else {
+        return false;
+    };
+    if err.get("status").and_then(Value::as_str) != Some("RESOURCE_EXHAUSTED") {
+        return false;
+    }
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let is_bare_msg = msg == "Resource has been exhausted (e.g. check quota)"
+        || msg == "Resource has been exhausted (e.g. check quota).";
+    if !is_bare_msg {
+        return false;
+    }
+    let has_details = err
+        .get("details")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    !has_details
+}
+
+/// Move `request.systemInstruction.parts` to the front of `request.contents` as a user turn
+/// (`moveSystemInstructionToContents`). Returns `None` when there is no system text to move.
+pub fn move_system_instruction_to_contents(body: &Value) -> Option<Value> {
+    let req_obj = body.get("request").and_then(Value::as_object)?;
+    let parts: Vec<Value> = req_obj
+        .get("systemInstruction")
+        .and_then(|s| s.get("parts"))
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|p| {
+            p.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| !t.trim().is_empty())
+        })
+        .cloned()
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut next_body = body.clone();
+    let next_req = next_body
+        .get_mut("request")
+        .and_then(Value::as_object_mut)?;
+    next_req.remove("systemInstruction");
+    let mut contents = next_req
+        .get("contents")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    contents.insert(0, json!({ "role": "user", "parts": parts }));
+    next_req.insert("contents".into(), Value::Array(contents));
+    Some(next_body)
 }
 
 #[cfg(test)]

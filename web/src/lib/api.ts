@@ -106,6 +106,63 @@ export const api = {
       `/api/providers/${encodeURIComponent(id)}/test`,
       { method: 'POST' }
     ),
+  validateProvider: (payload: Record<string, unknown>) =>
+    request<{ valid: boolean; error?: string | null }>('/api/providers/validate', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  testBatch: (mode: string, providerId?: string) =>
+    request<{
+      mode: string;
+      summary: { total: number; passed: number; failed: number };
+      results: { connectionId: string; provider: string; connectionName: string; valid: boolean; latencyMs: number; error?: string | null }[];
+    }>('/api/providers/test-batch', {
+      method: 'POST',
+      body: JSON.stringify({ mode, providerId })
+    }),
+  importOAuthToken: (payload: Record<string, unknown>) =>
+    request<{ success: boolean; connection: ProviderConnection }>('/api/oauth/import', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+  codexImportToken: (accessToken: string, name?: string) =>
+    request<{ success: boolean; connection: Record<string, unknown> }>(
+      '/api/oauth/codex/import-token',
+      { method: 'POST', body: JSON.stringify({ accessToken, name }) }
+    ),
+
+  // Model availability, cooldown clearing & live ping
+  getAvailability: () =>
+    request<{
+      models: {
+        provider: string;
+        model: string;
+        status: string;
+        until?: string | null;
+        remainingMs?: number | null;
+        connectionId: string;
+        connectionName: string;
+        lastError?: string | null;
+      }[];
+      unavailableCount: number;
+    }>('/api/models/availability'),
+  clearCooldown: (payload: { provider?: string; model?: string; connectionId?: string }) =>
+    request<{ success: boolean; cleared: number }>('/api/models/availability', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'clearCooldown', ...payload })
+    }),
+  testModel: (model: string, kind = 'llm') =>
+    request<{ ok: boolean; model: string; status: number; latencyMs: number; error?: string | null }>(
+      '/api/models/test',
+      { method: 'POST', body: JSON.stringify({ model, kind }) }
+    ),
+
+  // Live 3-step translator debugger
+  translateStep: (step: 1 | 2 | 3, body: Record<string, unknown>) =>
+    request<Record<string, unknown>>('/api/translator/translate', {
+      method: 'POST',
+      body: JSON.stringify({ step, body })
+    }),
 
   // Proxy pools & outbound proxy testing
   listProxyPools: (includeUsage = true) =>

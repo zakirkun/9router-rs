@@ -13,6 +13,16 @@
   let pools = $state<import('$lib/types').ProxyPool[]>([]);
   let testingConnId = $state<string | null>(null);
   let testingPoolId = $state<string | null>(null);
+  let batchTesting = $state(false);
+
+  // OAuth / token import form state
+  let showImportForm = $state(false);
+  let importProvider = $state('codex');
+  let importName = $state('');
+  let importAccessToken = $state('');
+  let importRefreshToken = $state('');
+  let importProjectId = $state('');
+  let importSaving = $state(false);
 
   // Connection form state
   let showConnForm = $state(false);
@@ -347,6 +357,52 @@
     }
   }
 
+  async function runBatchTest() {
+    if (batchTesting) return;
+    batchTesting = true;
+    try {
+      const res = await api.testBatch('all');
+      toasts.success(
+        `Batch test finished: ${res.summary.passed}/${res.summary.total} passed`
+      );
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Batch test failed');
+    } finally {
+      batchTesting = false;
+    }
+  }
+
+  async function saveImportedToken(e: SubmitEvent) {
+    e.preventDefault();
+    if (importSaving) return;
+    importSaving = true;
+    try {
+      if (importProvider === 'codex' && !importRefreshToken.trim()) {
+        await api.codexImportToken(importAccessToken.trim(), importName.trim() || undefined);
+      } else {
+        await api.importOAuthToken({
+          provider: importProvider,
+          name: importName.trim() || undefined,
+          accessToken: importAccessToken.trim() || undefined,
+          refreshToken: importRefreshToken.trim() || undefined,
+          projectId: importProjectId.trim() || undefined
+        });
+      }
+      toasts.success(`Imported ${importProvider} token`);
+      showImportForm = false;
+      importName = '';
+      importAccessToken = '';
+      importRefreshToken = '';
+      importProjectId = '';
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Token import failed');
+    } finally {
+      importSaving = false;
+    }
+  }
+
   function isCoolingDown(c: ProviderConnection): boolean {
     if (!c.rateLimitedUntil) return false;
     const until = Date.parse(c.rateLimitedUntil);
@@ -365,6 +421,23 @@
 
     <div class="flex items-center gap-2">
       {#if tab === 'connections'}
+        <button
+          type="button"
+          onclick={runBatchTest}
+          disabled={batchTesting || connections.length === 0}
+          class="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-strong hover:text-ink disabled:opacity-50"
+        >
+          <Icon name="refresh" size={14} />
+          <span>{batchTesting ? 'Testing…' : 'Test All'}</span>
+        </button>
+        <button
+          type="button"
+          onclick={() => (showImportForm = !showImportForm)}
+          class="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-strong hover:text-ink"
+        >
+          <Icon name="key" size={14} />
+          <span>Import Token</span>
+        </button>
         <button
           type="button"
           onclick={openNewConn}
@@ -436,6 +509,124 @@
   </div>
 
   {#if tab === 'connections'}
+    {#if showImportForm}
+      <form
+        onsubmit={saveImportedToken}
+        class="space-y-4 rounded-lg border border-border-strong bg-panel p-4"
+      >
+        <div class="flex items-center justify-between">
+          <div>
+            <h2 class="text-sm font-semibold text-ink">Import OAuth / Access Token</h2>
+            <p class="mt-0.5 text-xs text-muted">
+              Import existing ChatGPT/Codex JWT tokens, Claude/Gemini OAuth tokens, or Kiro/GitHub credentials.
+            </p>
+          </div>
+          <button
+            type="button"
+            onclick={() => (showImportForm = false)}
+            class="text-subtle hover:text-ink"
+            aria-label="Close import form"
+          >
+            <Icon name="x" size={16} />
+          </button>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div>
+            <label for="import-provider" class="mb-1 block text-xs font-medium text-muted">
+              Provider
+            </label>
+            <select
+              id="import-provider"
+              bind:value={importProvider}
+              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-xs text-ink"
+            >
+              <option value="codex">Codex (ChatGPT)</option>
+              <option value="claude">Claude (OAuth)</option>
+              <option value="gemini-cli">Gemini CLI</option>
+              <option value="antigravity">Antigravity</option>
+              <option value="github">GitHub Copilot</option>
+              <option value="kiro">Kiro</option>
+              <option value="cursor">Cursor</option>
+              <option value="iflow">iFlow</option>
+              <option value="zed">Zed</option>
+            </select>
+          </div>
+
+          <div>
+            <label for="import-name" class="mb-1 block text-xs font-medium text-muted">
+              Display Name (optional)
+            </label>
+            <input
+              id="import-name"
+              type="text"
+              bind:value={importName}
+              placeholder="e.g. Work Account"
+              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-xs text-ink"
+            />
+          </div>
+
+          <div>
+            <label for="import-project" class="mb-1 block text-xs font-medium text-muted">
+              Project ID (optional, Google)
+            </label>
+            <input
+              id="import-project"
+              type="text"
+              bind:value={importProjectId}
+              placeholder="gcp-project-id"
+              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-xs text-ink"
+            />
+          </div>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label for="import-access" class="mb-1 block text-xs font-medium text-muted">
+              Access Token / JWT
+            </label>
+            <input
+              id="import-access"
+              type="password"
+              required
+              bind:value={importAccessToken}
+              placeholder="Paste access token…"
+              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-xs text-ink"
+            />
+          </div>
+          <div>
+            <label for="import-refresh" class="mb-1 block text-xs font-medium text-muted">
+              Refresh Token (optional)
+            </label>
+            <input
+              id="import-refresh"
+              type="password"
+              bind:value={importRefreshToken}
+              placeholder="Paste refresh token for background renewal…"
+              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-xs text-ink"
+            />
+          </div>
+        </div>
+
+        <div class="flex justify-end gap-2">
+          <button
+            type="button"
+            onclick={() => (showImportForm = false)}
+            class="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted hover:text-ink"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={importSaving}
+            class="rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+          >
+            {importSaving ? 'Importing…' : 'Import Token'}
+          </button>
+        </div>
+      </form>
+    {/if}
+
     <!-- Inline Add / Edit Connection Panel -->
     {#if showConnForm}
       <form

@@ -1,9 +1,13 @@
 //! Upstream HTTP execution (reference: `open-sse/executors/*`, `open-sse/services/provider.js`).
 
+pub mod bedrock;
 pub mod default;
 pub mod http;
 
-pub use default::{refresh_with_retry, DefaultExecutor, ExecuteRequest, RefreshedCredentials};
+pub use default::{
+    is_antigravity_prompt_rejection, move_system_instruction_to_contents, refresh_with_retry,
+    DefaultExecutor, ExecuteRequest, RefreshedCredentials, ANTIGRAVITY_PROMPT_REJECTED_MESSAGE,
+};
 pub use http::HttpClients;
 
 use crate::error::default_error_message;

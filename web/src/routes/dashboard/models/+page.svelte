@@ -8,6 +8,18 @@
   let loading = $state(true);
   let models = $state<ModelCatalogItem[]>([]);
   let aliases = $state<Record<string, string>>({});
+  let unavailable = $state<
+    {
+      provider: string;
+      model: string;
+      status: string;
+      until?: string | null;
+      connectionId: string;
+      connectionName: string;
+      lastError?: string | null;
+    }[]
+  >([]);
+  let testingModelId = $state<string | null>(null);
   let query = $state('');
   let ownerFilter = $state('all');
 
@@ -18,13 +30,45 @@
   async function load() {
     loading = true;
     try {
-      const [mRes, aRes] = await Promise.all([api.listModels(), api.listAliases()]);
+      const [mRes, aRes, availRes] = await Promise.all([
+        api.listModels(),
+        api.listAliases(),
+        api.getAvailability().catch(() => ({ models: [], unavailableCount: 0 }))
+      ]);
       models = mRes.data || [];
       aliases = aRes.aliases || {};
+      unavailable = availRes.models || [];
     } catch (e) {
       toasts.error(e instanceof Error ? e.message : 'Failed to load models');
     } finally {
       loading = false;
+    }
+  }
+
+  async function clearModelCooldown(provider: string, model: string, connectionId: string) {
+    try {
+      await api.clearCooldown({ provider, model, connectionId });
+      toasts.success(`Cooldown cleared for ${provider}/${model}`);
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to clear cooldown');
+    }
+  }
+
+  async function pingModel(id: string) {
+    if (testingModelId) return;
+    testingModelId = id;
+    try {
+      const res = await api.testModel(id);
+      if (res.ok) {
+        toasts.success(`${id} responded in ${res.latencyMs}ms`);
+      } else {
+        toasts.error(`${id} failed (${res.status}): ${res.error || 'Error'}`);
+      }
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Model test failed');
+    } finally {
+      testingModelId = null;
     }
   }
 
@@ -116,6 +160,39 @@
       <span>Refresh</span>
     </button>
   </div>
+
+  {#if unavailable.length > 0}
+    <section class="overflow-hidden rounded-lg border border-warning/40 bg-warning/5">
+      <div class="flex items-center justify-between border-b border-warning/30 px-4 py-2.5">
+        <div class="flex items-center gap-2 text-xs font-semibold text-warning">
+          <Icon name="alert" size={14} />
+          <span>Active Cooldowns &amp; Unavailable Models ({unavailable.length})</span>
+        </div>
+      </div>
+      <div class="divide-y divide-warning/20">
+        {#each unavailable as item (`${item.connectionId}:${item.model}`)}
+          <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
+            <div class="space-y-0.5">
+              <div class="font-mono font-medium text-ink">
+                {item.provider}/{item.model}
+                <span class="ml-1.5 rounded bg-warning/15 px-1.5 py-0.5 text-[10px] text-warning">{item.status}</span>
+              </div>
+              <div class="text-[11px] text-muted">
+                {item.connectionName}{item.lastError ? ` — ${item.lastError}` : ''}
+              </div>
+            </div>
+            <button
+              type="button"
+              onclick={() => clearModelCooldown(item.provider, item.model, item.connectionId)}
+              class="rounded-md border border-border bg-panel px-2.5 py-1 text-xs font-medium text-ink hover:border-border-strong"
+            >
+              Clear Cooldown
+            </button>
+          </div>
+        {/each}
+      </div>
+    </section>
+  {/if}
 
   <!-- Aliases Panel -->
   <section class="overflow-hidden rounded-lg border border-border bg-panel">
@@ -244,7 +321,7 @@
               <th class="px-4 py-2 text-right font-medium">Context</th>
               <th class="px-4 py-2 text-right font-medium">Max Output</th>
               <th class="px-4 py-2 font-medium">Capabilities</th>
-              <th class="px-4 py-2 text-right font-medium">Copy</th>
+              <th class="px-4 py-2 text-right font-medium">Actions</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-border">
@@ -269,14 +346,24 @@
                   </div>
                 </td>
                 <td class="px-4 py-2.5 text-right">
-                  <button
-                    type="button"
-                    onclick={() => copyId(m.id)}
-                    class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-subtle hover:border-border-strong hover:text-ink"
-                    aria-label={`Copy ${m.id}`}
-                  >
-                    <Icon name="copy" size={13} />
-                  </button>
+                  <div class="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onclick={() => pingModel(m.id)}
+                      disabled={testingModelId === m.id}
+                      class="rounded border border-border px-2 py-1 text-[11px] text-muted hover:border-border-strong hover:text-ink disabled:opacity-50"
+                    >
+                      {testingModelId === m.id ? 'Testing…' : 'Test'}
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => copyId(m.id)}
+                      class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-subtle hover:border-border-strong hover:text-ink"
+                      aria-label={`Copy ${m.id}`}
+                    >
+                      <Icon name="copy" size={13} />
+                    </button>
+                  </div>
                 </td>
               </tr>
             {/each}

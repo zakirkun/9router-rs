@@ -16,6 +16,7 @@
     { href: '/dashboard/combos', label: 'Combos', icon: 'layers' },
     { href: '/dashboard/keys', label: 'API Keys', icon: 'key' },
     { href: '/dashboard/models', label: 'Models & Aliases', icon: 'cpu' },
+    { href: '/dashboard/translator', label: 'Translator', icon: 'search' },
     { href: '/dashboard/usage', label: 'Usage', icon: 'activity' },
     { href: '/dashboard/settings', label: 'Settings', icon: 'settings' }
   ];

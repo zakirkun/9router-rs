@@ -48,8 +48,8 @@ static WARNED_SIGNATURE_PREFIXES: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 pub use thinking_store::{
-    forget_claude_thinking, is_known_claude_signature, remember_claude_signatures,
-    restore_claude_thinking, store_claude_thinking,
+    build_thinking_recovery_body, forget_claude_thinking, is_known_claude_signature,
+    remember_claude_signatures, restore_claude_thinking, store_claude_thinking,
 };
 
 fn cache_control_5m() -> Value {

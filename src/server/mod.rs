@@ -61,7 +61,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/chat", post(chat::handle_chat))
         .route("/v1/api/chat", post(chat::handle_chat))
         .route("/api/v1/api/chat", post(chat::handle_chat))
-        // Media endpoints (images, TTS)
+        // Media endpoints (images, TTS, STT, web fetch & search)
         .route(
             "/v1/images/generations",
             post(media::handle_images_generations),
@@ -72,14 +72,30 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/audio/speech", post(media::handle_audio_speech))
         .route("/api/v1/audio/speech", post(media::handle_audio_speech))
+        .route(
+            "/v1/audio/transcriptions",
+            post(media::handle_audio_transcriptions),
+        )
+        .route(
+            "/api/v1/audio/transcriptions",
+            post(media::handle_audio_transcriptions),
+        )
+        .route("/v1/web/fetch", post(media::handle_web_fetch))
+        .route("/api/v1/web/fetch", post(media::handle_web_fetch))
+        .route("/v1/search", post(media::handle_web_search))
+        .route("/api/v1/search", post(media::handle_web_search))
         // Root /v1 alias (used by some OpenAI-compatible clients)
         .route("/v1", post(chat::handle_chat))
         .route("/v1/v1", post(chat::handle_chat))
         .route("/api/v1", post(chat::handle_chat))
-        // Models
+        // Models (list, info, single-model lookup)
         .route("/v1/models", get(models::handle_models))
         .route("/v1/v1/models", get(models::handle_models))
         .route("/api/v1/models", get(models::handle_models))
+        .route("/v1/models/info", get(models::handle_model_info))
+        .route("/api/v1/models/info", get(models::handle_model_info))
+        .route("/v1/models/{*model}", get(models::handle_model_by_id))
+        .route("/api/v1/models/{*model}", get(models::handle_model_by_id))
         // Embeddings
         .route("/v1/embeddings", post(embeddings::handle_embeddings))
         .route("/v1/v1/embeddings", post(embeddings::handle_embeddings))
@@ -159,10 +175,14 @@ pub fn build_router(state: AppState) -> Router {
                 .put(api::keys::update_key)
                 .delete(api::keys::delete_key),
         )
-        // Combos
+        // Combos + presets
         .route(
             "/api/combos",
             get(api::combos::list_combos).post(api::combos::create_combo),
+        )
+        .route(
+            "/api/combos/presets",
+            get(api::combos::preview_presets).post(api::combos::create_presets),
         )
         .route(
             "/api/combos/{id}",
@@ -170,7 +190,7 @@ pub fn build_router(state: AppState) -> Router {
                 .put(api::combos::update_combo)
                 .delete(api::combos::delete_combo),
         )
-        // Models management (aliases, custom models, disabled models)
+        // Models management (aliases, custom, disabled, availability, live test)
         .route(
             "/api/models/alias",
             get(api::misc::get_aliases)
@@ -189,10 +209,68 @@ pub fn build_router(state: AppState) -> Router {
                 .post(api::models_mgmt::disable_models)
                 .delete(api::models_mgmt::enable_models),
         )
-        // Provider connections
+        .route(
+            "/api/models/availability",
+            get(api::availability::get_availability).post(api::availability::post_availability),
+        )
+        .route("/api/models/test", post(api::availability::test_model))
+        // Translator live debugger
+        .route(
+            "/api/translator/translate",
+            post(api::translator::translate_step),
+        )
+        // Locale
+        .route(
+            "/api/locale",
+            get(api::misc::get_locale).post(api::misc::set_locale),
+        )
+        // OAuth / token import endpoints
+        .route(
+            "/api/oauth/import",
+            post(api::oauth_import::generic_oauth_import),
+        )
+        .route(
+            "/api/oauth/codex/import-token",
+            post(api::oauth_import::codex_import_token),
+        )
+        .route(
+            "/api/oauth/codex/bulk-import",
+            post(api::oauth_import::codex_bulk_import),
+        )
+        .route(
+            "/api/oauth/kiro/api-key",
+            post(api::oauth_import::kiro_api_key),
+        )
+        .route(
+            "/api/oauth/kiro/import",
+            post(api::oauth_import::kiro_import),
+        )
+        .route(
+            "/api/oauth/cursor/import",
+            post(api::oauth_import::cursor_import),
+        )
+        .route(
+            "/api/oauth/iflow/cookie",
+            post(api::oauth_import::iflow_cookie),
+        )
+        .route("/api/oauth/gitlab/pat", post(api::oauth_import::gitlab_pat))
+        .route("/api/oauth/zed/import", post(api::oauth_import::zed_import))
+        // Provider connections (static paths before {id})
         .route(
             "/api/providers",
             get(api::providers::list_providers).post(api::providers::create_provider),
+        )
+        .route(
+            "/api/providers/validate",
+            post(api::providers::validate_provider),
+        )
+        .route(
+            "/api/providers/test-batch",
+            post(api::providers::test_batch),
+        )
+        .route(
+            "/api/providers/reorder",
+            post(api::providers::reorder_providers),
         )
         .route(
             "/api/providers/{id}",
@@ -215,6 +293,10 @@ pub fn build_router(state: AppState) -> Router {
             get(api::nodes::list_nodes).post(api::nodes::create_node),
         )
         .route(
+            "/api/provider-nodes/validate",
+            post(api::nodes::validate_node),
+        )
+        .route(
             "/api/provider-nodes/{id}",
             put(api::nodes::update_node).delete(api::nodes::delete_node),
         )
@@ -223,9 +305,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/usage/stats", get(api::misc::usage_stats))
         .route("/api/usage/chart", get(api::misc::usage_chart))
         .route("/api/usage/providers", get(api::misc::usage_providers))
+        .route("/api/usage/stream", get(api::misc::usage_stream))
         .route(
             "/api/usage/request-details",
             get(api::misc::usage_request_details),
+        )
+        .route(
+            "/api/usage/{connection_id}/claude-reset",
+            post(api::misc::reset_connection_usage_state),
+        )
+        .route(
+            "/api/usage/{connection_id}/codex-reset-credits",
+            post(api::misc::reset_connection_usage_state),
         );
 
     let cors = CorsLayer::new()

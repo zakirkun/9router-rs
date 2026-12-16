@@ -241,3 +241,146 @@ pub async fn shutdown(State(state): State<AppState>) -> Response {
         &[],
     )
 }
+
+const SUPPORTED_LOCALES: &[&str] = &[
+    "en", "vi", "zh", "zh-CN", "zh-TW", "ja", "ko", "es", "fr", "de", "pt", "ru", "id",
+];
+
+/// `GET /api/locale` — return current dashboard locale from settings (defaults to `"en"`).
+pub async fn get_locale(State(state): State<AppState>) -> Response {
+    let locale = state
+        .db
+        .get_settings()
+        .await
+        .ok()
+        .and_then(|s| s.str_key("locale").map(str::to_string))
+        .unwrap_or_else(|| "en".to_string());
+    json_response(200, &json!({ "locale": locale }), &[])
+}
+
+/// `POST /api/locale` — validate, persist in `settings.locale`, and set `NEXT_LOCALE` cookie.
+pub async fn set_locale(State(state): State<AppState>, body_bytes: Bytes) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
+        return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
+    };
+    let Some(raw) = body
+        .get("locale")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_response(400, &json!({ "error": "Invalid locale" }), &[]);
+    };
+    let matched = SUPPORTED_LOCALES
+        .iter()
+        .find(|&&l| l.eq_ignore_ascii_case(raw))
+        .copied();
+    let Some(locale) = matched else {
+        return json_response(400, &json!({ "error": "Invalid locale" }), &[]);
+    };
+
+    let mut patch = serde_json::Map::new();
+    patch.insert("locale".into(), json!(locale));
+    let _ = state.db.update_settings(patch).await;
+
+    let cookie = format!("NEXT_LOCALE={locale}; Path=/; Max-Age=31536000; SameSite=Lax");
+    json_response(
+        200,
+        &json!({ "success": true, "locale": locale }),
+        &[("set-cookie".to_string(), cookie)],
+    )
+}
+
+/// `GET /api/usage/stream` — live SSE usage & heartbeat stream (`src/app/api/usage/stream/route.js`).
+pub async fn usage_stream(State(state): State<AppState>) -> Response {
+    use std::convert::Infallible;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(16);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(25));
+        // Emit immediate activity & stats snapshot
+        let _ = tx
+            .send(Ok(Bytes::from("event: activity\ndata: []\n\n")))
+            .await;
+        if let Ok(stats) = state.db.get_usage_stats("7d").await {
+            let frame = format!("data: {}\n\n", stats);
+            if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                return;
+            }
+        }
+        tick.tick().await;
+        keepalive.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                _ = state.shutdown_notify.notified() => break,
+                _ = tick.tick() => {
+                    if let Ok(stats) = state.db.get_usage_stats("7d").await {
+                        let frame = format!("data: {}\n\n", stats);
+                        if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if tx.send(Ok(Bytes::from(": ping\n\n"))).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+    resp
+}
+
+/// `POST /api/usage/{connectionId}/claude-reset` and `/codex-reset-credits` —
+/// reset cooldown locks and restore `active` status on a provider connection.
+pub async fn reset_connection_usage_state(
+    State(state): State<AppState>,
+    axum::extract::Path(connection_id): axum::extract::Path<String>,
+) -> Response {
+    let conn = match state.db.get_provider_connection_by_id(&connection_id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return json_response(404, &json!({ "error": "Connection not found" }), &[]),
+        Err(_) => {
+            return json_response(500, &json!({ "error": "Failed to fetch connection" }), &[])
+        }
+    };
+    let mut patch = serde_json::Map::new();
+    patch.insert("testStatus".into(), json!("active"));
+    patch.insert("rateLimitedUntil".into(), Value::Null);
+    patch.insert("backoffLevel".into(), json!(0));
+    patch.insert("lastError".into(), Value::Null);
+    patch.insert("lastErrorAt".into(), Value::Null);
+    patch.insert("errorCode".into(), Value::Null);
+    for (k, _) in conn.lock_keys() {
+        patch.insert(k.clone(), Value::Null);
+    }
+    match state
+        .db
+        .update_provider_connection(&connection_id, patch)
+        .await
+    {
+        Ok(Some(_)) => json_response(
+            200,
+            &json!({ "success": true, "connectionId": connection_id }),
+            &[],
+        ),
+        Ok(None) => json_response(404, &json!({ "error": "Connection not found" }), &[]),
+        Err(e) => json_response(500, &json!({ "error": e.to_string() }), &[]),
+    }
+}

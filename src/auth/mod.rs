@@ -3,6 +3,7 @@
 //! `src/lib/auth/{dashboardSession,loginLimiter,trustedPeer}.js`).
 
 pub mod api_key;
+pub mod background_refresh;
 pub mod limiter;
 pub mod machine_id;
 pub mod session;

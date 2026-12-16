@@ -1,18 +1,30 @@
-//! Combo routing: fallback & sticky round-robin rotation
-//! (reference: `open-sse/services/combo.js`).
+//! Combo routing: fallback, sticky round-robin, capability auto-switch,
+//! Smart (System One) session-sticky routing, and Fusion parallel synthesis
+//! (reference: `open-sse/services/combo.js`, `open-sse/services/systemoneRouter.js`).
 
 use crate::error::{format_retry_after, json_response, unavailable_response};
+use crate::routing::capacity_adapter::{detect_required_capabilities, reorder_by_capabilities};
 use crate::routing::fallback::check_fallback_error;
 use crate::routing::model::parse_model;
 use crate::translator::formats::claude::classify_claude_error;
 use crate::util::parse_iso_ms;
 use axum::body::Body;
 use axum::response::Response;
+use futures_util::future::join_all;
 use http_body_util::BodyExt;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Mutex;
+use std::time::Duration;
+
+pub const DEFAULT_SYSTEMONE_ROUTER_MODEL: &str = "oc/jev-1.13-free";
+pub const MAX_STATE_CHARS: usize = 2000;
+const MAX_STICKY_SESSIONS: usize = 5000;
+const STICKY_SESSION_TTL_MS: i64 = 2 * 60 * 60 * 1000; // 2 hours
+
+const TOOL_CALL_PREFIX: &str = "[Called tools: ";
+const TOOL_RESULT_PREFIX: &str = "[Tool result: ";
 
 #[derive(Debug, Clone, Copy, Default)]
 struct RotationEntry {
@@ -20,10 +32,17 @@ struct RotationEntry {
     consecutive_use_count: usize,
 }
 
-/// In-memory sticky round-robin rotation state per combo name (`comboRotationState`).
+#[derive(Debug, Clone)]
+struct StickySessionEntry {
+    model: String,
+    last_used_ms: i64,
+}
+
+/// In-memory sticky round-robin rotation state + smart-combo session stickiness store.
 #[derive(Debug, Default)]
 pub struct ComboRotationState {
     map: Mutex<HashMap<String, RotationEntry>>,
+    smart_sessions: Mutex<HashMap<String, StickySessionEntry>>,
 }
 
 impl ComboRotationState {
@@ -69,6 +88,76 @@ impl ComboRotationState {
         rotated
     }
 
+    /// `getStickyComboModel(comboName, sessionId, models)`.
+    pub fn get_sticky_model(
+        &self,
+        combo_name: &str,
+        session_id: &str,
+        models: &[String],
+    ) -> Option<String> {
+        if combo_name.is_empty() || session_id.is_empty() {
+            return None;
+        }
+        let key = format!("{combo_name}:{session_id}");
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut guard = self.smart_sessions.lock().ok()?;
+        let entry = guard.get_mut(&key)?;
+        if now - entry.last_used_ms > STICKY_SESSION_TTL_MS || !models.contains(&entry.model) {
+            guard.remove(&key);
+            return None;
+        }
+        entry.last_used_ms = now;
+        Some(entry.model.clone())
+    }
+
+    /// `setStickyComboModel(comboName, sessionId, model)`.
+    pub fn set_sticky_model(&self, combo_name: &str, session_id: &str, model: &str) {
+        if combo_name.is_empty() || session_id.is_empty() || model.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.smart_sessions.lock() else {
+            return;
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        if guard.len() >= MAX_STICKY_SESSIONS {
+            guard.retain(|_, v| now - v.last_used_ms <= STICKY_SESSION_TTL_MS);
+            if guard.len() >= MAX_STICKY_SESSIONS {
+                let mut pairs: Vec<(String, i64)> = guard
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.last_used_ms))
+                    .collect();
+                pairs.sort_by_key(|(_, ts)| *ts);
+                for (k, _) in pairs.into_iter().take(MAX_STICKY_SESSIONS / 4) {
+                    guard.remove(&k);
+                }
+            }
+        }
+        guard.insert(
+            format!("{combo_name}:{session_id}"),
+            StickySessionEntry {
+                model: model.to_string(),
+                last_used_ms: now,
+            },
+        );
+    }
+
+    /// `clearStickyComboSession(comboName, sessionId)`.
+    pub fn clear_sticky_session(&self, combo_name: Option<&str>, session_id: Option<&str>) {
+        let Ok(mut guard) = self.smart_sessions.lock() else {
+            return;
+        };
+        match (combo_name, session_id) {
+            (None, _) => guard.clear(),
+            (Some(c), Some(s)) => {
+                guard.remove(&format!("{c}:{s}"));
+            }
+            (Some(c), None) => {
+                let prefix = format!("{c}:");
+                guard.retain(|k, _| !k.starts_with(&prefix));
+            }
+        }
+    }
+
     /// `resetComboRotation(comboName)`: clear one combo or all (`None`).
     pub fn reset(&self, combo_name: Option<&str>) {
         if let Ok(mut guard) = self.map.lock() {
@@ -79,6 +168,7 @@ impl ComboRotationState {
                 None => guard.clear(),
             }
         }
+        self.clear_sticky_session(combo_name, None);
     }
 }
 
@@ -98,6 +188,158 @@ pub fn normalize_sticky_limit(v: Option<&Value>) -> usize {
             .unwrap_or(1),
         _ => 1,
     }
+}
+
+/// Parsed Smart / System One decision.
+#[derive(Debug, Clone)]
+pub struct SmartRouteChoice {
+    pub choice: String,
+    pub confidence: Option<f64>,
+    pub probabilities: HashMap<String, f64>,
+}
+
+/// Extract clean latest user prompt text for Smart routing classification (`extractPromptState`).
+pub fn extract_prompt_state(body: &Value, max_chars: usize) -> String {
+    let Some(obj) = body.as_object() else {
+        return String::new();
+    };
+    let arr = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .or_else(|| obj.get("input").and_then(Value::as_array));
+    if let Some(messages) = arr {
+        for msg in messages.iter().rev() {
+            let role = msg.get("role").and_then(Value::as_str);
+            let mtype = msg.get("type").and_then(Value::as_str);
+            if role == Some("user")
+                || mtype == Some("message")
+                || (role.is_none() && msg.get("content").is_some())
+            {
+                let text = extract_text_content(msg.get("content").or_else(|| msg.get("text")));
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.chars().take(max_chars).collect();
+                }
+            }
+        }
+        if let Some(last) = messages.last() {
+            let text = extract_text_content(last.get("content").or_else(|| last.get("text")));
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(max_chars).collect();
+            }
+        }
+    }
+    if let Some(p) = obj.get("prompt").and_then(Value::as_str) {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(max_chars).collect();
+        }
+    }
+    if let Some(inp) = obj.get("input").and_then(Value::as_str) {
+        let trimmed = inp.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(max_chars).collect();
+        }
+    }
+    String::new()
+}
+
+/// Parse a System One or JSON router answer into a [`SmartRouteChoice`].
+pub fn parse_smart_route_answer(json: &Value, candidates: &[String]) -> Option<SmartRouteChoice> {
+    // 1. Native System One `{ answers: { route: { choice, confidence, probabilities } } }`
+    if let Some(route) = json
+        .get("answers")
+        .and_then(|a| a.get("route"))
+        .and_then(Value::as_object)
+    {
+        let choice = route
+            .get("choice")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let confidence = route
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite());
+        let mut probabilities = HashMap::new();
+        if let Some(probs) = route.get("probabilities").and_then(Value::as_object) {
+            for (k, v) in probs {
+                if let Some(n) = v.as_f64().filter(|x| x.is_finite()) {
+                    probabilities.insert(k.clone(), n);
+                }
+            }
+        }
+        return Some(SmartRouteChoice {
+            choice,
+            confidence,
+            probabilities,
+        });
+    }
+
+    // 2. LLM completion JSON containing `{ "choice": "...", "confidence": 0.9 }` or model name
+    let text = extract_panel_text(json);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Try parsing JSON block inside text
+    let json_slice = trimmed
+        .find('{')
+        .and_then(|start| trimmed.rfind('}').map(|end| &trimmed[start..=end]))
+        .unwrap_or(trimmed);
+    if let Ok(inner) = serde_json::from_str::<Value>(json_slice) {
+        if let Some(c) = inner
+            .get("choice")
+            .or_else(|| inner.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| candidates.iter().any(|cand| cand == s))
+        {
+            return Some(SmartRouteChoice {
+                choice: c.to_string(),
+                confidence: inner.get("confidence").and_then(Value::as_f64),
+                probabilities: HashMap::new(),
+            });
+        }
+    }
+    // Plain-text fallback: exact candidate match mentioned in response
+    for cand in candidates {
+        if trimmed.contains(cand.as_str()) {
+            return Some(SmartRouteChoice {
+                choice: cand.clone(),
+                confidence: Some(0.85),
+                probabilities: HashMap::new(),
+            });
+        }
+    }
+    None
+}
+
+/// Order models placing `choice` first and remaining models sorted by descending probability.
+pub fn order_models_by_choice(models: &[String], choice: &SmartRouteChoice) -> Vec<String> {
+    if models.len() <= 1 || !models.contains(&choice.choice) {
+        return models.to_vec();
+    }
+    let mut others: Vec<(usize, &String)> = models
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.as_str() != choice.choice.as_str())
+        .collect();
+    if !choice.probabilities.is_empty() {
+        others.sort_by(|(ia, a), (ib, b)| {
+            let pa = choice.probabilities.get(a.as_str()).copied().unwrap_or(0.0);
+            let pb = choice.probabilities.get(b.as_str()).copied().unwrap_or(0.0);
+            pb.partial_cmp(&pa)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| ia.cmp(ib))
+        });
+    }
+    let mut out = Vec::with_capacity(models.len());
+    out.push(choice.choice.clone());
+    out.extend(others.into_iter().map(|(_, m)| m.clone()));
+    out
 }
 
 /// `isZeroContentResponse(data)`: detect empty 2xx JSON responses on non-final combo seats.
@@ -159,6 +401,19 @@ pub fn is_zero_content_response(data: &Value) -> bool {
     false
 }
 
+/// Options for [`handle_combo_chat_with_options`].
+pub struct ComboOptions<'a> {
+    pub combo_name: &'a str,
+    pub models: &'a [String],
+    pub strategy: &'a str,
+    pub sticky_limit: usize,
+    pub auto_switch: bool,
+    pub request_body: Option<&'a Value>,
+    pub preordered_models: Option<Vec<String>>,
+    pub smart_session_id: Option<&'a str>,
+    pub active_sticky_model: Option<&'a str>,
+}
+
 /// Execute a combo over `models` with `fallback` or `round-robin` strategy (`handleComboChat`).
 pub async fn handle_combo_chat<F, Fut>(
     rotation: &ComboRotationState,
@@ -166,13 +421,59 @@ pub async fn handle_combo_chat<F, Fut>(
     models: &[String],
     strategy: &str,
     sticky_limit: usize,
+    try_model: F,
+) -> Response
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Response>,
+{
+    handle_combo_chat_with_options(
+        rotation,
+        ComboOptions {
+            combo_name,
+            models,
+            strategy,
+            sticky_limit,
+            auto_switch: false,
+            request_body: None,
+            preordered_models: None,
+            smart_session_id: None,
+            active_sticky_model: None,
+        },
+        try_model,
+    )
+    .await
+}
+
+/// Full combo execution supporting capability auto-switching, smart pre-ordering, and stickiness clearing.
+pub async fn handle_combo_chat_with_options<F, Fut>(
+    rotation: &ComboRotationState,
+    opts: ComboOptions<'_>,
     mut try_model: F,
 ) -> Response
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Response>,
 {
-    let rotated = rotation.get_rotated_models(models, Some(combo_name), strategy, sticky_limit);
+    let mut rotated = match opts.preordered_models {
+        Some(list) => list,
+        None => rotation.get_rotated_models(
+            opts.models,
+            Some(opts.combo_name),
+            opts.strategy,
+            opts.sticky_limit,
+        ),
+    };
+
+    if opts.auto_switch {
+        if let Some(body) = opts.request_body {
+            let required = detect_required_capabilities(body);
+            if !required.is_empty() {
+                rotated = reorder_by_capabilities(&rotated, &required);
+            }
+        }
+    }
+
     let mut last_error: Option<String> = None;
     let mut last_status: Option<u16> = None;
     let mut earliest_retry_ms: Option<i64> = None;
@@ -180,7 +481,7 @@ where
 
     for (idx, model_str) in rotated.iter().enumerate() {
         let is_last = idx + 1 == rotated.len();
-        tracing::info!(combo = %combo_name, seat = idx + 1, total = rotated.len(), model = %model_str, "trying combo model");
+        tracing::info!(combo = %opts.combo_name, seat = idx + 1, total = rotated.len(), model = %model_str, "trying combo model");
 
         let resp = try_model(model_str.clone()).await;
         if resp.status().is_success() {
@@ -200,7 +501,13 @@ where
                     .unwrap_or_default();
                 if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
                     if is_zero_content_response(&parsed) {
-                        tracing::warn!(combo = %combo_name, model = %model_str, "200 zero usable content; advancing");
+                        tracing::warn!(combo = %opts.combo_name, model = %model_str, "200 zero usable content; advancing");
+                        if opts.strategy == "smart"
+                            && opts.active_sticky_model == Some(model_str.as_str())
+                        {
+                            rotation
+                                .clear_sticky_session(Some(opts.combo_name), opts.smart_session_id);
+                        }
                         last_error = Some("Zero usable content".into());
                         last_status = Some(200);
                         continue;
@@ -209,6 +516,10 @@ where
                 return Response::from_parts(parts, Body::from(bytes));
             }
             return resp;
+        }
+
+        if opts.strategy == "smart" && opts.active_sticky_model == Some(model_str.as_str()) {
+            rotation.clear_sticky_session(Some(opts.combo_name), opts.smart_session_id);
         }
 
         // Failure response: inspect body to classify fallback vs request-scoped.
@@ -278,7 +589,7 @@ where
             continue;
         }
         if cooldown_ms > 0 && cooldown_ms <= 5_000 && matches!(status, 502..=504) {
-            tokio::time::sleep(std::time::Duration::from_millis(cooldown_ms as u64)).await;
+            tokio::time::sleep(Duration::from_millis(cooldown_ms as u64)).await;
         }
         last_error = Some(if error_text.is_empty() {
             status.to_string()
@@ -305,6 +616,358 @@ where
         return unavailable_response(status, &msg, ra_ms, &format_retry_after(ra_ms, now), &[]);
     }
     json_response(status, &json!({ "error": { "message": msg } }), &[])
+}
+
+// ─── Fusion combo (parallel panel fan-out + judge synthesis) ─────────────────
+
+/// Tuning knobs for Fusion combos (`FUSION_DEFAULTS`).
+#[derive(Debug, Clone, Copy)]
+pub struct FusionTuning {
+    pub min_panel: usize,
+    pub straggler_grace_ms: u64,
+    pub panel_hard_timeout_ms: u64,
+}
+
+impl Default for FusionTuning {
+    fn default() -> Self {
+        Self {
+            min_panel: 2,
+            straggler_grace_ms: 8_000,
+            panel_hard_timeout_ms: 90_000,
+        }
+    }
+}
+
+fn extract_text_content(val: Option<&Value>) -> String {
+    match val {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|part| {
+                if let Some(s) = part.as_str() {
+                    Some(s)
+                } else if part.get("type").and_then(Value::as_str) == Some("text") {
+                    part.get("text").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Flatten tool turns into plain prose so Fusion panel models cannot loop on tool calls.
+pub fn flatten_tool_history(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|msg| {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "tool" || role == "function" {
+                let text = extract_text_content(msg.get("content"));
+                let fallback = if text.is_empty() {
+                    msg.get("content").map(Value::to_string).unwrap_or_default()
+                } else {
+                    text
+                };
+                return json!({
+                    "role": "assistant",
+                    "content": format!("{TOOL_RESULT_PREFIX}{fallback}]")
+                });
+            }
+            if role == "assistant" {
+                if let Some(Value::Array(tool_calls)) = msg.get("tool_calls") {
+                    let names: Vec<&str> = tool_calls
+                        .iter()
+                        .map(|c| {
+                            c.get("function")
+                                .and_then(|f| f.get("name"))
+                                .or_else(|| c.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                        })
+                        .collect();
+                    let base = extract_text_content(msg.get("content"));
+                    let sep = if base.is_empty() { "" } else { "\n" };
+                    let mut out = msg.as_object().cloned().unwrap_or_default();
+                    out.remove("tool_calls");
+                    out.insert(
+                        "content".into(),
+                        json!(format!(
+                            "{base}{sep}{TOOL_CALL_PREFIX}{}]",
+                            names.join(", ")
+                        )),
+                    );
+                    return Value::Object(out);
+                }
+            }
+            if let Some(Value::Array(blocks)) = msg.get("content") {
+                let has_tool = blocks.iter().any(|b| {
+                    matches!(
+                        b.get("type").and_then(Value::as_str),
+                        Some("tool_use" | "tool_result")
+                    )
+                });
+                if has_tool {
+                    let mut texts = Vec::new();
+                    let mut tool_names = Vec::new();
+                    let mut tool_results = Vec::new();
+                    for b in blocks {
+                        match b.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                    if !t.is_empty() {
+                                        texts.push(t.to_string());
+                                    }
+                                }
+                            }
+                            Some("tool_use") => {
+                                tool_names.push(
+                                    b.get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tool")
+                                        .to_string(),
+                                );
+                            }
+                            Some("tool_result") => {
+                                let t = extract_text_content(b.get("content"));
+                                tool_results.push(t);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut content = texts.join("\n");
+                    if !tool_names.is_empty() {
+                        if !content.is_empty() {
+                            content.push('\n');
+                        }
+                        content.push_str(&format!("{TOOL_CALL_PREFIX}{}]", tool_names.join(", ")));
+                    }
+                    if !tool_results.is_empty() {
+                        if !content.is_empty() {
+                            content.push('\n');
+                        }
+                        content
+                            .push_str(&format!("{TOOL_RESULT_PREFIX}{}]", tool_results.join("\n")));
+                    }
+                    let mut out = msg.as_object().cloned().unwrap_or_default();
+                    out.insert("content".into(), json!(content));
+                    return Value::Object(out);
+                }
+            }
+            msg.clone()
+        })
+        .collect()
+}
+
+/// Extract assistant text across OpenAI Chat, Claude Messages, Gemini, and OpenAI Responses JSON.
+pub fn extract_panel_text(json: &Value) -> String {
+    if let Some(choice) = json
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+    {
+        let msg = choice.get("message").or_else(|| choice.get("delta"));
+        let t = extract_text_content(msg.and_then(|m| m.get("content")));
+        if !t.trim().is_empty() {
+            return t;
+        }
+        if let Some(s) = choice.get("text").and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    let claude = extract_text_content(json.get("content"));
+    if !claude.trim().is_empty() {
+        return claude;
+    }
+    if let Some(parts) = json
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(Value::as_array)
+    {
+        let t: String = parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect();
+        if !t.trim().is_empty() {
+            return t;
+        }
+    }
+    if let Some(output) = json.get("output").and_then(Value::as_array) {
+        let t: String = output
+            .iter()
+            .filter_map(|o| o.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|c| c.get("text").and_then(Value::as_str))
+            .collect();
+        if !t.trim().is_empty() {
+            return t;
+        }
+    }
+    String::new()
+}
+
+/// Append a synthesized user turn to whichever conversation array the request body uses.
+pub fn append_user_turn(body: &Value, text: String) -> Value {
+    let mut next = body.clone();
+    let Some(obj) = next.as_object_mut() else {
+        return next;
+    };
+    if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
+        msgs.push(json!({ "role": "user", "content": text }));
+    } else if let Some(Value::Array(input)) = obj.get_mut("input") {
+        input.push(json!({ "role": "user", "content": text }));
+    } else if let Some(Value::Array(contents)) = obj.get_mut("contents") {
+        contents.push(json!({ "role": "user", "parts": [{ "text": text }] }));
+    } else {
+        obj.insert(
+            "messages".into(),
+            json!([{ "role": "user", "content": text }]),
+        );
+    }
+    next
+}
+
+/// Build the anonymized judge prompt (`buildJudgePrompt`).
+pub fn build_judge_prompt(answers: &[String]) -> String {
+    let panel = answers
+        .iter()
+        .enumerate()
+        .map(|(i, text)| format!("[Source {}]\n{text}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    [
+        format!(
+            "You are the JUDGE in a model-fusion panel. {} expert models independently answered the user's most recent request. Their responses are below, anonymized by source.",
+            answers.len()
+        ),
+        String::new(),
+        "Do NOT mention that multiple models were used, and do NOT refer to the sources. Produce ONE authoritative final answer addressed directly to the user.".to_string(),
+        String::new(),
+        "First, internally analyze the panel along these dimensions: consensus (points most sources agree on — treat as higher-confidence), contradictions (where they disagree — resolve with your own judgment), partial coverage, unique insights only one source surfaced, and blind spots every source missed. Then write the best possible final answer grounded in that analysis — more complete and correct than any single response, with no filler.".to_string(),
+        String::new(),
+        "=== PANEL RESPONSES ===".to_string(),
+        panel,
+        "=== END PANEL RESPONSES ===".to_string(),
+        String::new(),
+        "Now write the final answer to the user's original request.".to_string(),
+    ]
+    .join("\n")
+}
+
+/// Execute a Fusion combo: parallel panel fan-out (non-streaming, tools stripped) followed by
+/// judge synthesis keeping the client's original stream/tools settings (`handleFusionChat`).
+pub async fn handle_fusion_chat<F, Fut>(
+    combo_name: &str,
+    body: &Value,
+    models: &[String],
+    judge_model: Option<&str>,
+    tuning: FusionTuning,
+    call_model: F,
+) -> Response
+where
+    F: Fn(Value, String) -> Fut,
+    Fut: Future<Output = Response>,
+{
+    let panel: Vec<String> = models
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if panel.is_empty() {
+        return json_response(
+            400,
+            &json!({ "error": { "message": "Fusion combo has no models" } }),
+            &[],
+        );
+    }
+    if panel.len() == 1 {
+        return call_model(body.clone(), panel[0].clone()).await;
+    }
+
+    let judge = judge_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| panel[0].clone());
+
+    let mut panel_obj: Map<String, Value> = body.as_object().cloned().unwrap_or_default();
+    panel_obj.remove("tools");
+    panel_obj.remove("tool_choice");
+    panel_obj.remove("stream_options");
+    panel_obj.insert("stream".into(), json!(false));
+    if let Some(Value::Array(msgs)) = panel_obj.get("messages") {
+        let flat = flatten_tool_history(msgs);
+        panel_obj.insert("messages".into(), Value::Array(flat));
+    } else if let Some(Value::Array(inp)) = panel_obj.get("input") {
+        let flat = flatten_tool_history(inp);
+        panel_obj.insert("input".into(), Value::Array(flat));
+    }
+    let panel_body = Value::Object(panel_obj);
+
+    let hard_timeout = Duration::from_millis(tuning.panel_hard_timeout_ms.max(1_000));
+    tracing::info!(
+        combo = %combo_name,
+        panel_size = panel.len(),
+        judge = %judge,
+        "running fusion panel fan-out"
+    );
+
+    let futs = panel.iter().map(|m| {
+        let b = panel_body.clone();
+        let model_name = m.clone();
+        let fut = call_model(b, model_name.clone());
+        async move {
+            match tokio::time::timeout(hard_timeout, fut).await {
+                Ok(resp) => Some((model_name, resp)),
+                Err(_) => None,
+            }
+        }
+    });
+
+    let settled = join_all(futs).await;
+    let mut answers: Vec<(String, String)> = Vec::new();
+    for item in settled.into_iter().flatten() {
+        let (model_name, resp) = item;
+        if !resp.status().is_success() {
+            continue;
+        }
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+            let text = extract_panel_text(&parsed);
+            if !text.trim().is_empty() {
+                answers.push((model_name, text));
+            }
+        }
+    }
+
+    if answers.is_empty() {
+        return json_response(
+            503,
+            &json!({ "error": { "message": "All fusion panel models failed" } }),
+            &[],
+        );
+    }
+    if answers.len() == 1 {
+        let winner = answers[0].0.clone();
+        return call_model(body.clone(), winner).await;
+    }
+
+    let texts: Vec<String> = answers.into_iter().map(|(_, t)| t).collect();
+    let judge_body = append_user_turn(body, build_judge_prompt(&texts));
+    call_model(judge_body, judge).await
 }
 
 #[cfg(test)]
@@ -378,5 +1041,59 @@ mod tests {
         })
         .await;
         assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn fusion_fans_out_and_synthesizes_with_judge() {
+        let models = vec!["openai/m1".into(), "openai/m2".into()];
+        let body = json!({
+            "messages": [{"role": "user", "content": "What is 2+2?"}],
+            "tools": [{"type": "function", "function": {"name": "calc"}}]
+        });
+        let resp = handle_fusion_chat(
+            "fuse",
+            &body,
+            &models,
+            Some("openai/judge"),
+            FusionTuning::default(),
+            |call_body, model| async move {
+                if model == "openai/judge" {
+                    // Judge receives panel answers and retains original tools
+                    let last = call_body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap()["content"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    assert!(last.contains("[Source 1]"));
+                    assert!(last.contains("[Source 2]"));
+                    assert!(call_body.get("tools").is_some());
+                    json_response(
+                        200,
+                        &json!({"choices":[{"message":{"content":"Synthesized: 4"},"finish_reason":"stop"}]}),
+                        &[],
+                    )
+                } else {
+                    // Panel models have tools stripped and stream=false
+                    assert!(call_body.get("tools").is_none());
+                    assert_eq!(call_body["stream"], json!(false));
+                    json_response(
+                        200,
+                        &json!({"choices":[{"message":{"content": format!("Answer from {model}: 4")},"finish_reason":"stop"}]}),
+                        &[],
+                    )
+                }
+            },
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            parsed["choices"][0]["message"]["content"],
+            json!("Synthesized: 4")
+        );
     }
 }

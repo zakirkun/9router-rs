@@ -23,10 +23,57 @@ use tokio_stream::wrappers::ReceiverStream;
 /// * Completion: invokes `on_complete(summary)` once the stream terminates.
 pub fn pipe_sse_response<F>(
     upstream: reqwest::Response,
+    transformer: SseTransformer,
+    source_format: Format,
+    target_format: Format,
+    stall_timeout: Duration,
+    on_complete: F,
+) -> Body
+where
+    F: FnOnce(StreamSummary) + Send + 'static,
+{
+    pipe_response_inner(
+        upstream,
+        transformer,
+        source_format,
+        target_format,
+        stall_timeout,
+        false,
+        on_complete,
+    )
+}
+
+/// Pipe an AWS Bedrock EventStream (`application/vnd.amazon.eventstream`) upstream response,
+/// unwrapping binary EventStream frames into SSE events before passing them through [`SseTransformer`].
+pub fn pipe_eventstream_response<F>(
+    upstream: reqwest::Response,
+    transformer: SseTransformer,
+    source_format: Format,
+    target_format: Format,
+    stall_timeout: Duration,
+    on_complete: F,
+) -> Body
+where
+    F: FnOnce(StreamSummary) + Send + 'static,
+{
+    pipe_response_inner(
+        upstream,
+        transformer,
+        source_format,
+        target_format,
+        stall_timeout,
+        true,
+        on_complete,
+    )
+}
+
+fn pipe_response_inner<F>(
+    upstream: reqwest::Response,
     mut transformer: SseTransformer,
     source_format: Format,
     target_format: Format,
     stall_timeout: Duration,
+    unwrap_aws_eventstream: bool,
     on_complete: F,
 ) -> Body
 where
@@ -38,6 +85,8 @@ where
 
     tokio::spawn(async move {
         let mut byte_stream = upstream.bytes_stream();
+        let mut es_decoder = unwrap_aws_eventstream
+            .then(|| crate::executor::bedrock::EventStreamToSseDecoder::new(target_format));
         loop {
             let next = tokio::select! {
                 biased;
@@ -50,9 +99,24 @@ where
 
             match next {
                 Ok(Some(Ok(bytes))) => {
-                    for frame in transformer.push_bytes(&bytes) {
-                        if tx.send(Ok(frame)).await.is_err() {
-                            break;
+                    let feed = if let Some(ref mut dec) = es_decoder {
+                        match dec.push(&bytes) {
+                            Ok(sse_bytes) => sse_bytes,
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Bedrock EventStream decode error");
+                                let terminal = build_stream_error_bytes(502, &err, source_format);
+                                let _ = tx.send(Ok(terminal)).await;
+                                break;
+                            }
+                        }
+                    } else {
+                        bytes.to_vec()
+                    };
+                    if !feed.is_empty() {
+                        for frame in transformer.push_bytes(&feed) {
+                            if tx.send(Ok(frame)).await.is_err() {
+                                break;
+                            }
                         }
                     }
                     if tx.is_closed() {
@@ -70,6 +134,21 @@ where
                     break;
                 }
                 Ok(None) => {
+                    if let Some(ref mut dec) = es_decoder {
+                        match dec.finish() {
+                            Ok(tail) if !tail.is_empty() => {
+                                for frame in transformer.push_bytes(&tail) {
+                                    if tx.send(Ok(frame)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Bedrock EventStream truncated tail");
+                            }
+                        }
+                    }
                     for frame in transformer.finish() {
                         if tx.send(Ok(frame)).await.is_err() {
                             break;

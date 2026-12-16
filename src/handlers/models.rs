@@ -1,14 +1,16 @@
 //! `GET /v1/models` handler
 //! (reference: `src/app/api/v1/models/route.js`).
 
-use crate::error::json_response;
+use crate::error::{error_response, json_response};
 use crate::registry;
 use crate::routing::key_access::get_key_access_context;
+use crate::routing::model::get_model_info;
 use crate::state::AppState;
-use axum::extract::{OriginalUri, State};
+use axum::extract::{OriginalUri, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use indexmap::{IndexMap, IndexSet};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 const LLM_KIND: &str = "llm";
@@ -377,6 +379,106 @@ pub async fn handle_models(
     json_response(
         200,
         &json!({ "object": "list", "data": filtered }),
+        &[("access-control-allow-origin".to_string(), "*".to_string())],
+    )
+}
+
+#[derive(Deserialize)]
+pub struct ModelInfoQuery {
+    pub id: Option<String>,
+    pub kind: Option<String>,
+}
+
+async fn build_single_model_info(state: &AppState, raw_id: &str, kind_hint: Option<&str>) -> Value {
+    let info = get_model_info(&state.db, raw_id).await.ok();
+    let provider = info
+        .as_ref()
+        .and_then(|i| i.provider.clone())
+        .unwrap_or_else(|| "combo".to_string());
+    let model = info.map(|i| i.model).unwrap_or_else(|| raw_id.to_string());
+    let alias = registry::provider_alias(&provider);
+    let model_entry = registry::find_model(&alias, &model);
+    let kind = kind_hint
+        .map(str::to_string)
+        .or_else(|| {
+            model_entry
+                .and_then(|m| m.model_type.as_deref())
+                .map(|t| map_model_type_to_kind(Some(t)).to_string())
+        })
+        .unwrap_or_else(|| infer_kind_from_unknown_model_id(&model).to_string());
+
+    let caps = registry::capabilities::get_capabilities_for_model(&provider, &model);
+    let pricing = state
+        .db
+        .get_pricing_for_model(Some(&provider), &model)
+        .await
+        .ok()
+        .flatten();
+    let endpoint = match kind.as_str() {
+        "embedding" => "/v1/embeddings",
+        "image" => "/v1/images/generations",
+        "tts" => "/v1/audio/speech",
+        "stt" => "/v1/audio/transcriptions",
+        _ => "/v1/chat/completions",
+    };
+
+    let mut out = Map::new();
+    out.insert("id".into(), json!(raw_id));
+    out.insert("object".into(), json!("model"));
+    out.insert(
+        "name".into(),
+        json!(model_entry
+            .and_then(|m| m.name.as_deref())
+            .unwrap_or(&model)),
+    );
+    out.insert("provider".into(), json!(provider));
+    out.insert("owned_by".into(), json!(alias));
+    out.insert("kind".into(), json!(kind));
+    out.insert("endpoint".into(), json!(endpoint));
+    out.insert("capabilities".into(), caps_to_json(&caps));
+    if let Some(ctx) = caps.context_length {
+        out.insert("context_length".into(), json!(ctx));
+        out.insert("contextWindow".into(), json!(ctx));
+    }
+    if let Some(max_out) = caps.max_output_tokens {
+        out.insert("max_completion_tokens".into(), json!(max_out));
+        out.insert("maxOutput".into(), json!(max_out));
+    }
+    if let Some(rate) = pricing {
+        out.insert("pricing".into(), json!(rate));
+    }
+    Value::Object(out)
+}
+
+/// `GET /v1/models/info?id={alias}/{modelId}[&kind=...]`.
+pub async fn handle_model_info(
+    State(state): State<AppState>,
+    Query(q): Query<ModelInfoQuery>,
+) -> Response {
+    let Some(id) = q.id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return error_response(400, "Missing required query parameter 'id'", &[]);
+    };
+    let info = build_single_model_info(&state, &id, q.kind.as_deref()).await;
+    json_response(
+        200,
+        &info,
+        &[("access-control-allow-origin".to_string(), "*".to_string())],
+    )
+}
+
+/// `GET /v1/models/{*model}` — OpenAI single-model retrieval.
+pub async fn handle_model_by_id(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+) -> Response {
+    let trimmed = model_id.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return error_response(400, "Model ID is required", &[]);
+    }
+    let info = build_single_model_info(&state, trimmed, None).await;
+    json_response(
+        200,
+        &info,
         &[("access-control-allow-origin".to_string(), "*".to_string())],
     )
 }

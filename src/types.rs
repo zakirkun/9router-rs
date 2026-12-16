@@ -68,6 +68,29 @@ impl Credentials {
     pub fn psd_str(&self, key: &str) -> Option<&str> {
         self.provider_specific_data.get(key).and_then(Value::as_str)
     }
+
+    /// Build [`Credentials`] from a stored [`crate::db::Connection`] row.
+    pub fn from_connection(conn: &crate::db::Connection) -> Self {
+        Self {
+            connection_id: Some(conn.id.clone()),
+            connection_name: conn.name.clone(),
+            auth_type: Some(conn.auth_type.clone()),
+            api_key: conn.api_key().map(Secret::new),
+            access_token: conn.access_token().map(Secret::new),
+            refresh_token: conn.str_field("refreshToken").map(Secret::new),
+            id_token: conn.str_field("idToken").map(Secret::new),
+            expires_at: conn.str_field("expiresAt").map(str::to_string),
+            expires_in: conn.get("expiresIn").and_then(Value::as_i64),
+            last_refresh_at: conn.str_field("lastRefreshAt").map(str::to_string),
+            project_id: conn.str_field("projectId").map(str::to_string),
+            copilot_token: conn.str_field("copilotToken").map(Secret::new),
+            provider_specific_data: conn.provider_specific_data(),
+            test_status: conn.str_field("testStatus").map(str::to_string),
+            last_error: conn.str_field("lastError").map(str::to_string),
+            connection: conn.to_value().as_object().cloned(),
+            ..Self::default()
+        }
+    }
 }
 
 /// `{ provider, model }` resolved from a client model string.

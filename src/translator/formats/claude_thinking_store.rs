@@ -322,6 +322,103 @@ pub fn is_known_claude_signature(
         .is_some_and(|&exp| exp > now_ms())
 }
 
+static THINKING_REJECTED_SIG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?i)invalid\s+[`'"]?signature[`'"]?\s+in\s+[`'"]?thinking[`'"]?\s+block"#).ok()
+});
+static THINKING_REJECTED_MOD_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)thinking[`'"]?\s+or\s+[`'"]?redacted_thinking[`'"]?\s+blocks\s+in\s+the\s+latest\s+assistant\s+message\s+cannot\s+be\s+modified"#,
+    )
+    .ok()
+});
+
+fn stored_owner(store: &Store, block: &Value) -> Option<String> {
+    let replayable = replayable_block(block)?;
+    let rtype = replayable.get("type").and_then(Value::as_str);
+    for (tool_use_id, entry) in &store.entries {
+        let matched = entry.segments.iter().any(|seg| {
+            seg.blocks.iter().any(|b| {
+                if b.get("type").and_then(Value::as_str) != rtype {
+                    return false;
+                }
+                if rtype == Some("thinking") {
+                    b.get("signature") == replayable.get("signature")
+                } else {
+                    b.get("data") == replayable.get("data")
+                }
+            })
+        });
+        if matched {
+            return Some(tool_use_id.clone());
+        }
+    }
+    None
+}
+
+/// Safety net (`buildThinkingRecoveryBody`): when Anthropic returns HTTP 400 rejecting a
+/// thinking block that this store restored, forget it and return a copy of `body` without the
+/// restored blocks so the caller can resend once.
+pub fn build_thinking_recovery_body(error_text: &str, body: &Value) -> Option<Value> {
+    let is_thinking_err = THINKING_REJECTED_SIG_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(error_text))
+        || THINKING_REJECTED_MOD_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(error_text));
+    if !is_thinking_err {
+        return None;
+    }
+    let messages = body.get("messages").and_then(Value::as_array)?;
+    let (new_messages, owners) = {
+        let store = STORE.lock().ok()?;
+        if store.entries.is_empty() {
+            return None;
+        }
+        let mut owners: Vec<String> = Vec::new();
+        let mut next_msgs: Vec<Value> = Vec::with_capacity(messages.len());
+        for msg in messages {
+            if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+                next_msgs.push(msg.clone());
+                continue;
+            }
+            let Some(content) = msg.get("content").and_then(Value::as_array) else {
+                next_msgs.push(msg.clone());
+                continue;
+            };
+            let mut filtered = Vec::with_capacity(content.len());
+            for block in content {
+                let btype = block.get("type").and_then(Value::as_str);
+                if matches!(btype, Some("thinking" | "redacted_thinking")) {
+                    if let Some(owner) = stored_owner(&store, block) {
+                        owners.push(owner);
+                        continue;
+                    }
+                }
+                filtered.push(block.clone());
+            }
+            if filtered.len() == content.len() {
+                next_msgs.push(msg.clone());
+            } else {
+                let mut m = msg.clone();
+                if let Some(obj) = m.as_object_mut() {
+                    obj.insert("content".into(), Value::Array(filtered));
+                }
+                next_msgs.push(m);
+            }
+        }
+        (next_msgs, owners)
+    };
+    if owners.is_empty() {
+        return None;
+    }
+    forget_claude_thinking(&owners);
+    let mut recovered = body.clone();
+    if let Some(obj) = recovered.as_object_mut() {
+        obj.insert("messages".into(), Value::Array(new_messages));
+    }
+    Some(recovered)
+}
+
 #[cfg(test)]
 pub fn clear_claude_thinking_store() {
     if let Ok(mut store) = STORE.lock() {
