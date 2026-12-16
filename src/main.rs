@@ -24,6 +24,9 @@ async fn main() -> anyhow::Result<()> {
     let machine = MachineIdentity::load_or_create(&cfg.data_dir, &cfg.machine_id_salt)
         .context("failed to initialize machine identity")?;
     let http = HttpClients::from_config(&cfg).context("failed to initialize HTTP clients")?;
+    if let Ok(settings) = db.get_settings().await {
+        http.apply_settings_proxy(&settings);
+    }
 
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -32,6 +35,7 @@ async fn main() -> anyhow::Result<()> {
     let local_addr = listener.local_addr()?;
 
     let state = AppState::new(cfg, db, http, machine);
+    let shutdown_notify = std::sync::Arc::clone(&state.shutdown_notify);
     let app = build_router(state);
 
     tracing::info!(
@@ -44,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown_signal(shutdown_notify))
     .await
     .context("HTTP server exited with error")?;
 
@@ -52,7 +56,7 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(api_notify: std::sync::Arc<tokio::sync::Notify>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -72,6 +76,7 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+        _ = api_notify.notified() => {},
     }
     tracing::info!("shutdown signal received, draining connections");
 }

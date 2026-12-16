@@ -102,6 +102,17 @@ pub async fn handle_chat_body(
         return bypass;
     }
 
+    // Apply global custom prompt from SQLite settings when enabled
+    if settings.get("customPromptEnabled") == Some(&Value::Bool(true)) {
+        if let Some(prompt) = settings
+            .str_key("customPrompt")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            apply_global_custom_prompt(&mut body, prompt);
+        }
+    }
+
     let raw_headers = header_map_to_raw(headers);
     let req_ctx = ChatRequestMeta {
         endpoint: endpoint.to_string(),
@@ -333,4 +344,61 @@ fn header_map_to_raw(headers: &HeaderMap) -> RawHeaders {
         }
     }
     out
+}
+
+/// Prepend `settings.customPrompt` into OpenAI `messages`, Claude `system`,
+/// Responses `instructions`, or Gemini `systemInstruction` payloads.
+fn apply_global_custom_prompt(body: &mut Value, prompt: &str) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    if obj.contains_key("contents") {
+        // Gemini native format
+        let entry = obj
+            .entry("systemInstruction".to_string())
+            .or_insert_with(|| json!({ "parts": [] }));
+        if let Some(parts) = entry.get_mut("parts").and_then(Value::as_array_mut) {
+            parts.insert(0, json!({ "text": prompt }));
+        }
+        return;
+    }
+    if obj.contains_key("input") && !obj.contains_key("messages") {
+        // Responses API format
+        let existing = obj
+            .get("instructions")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let next = if existing.is_empty() {
+            prompt.to_string()
+        } else {
+            format!("{prompt}\n\n{existing}")
+        };
+        obj.insert("instructions".into(), json!(next));
+        return;
+    }
+    if obj.contains_key("system")
+        || obj.contains_key("max_tokens") && !obj.contains_key("stream_options")
+    {
+        if let Some(sys) = obj.get_mut("system") {
+            match sys {
+                Value::String(s) => {
+                    *s = if s.trim().is_empty() {
+                        prompt.to_string()
+                    } else {
+                        format!("{prompt}\n\n{s}")
+                    };
+                    return;
+                }
+                Value::Array(arr) => {
+                    arr.insert(0, json!({ "type": "text", "text": prompt }));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
+        msgs.insert(0, json!({ "role": "system", "content": prompt }));
+    }
 }

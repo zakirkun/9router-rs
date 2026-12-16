@@ -118,3 +118,126 @@ pub async fn usage_history(State(state): State<AppState>, Query(q): Query<UsageQ
         ),
     }
 }
+
+#[derive(Deserialize)]
+pub struct StatsQuery {
+    pub period: Option<String>,
+}
+
+/// `GET /api/usage/stats?period=today|24h|7d|30d|60d|all`.
+pub async fn usage_stats(State(state): State<AppState>, Query(q): Query<StatsQuery>) -> Response {
+    let period = q.period.as_deref().unwrap_or("7d");
+    if !matches!(period, "today" | "24h" | "7d" | "30d" | "60d" | "all") {
+        return json_response(400, &json!({ "error": "Invalid period" }), &[]);
+    }
+    match state.db.get_usage_stats(period).await {
+        Ok(stats) => json_response(200, &stats, &[]),
+        Err(_) => json_response(500, &json!({ "error": "Failed to fetch usage stats" }), &[]),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ChartQuery {
+    pub days: Option<i64>,
+}
+
+/// `GET /api/usage/chart?days=30`.
+pub async fn usage_chart(State(state): State<AppState>, Query(q): Query<ChartQuery>) -> Response {
+    let days = q.days.unwrap_or(30).clamp(1, 365);
+    match state.db.get_usage_chart(days).await {
+        Ok(series) => json_response(200, &json!({ "chart": series }), &[]),
+        Err(_) => json_response(500, &json!({ "error": "Failed to fetch chart data" }), &[]),
+    }
+}
+
+/// `GET /api/usage/providers`.
+pub async fn usage_providers(State(state): State<AppState>) -> Response {
+    match state.db.get_usage_providers().await {
+        Ok(providers) => json_response(200, &json!({ "providers": providers }), &[]),
+        Err(_) => json_response(
+            500,
+            &json!({ "error": "Failed to fetch usage providers" }),
+            &[],
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RequestDetailsQuery {
+    pub page: Option<i64>,
+    #[serde(rename = "pageSize")]
+    pub page_size: Option<i64>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    #[serde(rename = "connectionId")]
+    pub connection_id: Option<String>,
+    pub status: Option<String>,
+    #[serde(rename = "startDate")]
+    pub start_date: Option<String>,
+    #[serde(rename = "endDate")]
+    pub end_date: Option<String>,
+}
+
+/// `GET /api/usage/request-details` — paginated metadata with conversation payload redaction.
+pub async fn usage_request_details(
+    State(state): State<AppState>,
+    Query(q): Query<RequestDetailsQuery>,
+) -> Response {
+    let page = q.page.unwrap_or(1);
+    let page_size = q.page_size.unwrap_or(20);
+    if page < 1 {
+        return json_response(400, &json!({ "error": "Page must be >= 1" }), &[]);
+    }
+    if !(1..=100).contains(&page_size) {
+        return json_response(
+            400,
+            &json!({ "error": "PageSize must be between 1 and 100" }),
+            &[],
+        );
+    }
+    let filter = crate::db::request_details::RequestDetailsFilter {
+        page: page as usize,
+        page_size: page_size as usize,
+        provider: q.provider,
+        model: q.model,
+        connection_id: q.connection_id,
+        status: q.status,
+        start_date: q.start_date,
+        end_date: q.end_date,
+    };
+    match state.db.get_request_details(filter).await {
+        Ok(mut res) => {
+            if let Some(Value::Array(details)) = res.get_mut("details") {
+                for item in details.iter_mut() {
+                    if let Some(obj) = item.as_object_mut() {
+                        for k in ["request", "providerRequest", "providerResponse", "response"] {
+                            if obj.contains_key(k) {
+                                obj.insert(k.to_string(), json!({ "redacted": true }));
+                            }
+                        }
+                    }
+                }
+            }
+            json_response(200, &res, &[])
+        }
+        Err(_) => json_response(
+            500,
+            &json!({ "error": "Failed to fetch request details" }),
+            &[],
+        ),
+    }
+}
+
+/// `POST /api/shutdown` and `POST /api/version/shutdown`.
+pub async fn shutdown(State(state): State<AppState>) -> Response {
+    let notify = std::sync::Arc::clone(&state.shutdown_notify);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        notify.notify_waiters();
+    });
+    json_response(
+        200,
+        &json!({ "success": true, "message": "Shutting down" }),
+        &[],
+    )
+}

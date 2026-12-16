@@ -145,11 +145,17 @@ pub async fn patch_settings(State(state): State<AppState>, body_bytes: Bytes) ->
     let reset_rotation = body.contains_key("comboStrategy")
         || body.contains_key("comboStickyRoundRobinLimit")
         || body.contains_key("comboStrategies");
+    let update_proxy = body.contains_key("outboundProxyEnabled")
+        || body.contains_key("outboundProxyUrl")
+        || body.contains_key("outboundNoProxy");
 
     match state.db.update_settings(body).await {
         Ok(updated) => {
             if reset_rotation {
                 state.combo_rotation.reset(None);
+            }
+            if update_proxy {
+                state.http.apply_settings_proxy(&updated);
             }
             json_response(
                 200,

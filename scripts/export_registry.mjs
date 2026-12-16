@@ -66,3 +66,15 @@ const out = resolve(process.cwd(), "assets/registry.json");
 mkdirSync(dirname(out), { recursive: true });
 writeFileSync(out, JSON.stringify(snapshot));
 console.log(`exported ${registry.length} registry entries, ${Object.keys(snapshot.providers).length} transports, ${Object.keys(snapshot.providerModels).length} model tables -> ${out}`);
+
+// Also export model pricing tables (zero secrets, pure $/1M token rates)
+const pricingMod = await imp("open-sse/providers/pricing.js");
+const pricingSnapshot = {
+  freeModelNamespaces: clean(pricingMod.FREE_MODEL_NAMESPACES || []),
+  modelPricing: clean(pricingMod.MODEL_PRICING || {}),
+  providerPricing: clean(pricingMod.PROVIDER_PRICING || {}),
+  patternPricing: clean(pricingMod.PATTERN_PRICING || []),
+};
+const pricingOut = resolve(process.cwd(), "assets/pricing.json");
+writeFileSync(pricingOut, JSON.stringify(pricingSnapshot));
+console.log(`exported ${Object.keys(pricingSnapshot.modelPricing).length} model prices, ${Object.keys(pricingSnapshot.providerPricing).length} provider price tables, ${pricingSnapshot.patternPricing.length} patterns -> ${pricingOut}`);

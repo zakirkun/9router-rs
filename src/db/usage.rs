@@ -209,6 +209,14 @@ impl Db {
                 tx.commit()?;
                 return Ok(());
             }
+            if entry.cost == 0.0 && !entry.tokens.is_empty() {
+                entry.cost = Db::calculate_cost_sync(
+                    &tx,
+                    entry.provider.as_deref(),
+                    entry.model.as_deref(),
+                    &entry.tokens,
+                );
+            }
             tx.execute(
                 "INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
@@ -232,7 +240,7 @@ impl Db {
                 .optional()?;
             let mut day = match parse_json(row, Value::Null) {
                 Value::Object(m) => m,
-                _ => match json!({"requests":0,"promptTokens":0,"completionTokens":0,"cost":0,"byProvider":{},"byModel":{},"byAccount":{},"byApiKey":{},"byEndpoint":{}}) {
+                _ => match json!({"requests":0,"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cost":0,"byProvider":{},"byModel":{},"byAccount":{},"byApiKey":{},"byEndpoint":{}}) {
                     Value::Object(m) => m,
                     _ => Map::new(),
                 },
@@ -241,6 +249,14 @@ impl Db {
             tx.execute(
                 "INSERT INTO usageDaily(dateKey, data) VALUES(?1, ?2) ON CONFLICT(dateKey) DO UPDATE SET data = excluded.data",
                 params![date_key, serde_json::to_string(&Value::Object(day))?],
+            )?;
+            let prev_total: i64 = crate::db::migrate::get_meta_sync(&tx, "totalRequestsLifetime")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            crate::db::migrate::set_meta_sync(
+                &tx,
+                "totalRequestsLifetime",
+                &(prev_total + 1).to_string(),
             )?;
             tx.commit()?;
             Ok(())
@@ -269,6 +285,212 @@ impl Db {
                     "tokens": parse_json(r.get::<_, Option<String>>(10)?, json!({})),
                 }))
             })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Aggregated usage stats for `/api/usage/stats?period=today|24h|7d|30d|60d|all`.
+    pub async fn get_usage_stats(&self, period: &str) -> Result<Value, DbError> {
+        let period = period.to_string();
+        self.call(move |c| {
+            let now_utc = chrono::Utc::now();
+            let cutoff_iso: Option<String> = match period.as_str() {
+                "today" => {
+                    let local_midnight = chrono::Local::now()
+                        .date_naive()
+                        .and_hms_opt(0, 0, 0)
+                        .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
+                        .map(|dt| dt.with_timezone(&chrono::Utc));
+                    local_midnight.map(|u| u.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+                }
+                "24h" => Some(
+                    (now_utc - chrono::Duration::hours(24))
+                        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                        .to_string(),
+                ),
+                "7d" => Some(
+                    (now_utc - chrono::Duration::days(7))
+                        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                        .to_string(),
+                ),
+                "30d" => Some(
+                    (now_utc - chrono::Duration::days(30))
+                        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                        .to_string(),
+                ),
+                "60d" => Some(
+                    (now_utc - chrono::Duration::days(60))
+                        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                        .to_string(),
+                ),
+                _ => None,
+            };
+
+            let mut total_requests: i64 = 0;
+            let mut total_prompt: i64 = 0;
+            let mut total_completion: i64 = 0;
+            let mut total_cached: i64 = 0;
+            let mut total_cost: f64 = 0.0;
+            let mut by_provider = Map::new();
+            let mut by_model = Map::new();
+            let mut by_account = Map::new();
+
+            let mut stmt = if cutoff_iso.is_some() {
+                c.prepare(
+                    "SELECT provider, model, connectionId, promptTokens, completionTokens, cost, tokens FROM usageHistory WHERE timestamp >= ?1",
+                )?
+            } else {
+                c.prepare(
+                    "SELECT provider, model, connectionId, promptTokens, completionTokens, cost, tokens FROM usageHistory",
+                )?
+            };
+
+            struct UsageStatRow {
+                provider: Option<String>,
+                model: Option<String>,
+                connection_id: Option<String>,
+                prompt: i64,
+                completion: i64,
+                cost: f64,
+                tok_json: Option<String>,
+            }
+
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<UsageStatRow> {
+                Ok(UsageStatRow {
+                    provider: r.get(0)?,
+                    model: r.get(1)?,
+                    connection_id: r.get(2)?,
+                    prompt: r.get(3)?,
+                    completion: r.get(4)?,
+                    cost: r.get(5)?,
+                    tok_json: r.get(6)?,
+                })
+            };
+
+            let rows_vec: Vec<UsageStatRow> = if let Some(ref cutoff) = cutoff_iso {
+                stmt.query_map([cutoff], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                stmt.query_map([], map_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+            for UsageStatRow {
+                provider: prov,
+                model,
+                connection_id: conn_id,
+                prompt,
+                completion,
+                cost,
+                tok_json,
+            } in rows_vec
+            {
+                let tok_map = match parse_json(tok_json, json!({})) {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                };
+                let cached = tok(&tok_map, "cached_tokens", "cache_read_input_tokens");
+                total_requests += 1;
+                total_prompt += prompt;
+                total_completion += completion;
+                total_cached += cached;
+                total_cost += cost;
+
+                if let Some(ref p) = prov {
+                    if !p.is_empty() {
+                        add_counter(&mut by_provider, p, prompt, completion, cached, cost, None);
+                    }
+                }
+                let m_str = model.clone().unwrap_or_default();
+                let m_key = match prov.as_deref().filter(|p| !p.is_empty()) {
+                    Some(p) => format!("{m_str}|{p}"),
+                    None => m_str,
+                };
+                let mut meta = Map::new();
+                meta.insert("rawModel".into(), json!(model));
+                meta.insert("provider".into(), json!(prov));
+                add_counter(
+                    &mut by_model,
+                    &m_key,
+                    prompt,
+                    completion,
+                    cached,
+                    cost,
+                    Some(meta.clone()),
+                );
+                if let Some(ref cid) = conn_id {
+                    if !cid.is_empty() {
+                        add_counter(
+                            &mut by_account,
+                            cid,
+                            prompt,
+                            completion,
+                            cached,
+                            cost,
+                            Some(meta),
+                        );
+                    }
+                }
+            }
+
+            let lifetime: i64 = crate::db::migrate::get_meta_sync(c, "totalRequestsLifetime")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(total_requests);
+
+            Ok(json!({
+                "period": period,
+                "totalRequests": total_requests,
+                "totalRequestsLifetime": lifetime,
+                "totalPromptTokens": total_prompt,
+                "totalCompletionTokens": total_completion,
+                "totalCachedTokens": total_cached,
+                "totalTokens": total_prompt + total_completion,
+                "totalCost": total_cost,
+                "byProvider": by_provider,
+                "byModel": by_model,
+                "byAccount": by_account,
+            }))
+        })
+        .await
+    }
+
+    /// Daily series from `usageDaily` for `/api/usage/chart`.
+    pub async fn get_usage_chart(&self, days: i64) -> Result<Vec<Value>, DbError> {
+        let days = days.clamp(1, 365);
+        self.call(move |c| {
+            let mut stmt =
+                c.prepare("SELECT dateKey, data FROM usageDaily ORDER BY dateKey DESC LIMIT ?1")?;
+            let rows = stmt.query_map([days], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (date_key, data_str) = r?;
+                let mut obj = match parse_json(Some(data_str), json!({})) {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                };
+                obj.insert("date".into(), json!(date_key));
+                out.push(Value::Object(obj));
+            }
+            out.reverse();
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Distinct providers present in `usageHistory` for `/api/usage/providers`.
+    pub async fn get_usage_providers(&self) -> Result<Vec<String>, DbError> {
+        self.call(|c| {
+            let mut stmt = c.prepare(
+                "SELECT DISTINCT provider FROM usageHistory WHERE provider IS NOT NULL AND provider != '' ORDER BY provider ASC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             let mut out = Vec::new();
             for r in rows {
                 out.push(r?);

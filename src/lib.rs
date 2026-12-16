@@ -14,6 +14,7 @@ pub mod error;
 pub mod executor;
 pub mod formats;
 pub mod handlers;
+pub mod pricing;
 pub mod registry;
 pub mod routing;
 pub mod secret;

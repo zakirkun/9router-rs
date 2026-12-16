@@ -32,6 +32,8 @@ const PUBLIC_PREFIXES: &[&str] = &[
     "/v1beta",
     "/api/v1",
     "/api/v1beta",
+    "/api/tags",
+    "/api/chat",
     "/codex",
     "/responses",
 ];

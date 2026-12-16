@@ -398,3 +398,227 @@ pub async fn delete_provider(State(state): State<AppState>, Path(id): Path<Strin
         Err(_) => json_response(500, &json!({ "error": "Failed to delete connection" }), &[]),
     }
 }
+
+/// `POST /api/providers/{id}/test` — probe an existing connection and update its
+/// `testStatus`, `lastTested`, and `lastError` in SQLite.
+pub async fn test_provider(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let conn = match state.db.get_provider_connection_by_id(&id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return json_response(404, &json!({ "error": "Connection not found" }), &[]),
+        Err(_) => {
+            return json_response(500, &json!({ "error": "Failed to fetch connection" }), &[])
+        }
+    };
+
+    let now = crate::db::now_iso();
+    let psd = conn.provider_specific_data();
+    let (valid, err_msg) = probe_connection(&state, &conn, &psd).await;
+
+    let mut patch = Map::new();
+    patch.insert(
+        "testStatus".into(),
+        json!(if valid { "active" } else { "error" }),
+    );
+    patch.insert("lastTested".into(), json!(now));
+    patch.insert(
+        "lastError".into(),
+        match &err_msg {
+            Some(m) => json!(m),
+            None => Value::Null,
+        },
+    );
+    if !valid {
+        patch.insert("lastErrorAt".into(), json!(now));
+    }
+    let _ = state.db.update_provider_connection(&id, patch).await;
+
+    json_response(
+        200,
+        &json!({
+            "valid": valid,
+            "error": err_msg,
+            "refreshed": false,
+        }),
+        &[],
+    )
+}
+
+async fn probe_connection(
+    state: &AppState,
+    conn: &Connection,
+    psd: &Map<String, Value>,
+) -> (bool, Option<String>) {
+    let provider = conn.provider.as_str();
+    let timeout = std::time::Duration::from_secs(15);
+
+    // OAuth expiry check if token + expiry exist without a dedicated probe endpoint
+    if conn.auth_type == "oauth" && matches!(provider, "claude" | "kiro" | "kimi" | "kimi-coding") {
+        let has_tok = conn.access_token().is_some();
+        if !has_tok {
+            return (false, Some("No OAuth access token stored".to_string()));
+        }
+        if let Some(exp) = conn
+            .str_field("expiresAt")
+            .and_then(crate::util::parse_iso_ms)
+        {
+            if exp <= chrono::Utc::now().timestamp_millis()
+                && conn.str_field("refreshToken").is_none()
+            {
+                return (false, Some("OAuth token expired".to_string()));
+            }
+        }
+        return (true, None);
+    }
+
+    let (url, auth_header): (String, Option<(&'static str, String)>) = if provider == "ollama-local"
+    {
+        let host = psd
+            .get("baseUrl")
+            .or_else(|| psd.get("ollamaHost"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("http://localhost:11434")
+            .trim_end_matches('/');
+        (format!("{host}/api/tags"), None)
+    } else if provider == "github" {
+        let tok = conn
+            .access_token()
+            .or_else(|| conn.api_key())
+            .unwrap_or("")
+            .to_string();
+        (
+            "https://api.github.com/user".to_string(),
+            Some(("Authorization", format!("Bearer {tok}"))),
+        )
+    } else if matches!(provider, "gemini-cli" | "antigravity") {
+        let tok = conn.access_token().unwrap_or("").to_string();
+        (
+            "https://www.googleapis.com/oauth2/v1/userinfo?alt=json".to_string(),
+            Some(("Authorization", format!("Bearer {tok}"))),
+        )
+    } else if provider == "gemini" {
+        let key = conn.api_key().or_else(|| conn.access_token()).unwrap_or("");
+        (
+            format!("https://generativelanguage.googleapis.com/v1beta/models?key={key}"),
+            None,
+        )
+    } else if provider == "anthropic" || registry::is_anthropic_compatible(provider) {
+        let base = psd
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://api.anthropic.com/v1")
+            .trim_end_matches('/');
+        let key = conn
+            .api_key()
+            .or_else(|| conn.access_token())
+            .unwrap_or("")
+            .to_string();
+        (format!("{base}/models"), Some(("x-api-key", key)))
+    } else {
+        let base = if registry::is_openai_compatible(provider) {
+            psd.get("baseUrl")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://api.openai.com/v1")
+                .to_string()
+        } else {
+            registry::transport(provider)
+                .and_then(|t| t.base_url.clone().or_else(|| t.base_urls.first().cloned()))
+                .unwrap_or_else(|| "https://api.openai.com/v1".to_string())
+        };
+        let root = base
+            .trim_end_matches('/')
+            .trim_end_matches("/chat/completions")
+            .trim_end_matches("/responses");
+        let tok = conn
+            .api_key()
+            .or_else(|| conn.access_token())
+            .unwrap_or("")
+            .to_string();
+        (
+            format!("{root}/models"),
+            if tok.is_empty() {
+                None
+            } else {
+                Some(("Authorization", format!("Bearer {tok}")))
+            },
+        )
+    };
+
+    let client = match state.http.client_for(&url, None) {
+        Ok(c) => c,
+        Err(e) => return (false, Some(e)),
+    };
+    let mut req = client.get(&url).header("User-Agent", "9Router");
+    if let Some((hk, hv)) = auth_header {
+        req = req.header(hk, hv);
+    }
+    if provider == "anthropic" || registry::is_anthropic_compatible(provider) {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
+
+    match tokio::time::timeout(timeout, req.send()).await {
+        Ok(Ok(resp)) => {
+            let status = resp.status().as_u16();
+            if resp.status().is_success() {
+                (true, None)
+            } else if status == 401 || status == 403 {
+                (
+                    false,
+                    Some(format!("Authentication failed (HTTP {status})")),
+                )
+            } else if status == 404 || status == 405 {
+                // Some OpenAI-compatible gateways don't implement GET /models; non-401 proves host reachable.
+                (true, None)
+            } else {
+                (false, Some(format!("Upstream returned HTTP {status}")))
+            }
+        }
+        Ok(Err(e)) => (false, Some(e.to_string())),
+        Err(_) => (false, Some("Connection test timed out".to_string())),
+    }
+}
+
+/// `GET /api/providers/{id}/overrides` — per-provider overrides stored in `settings.providerOverrides`.
+pub async fn get_provider_overrides(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let settings = state.db.get_settings().await.unwrap_or_default();
+    let overrides = settings
+        .provider_overrides(&id)
+        .cloned()
+        .map(Value::Object)
+        .unwrap_or_else(|| json!({}));
+    json_response(200, &json!({ "provider": id, "overrides": overrides }), &[])
+}
+
+/// `PUT /api/providers/{id}/overrides` — update `settings.providerOverrides[id]`.
+pub async fn update_provider_overrides(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body_bytes: Bytes,
+) -> Response {
+    let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&body_bytes) else {
+        return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
+    };
+    let settings = state.db.get_settings().await.unwrap_or_default();
+    let mut all = settings
+        .get("providerOverrides")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let value = body
+        .get("overrides")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(body));
+    all.insert(id.clone(), value.clone());
+    let mut patch = Map::new();
+    patch.insert("providerOverrides".into(), Value::Object(all));
+    match state.db.update_settings(patch).await {
+        Ok(_) => json_response(200, &json!({ "provider": id, "overrides": value }), &[]),
+        Err(e) => json_response(500, &json!({ "error": e.to_string() }), &[]),
+    }
+}

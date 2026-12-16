@@ -4,6 +4,7 @@
 
 use crate::cli::Cli;
 use crate::secret::Secret;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -55,38 +56,54 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    /// Resolve configuration from CLI flags + process environment.
+    /// Resolve configuration from CLI flags + process environment + optional `.env` files
+    /// (precedence: CLI flag > process env > `DATA_DIR/.env` > `./.env` > built-in defaults).
     pub fn from_cli(cli: &Cli) -> Result<Self, std::io::Error> {
-        let data_dir = resolve_data_dir(cli.data_dir.as_deref());
+        let mut dotenv = load_dotenv_file(Path::new(".env"));
+        let configured_dir = cli
+            .data_dir
+            .clone()
+            .or_else(|| env_with_dotenv("DATA_DIR", &dotenv).map(PathBuf::from));
+        let data_dir = resolve_data_dir(configured_dir.as_deref());
         std::fs::create_dir_all(&data_dir)?;
 
-        let jwt_secret = load_or_create_jwt_secret(&data_dir)?;
-        let initial_password_env = env_non_empty("INITIAL_PASSWORD").map(Secret::new);
-        let api_key_secret = Secret::new(
-            env_non_empty("API_KEY_SECRET").unwrap_or_else(|| DEFAULT_API_KEY_SECRET.to_string()),
-        );
-        let machine_id_salt =
-            env_non_empty("MACHINE_ID_SALT").unwrap_or_else(|| DEFAULT_MACHINE_ID_SALT.to_string());
+        // Merge DATA_DIR/.env over CWD .env (process env still takes precedence over both).
+        for (k, v) in load_dotenv_file(&data_dir.join(".env")) {
+            dotenv.insert(k, v);
+        }
 
-        let fetch_connect_ms = env_ms("FETCH_CONNECT_TIMEOUT_MS", 60_000);
-        let minimax_ms = env_ms("MINIMAX_CODE_RESPONSE_HEADERS_TIMEOUT_MS", fetch_connect_ms);
+        let jwt_secret = load_or_create_jwt_secret_with_dotenv(&data_dir, &dotenv)?;
+        let initial_password_env = env_with_dotenv("INITIAL_PASSWORD", &dotenv).map(Secret::new);
+        let api_key_secret = Secret::new(
+            env_with_dotenv("API_KEY_SECRET", &dotenv)
+                .unwrap_or_else(|| DEFAULT_API_KEY_SECRET.to_string()),
+        );
+        let machine_id_salt = env_with_dotenv("MACHINE_ID_SALT", &dotenv)
+            .unwrap_or_else(|| DEFAULT_MACHINE_ID_SALT.to_string());
+
+        let fetch_connect_ms = env_ms_with_dotenv("FETCH_CONNECT_TIMEOUT_MS", 60_000, &dotenv);
+        let minimax_ms = env_ms_with_dotenv(
+            "MINIMAX_CODE_RESPONSE_HEADERS_TIMEOUT_MS",
+            fetch_connect_ms,
+            &dotenv,
+        );
 
         let log_level = cli
             .log_level
             .clone()
-            .or_else(|| env_non_empty("RUST_LOG"))
-            .or_else(|| env_non_empty("LOG_LEVEL"))
+            .or_else(|| env_with_dotenv("RUST_LOG", &dotenv))
+            .or_else(|| env_with_dotenv("LOG_LEVEL", &dotenv))
             .unwrap_or_else(|| "info".to_string());
 
-        let max_body_bytes = env_non_empty("NINEROUTER_PROXY_CLIENT_MAX_BODY_SIZE")
+        let max_body_bytes = env_with_dotenv("NINEROUTER_PROXY_CLIENT_MAX_BODY_SIZE", &dotenv)
             .and_then(|s| parse_byte_size(&s))
             .unwrap_or(DEFAULT_MAX_BODY_BYTES);
 
-        let base_url = env_non_empty("BASE_URL")
-            .or_else(|| env_non_empty("NEXT_PUBLIC_BASE_URL"))
+        let base_url = env_with_dotenv("BASE_URL", &dotenv)
+            .or_else(|| env_with_dotenv("NEXT_PUBLIC_BASE_URL", &dotenv))
             .unwrap_or_else(|| format!("http://localhost:{}", cli.port));
-        let cloud_url = env_non_empty("CLOUD_URL")
-            .or_else(|| env_non_empty("NEXT_PUBLIC_CLOUD_URL"))
+        let cloud_url = env_with_dotenv("CLOUD_URL", &dotenv)
+            .or_else(|| env_with_dotenv("NEXT_PUBLIC_CLOUD_URL", &dotenv))
             .unwrap_or_default();
 
         Ok(Self {
@@ -100,33 +117,44 @@ impl RuntimeConfig {
             initial_password_env,
             api_key_secret,
             machine_id_salt,
-            auth_cookie_secure: env_bool("AUTH_COOKIE_SECURE"),
-            trust_proxy: env_bool("TRUST_PROXY"),
-            is_dev: env_non_empty("NODE_ENV").as_deref() == Some("development"),
-            enable_request_logs: env_bool("ENABLE_REQUEST_LOGS"),
+            auth_cookie_secure: env_bool_with_dotenv("AUTH_COOKIE_SECURE", &dotenv),
+            trust_proxy: env_bool_with_dotenv("TRUST_PROXY", &dotenv),
+            is_dev: env_with_dotenv("NODE_ENV", &dotenv).as_deref() == Some("development"),
+            enable_request_logs: env_bool_with_dotenv("ENABLE_REQUEST_LOGS", &dotenv),
             max_body_bytes,
             fetch_connect_timeout: Duration::from_millis(fetch_connect_ms),
             minimax_code_headers_timeout: Duration::from_millis(minimax_ms),
-            stream_stall_timeout: Duration::from_millis(env_ms("STREAM_STALL_TIMEOUT_MS", 360_000)),
-            stream_first_chunk_timeout: Duration::from_millis(env_ms(
+            stream_stall_timeout: Duration::from_millis(env_ms_with_dotenv(
+                "STREAM_STALL_TIMEOUT_MS",
+                360_000,
+                &dotenv,
+            )),
+            stream_first_chunk_timeout: Duration::from_millis(env_ms_with_dotenv(
                 "STREAM_FIRST_CHUNK_TIMEOUT_MS",
                 200_000,
+                &dotenv,
             )),
-            responses_json_idle_timeout: Duration::from_millis(env_ms(
+            responses_json_idle_timeout: Duration::from_millis(env_ms_with_dotenv(
                 "RESPONSES_JSON_IDLE_TIMEOUT_MS",
                 120_000,
+                &dotenv,
             )),
-            empty_peek_deadline: Duration::from_millis(env_ms("EMPTY_PEEK_DEADLINE_MS", 45_000)),
-            fetch_keepalive_timeout: Duration::from_millis(env_ms(
+            empty_peek_deadline: Duration::from_millis(env_ms_with_dotenv(
+                "EMPTY_PEEK_DEADLINE_MS",
+                45_000,
+                &dotenv,
+            )),
+            fetch_keepalive_timeout: Duration::from_millis(env_ms_with_dotenv(
                 "FETCH_KEEPALIVE_TIMEOUT_MS",
                 4_000,
+                &dotenv,
             )),
             base_url,
             cloud_url,
-            outbound_http_proxy: env_pair("HTTP_PROXY", "http_proxy"),
-            outbound_https_proxy: env_pair("HTTPS_PROXY", "https_proxy"),
-            outbound_all_proxy: env_pair("ALL_PROXY", "all_proxy"),
-            outbound_no_proxy: env_pair("NO_PROXY", "no_proxy"),
+            outbound_http_proxy: env_pair_with_dotenv("HTTP_PROXY", "http_proxy", &dotenv),
+            outbound_https_proxy: env_pair_with_dotenv("HTTPS_PROXY", "https_proxy", &dotenv),
+            outbound_all_proxy: env_pair_with_dotenv("ALL_PROXY", "all_proxy", &dotenv),
+            outbound_no_proxy: env_pair_with_dotenv("NO_PROXY", "no_proxy", &dotenv),
         })
     }
 
@@ -225,7 +253,14 @@ pub fn resolve_data_dir(configured: Option<&Path>) -> PathBuf {
 
 /// Load `JWT_SECRET` from env or `DATA_DIR/jwt-secret` (generating 32 random hex bytes on first boot).
 pub fn load_or_create_jwt_secret(data_dir: &Path) -> Result<Secret, std::io::Error> {
-    if let Some(env_secret) = env_non_empty("JWT_SECRET") {
+    load_or_create_jwt_secret_with_dotenv(data_dir, &HashMap::new())
+}
+
+fn load_or_create_jwt_secret_with_dotenv(
+    data_dir: &Path,
+    dotenv: &HashMap<String, String>,
+) -> Result<Secret, std::io::Error> {
+    if let Some(env_secret) = env_with_dotenv("JWT_SECRET", dotenv) {
         return Ok(Secret::new(env_secret));
     }
     let file = data_dir.join("jwt-secret");
@@ -241,6 +276,40 @@ pub fn load_or_create_jwt_secret(data_dir: &Path) -> Result<Secret, std::io::Err
     let hex_str = hex::encode(bytes);
     write_secret_file(&file, &hex_str)?;
     Ok(Secret::new(hex_str))
+}
+
+/// Parse a simple `.env` file (`KEY=VALUE`, ignoring comments/blanks, unquoting `'...'` / `"..."`).
+pub fn load_dotenv_file(path: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return map;
+    };
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = v.trim();
+        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            val = &val[1..val.len() - 1];
+        } else if let Some((before_comment, _)) = val.split_once(" #") {
+            val = before_comment.trim();
+        }
+        if !val.is_empty() {
+            map.insert(key.to_string(), val.to_string());
+        }
+    }
+    map
 }
 
 /// Write a secret file with 0600 permissions on Unix.
@@ -267,21 +336,40 @@ pub fn env_ms(name: &str, default_ms: u64) -> u64 {
         .unwrap_or(default_ms)
 }
 
+fn env_ms_with_dotenv(name: &str, default_ms: u64, dotenv: &HashMap<String, String>) -> u64 {
+    env_with_dotenv(name, dotenv)
+        .and_then(|raw| raw.parse::<i64>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n as u64)
+        .unwrap_or(default_ms)
+}
+
+fn env_with_dotenv(name: &str, dotenv: &HashMap<String, String>) -> Option<String> {
+    env_non_empty(name).or_else(|| {
+        dotenv
+            .get(name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn env_bool_with_dotenv(name: &str, dotenv: &HashMap<String, String>) -> bool {
+    env_with_dotenv(name, dotenv).is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+fn env_pair_with_dotenv(
+    upper: &str,
+    lower: &str,
+    dotenv: &HashMap<String, String>,
+) -> Option<String> {
+    env_with_dotenv(upper, dotenv).or_else(|| env_with_dotenv(lower, dotenv))
+}
+
 fn env_non_empty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-fn env_bool(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-}
-
-fn env_pair(upper: &str, lower: &str) -> Option<String> {
-    env_non_empty(upper).or_else(|| env_non_empty(lower))
 }
 
 /// Parse human size strings like `"128mb"`, `"64m"`, `"512kb"`, `"1gb"`, `"1048576"`.

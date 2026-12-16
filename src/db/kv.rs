@@ -95,6 +95,131 @@ impl Db {
     pub async fn get_disabled_models(&self) -> Result<Map<String, Value>, DbError> {
         self.kv_get_all(scope::DISABLED_MODELS).await
     }
+
+    /// `addCustomModel(entry)` (`kv` scope `customModels`, key = `providerAlias|id|type`).
+    pub async fn add_custom_model(&self, entry: Value) -> Result<Value, DbError> {
+        let pa = entry
+            .get("providerAlias")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let ty = entry
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("llm")
+            .to_string();
+        if pa.is_empty() || id.is_empty() {
+            return Err(DbError::Invalid("providerAlias and id required".into()));
+        }
+        let key = format!("{pa}|{id}|{ty}");
+        self.kv_set(scope::CUSTOM_MODELS, &key, entry.clone())
+            .await?;
+        Ok(entry)
+    }
+
+    /// `deleteCustomModel({ providerAlias, id, type })`.
+    pub async fn delete_custom_model(
+        &self,
+        provider_alias: &str,
+        id: &str,
+        model_type: &str,
+    ) -> Result<(), DbError> {
+        let key = format!("{provider_alias}|{id}|{model_type}");
+        self.kv_remove(scope::CUSTOM_MODELS, &key).await
+    }
+
+    /// `disableModels(providerAlias, ids)` — unions into existing disabled list.
+    pub async fn disable_models(
+        &self,
+        provider_alias: &str,
+        ids: Vec<String>,
+    ) -> Result<Vec<String>, DbError> {
+        let pa = provider_alias.to_string();
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE scope = 'disabledModels' AND key = ?1",
+                    [&pa],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut list: Vec<String> = parse_json(existing, Value::Array(Vec::new()))
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for id in ids {
+                if !id.is_empty() && !list.contains(&id) {
+                    list.push(id);
+                }
+            }
+            tx.execute(
+                "INSERT INTO kv(scope, key, value) VALUES('disabledModels', ?1, ?2) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+                params![pa, serde_json::to_string(&list)?],
+            )?;
+            tx.commit()?;
+            Ok(list)
+        })
+        .await
+    }
+
+    /// `enableModels(providerAlias, ids)` — if `ids` is empty, clears all disabled for that provider.
+    pub async fn enable_models(
+        &self,
+        provider_alias: &str,
+        ids: Vec<String>,
+    ) -> Result<(), DbError> {
+        let pa = provider_alias.to_string();
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            if ids.is_empty() {
+                tx.execute(
+                    "DELETE FROM kv WHERE scope = 'disabledModels' AND key = ?1",
+                    [&pa],
+                )?;
+            } else {
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM kv WHERE scope = 'disabledModels' AND key = ?1",
+                        [&pa],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let mut list: Vec<String> = parse_json(existing, Value::Array(Vec::new()))
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                list.retain(|x| !ids.contains(x));
+                if list.is_empty() {
+                    tx.execute(
+                        "DELETE FROM kv WHERE scope = 'disabledModels' AND key = ?1",
+                        [&pa],
+                    )?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO kv(scope, key, value) VALUES('disabledModels', ?1, ?2) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+                        params![pa, serde_json::to_string(&list)?],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

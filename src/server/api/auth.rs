@@ -138,6 +138,16 @@ pub async fn login(
     )
 }
 
+/// `POST /api/auth/reset-password` (local-only, enforced by `dashboardGuard`).
+pub async fn reset_password(State(state): State<AppState>) -> Response {
+    let mut patch = serde_json::Map::new();
+    patch.insert("password".into(), Value::Null);
+    match state.db.update_settings(patch).await {
+        Ok(_) => json_response(200, &json!({ "success": true }), &[]),
+        Err(e) => json_response(500, &json!({ "error": e.to_string() }), &[]),
+    }
+}
+
 /// `POST /api/auth/logout`.
 pub async fn logout() -> Response {
     let mut resp = json_response(

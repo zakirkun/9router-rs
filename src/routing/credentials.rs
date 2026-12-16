@@ -77,9 +77,44 @@ impl CredentialSelector {
         }
 
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let is_azure = provider_id == "azure" && model.is_some();
+        let azure_pool_owns_model = is_azure
+            && model.is_some_and(|m| {
+                connections
+                    .iter()
+                    .any(|c| azure_deployment_pool(c).iter().any(|d| d == m))
+            });
         let available: Vec<&Connection> = connections
             .iter()
-            .filter(|c| !exclude.contains(&c.id) && !is_model_lock_active(c, model, now_ms))
+            .filter(|c| {
+                if exclude.contains(&c.id) || is_model_lock_active(c, model, now_ms) {
+                    return false;
+                }
+                if let Some(m) = model {
+                    if is_azure {
+                        let psd = c.provider_specific_data();
+                        let mode = psd.get("deploymentMode").and_then(Value::as_str);
+                        if mode == Some("pool") {
+                            if !azure_deployment_pool(c).iter().any(|d| d == m) {
+                                return false;
+                            }
+                        } else if azure_pool_owns_model
+                            && psd.get("deployment").and_then(Value::as_str) != Some(m)
+                        {
+                            return false;
+                        }
+                    }
+                    if provider_id == "codex" {
+                        let psd = c.provider_specific_data();
+                        if let Some(arr) = psd.get("enabledModels").and_then(Value::as_array) {
+                            if !arr.is_empty() && !arr.iter().any(|x| x.as_str() == Some(m)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            })
             .collect();
 
         if available.is_empty() {
@@ -141,9 +176,77 @@ impl CredentialSelector {
             available[0]
         };
 
-        Ok(CredentialLookup::Found(Box::new(
-            connection_to_credentials(chosen, available_count),
-        )))
+        let mut creds = connection_to_credentials(chosen, available_count);
+        hydrate_connection_proxy(db, &mut creds.provider_specific_data).await;
+        Ok(CredentialLookup::Found(Box::new(creds)))
+    }
+}
+
+fn azure_deployment_pool(c: &Connection) -> Vec<String> {
+    let psd = c.provider_specific_data();
+    let mut out = Vec::new();
+    if let Some(arr) = psd.get("deployments").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(s.to_string());
+            } else if let Some(s) = item
+                .get("name")
+                .or_else(|| item.get("deployment"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Resolve `proxyPoolId` → `proxyPools` row into `providerSpecificData`
+/// matching `resolveConnectionProxyConfig` (`src/lib/network/connectionProxy.js`).
+async fn hydrate_connection_proxy(db: &Db, psd: &mut Map<String, Value>) {
+    let raw_pool_id = psd
+        .get("proxyPoolId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_pool_id.is_empty() || raw_pool_id == "__none__" {
+        return;
+    }
+    let Ok(Some(pool)) = db.get_proxy_pool_by_id(raw_pool_id).await else {
+        return;
+    };
+    let strict = pool.get("strictProxy") == Some(&Value::Bool(true));
+    let is_active = pool.get("isActive") == Some(&Value::Bool(true));
+    let proxy_url = pool
+        .get("proxyUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let no_proxy = pool
+        .get("noProxy")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let pool_type = pool.get("type").and_then(Value::as_str).unwrap_or("http");
+
+    if is_active && !proxy_url.is_empty() {
+        if matches!(pool_type, "vercel" | "cloudflare" | "deno" | "netlify") {
+            psd.insert("connectionProxyEnabled".into(), json!(false));
+            psd.insert("connectionProxyUrl".into(), json!(""));
+            psd.insert("connectionNoProxy".into(), json!(no_proxy));
+            psd.insert("vercelRelayUrl".into(), json!(proxy_url));
+            psd.insert("strictProxy".into(), json!(strict));
+        } else {
+            psd.insert("connectionProxyEnabled".into(), json!(true));
+            psd.insert("connectionProxyUrl".into(), json!(proxy_url));
+            psd.insert("connectionNoProxy".into(), json!(no_proxy));
+            psd.insert("strictProxy".into(), json!(strict));
+        }
+    } else if strict {
+        // Strict pool guarantee: even if inactive/empty, prevent silent direct fallback.
+        psd.insert("strictProxy".into(), json!(true));
     }
 }
 

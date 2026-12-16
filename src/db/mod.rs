@@ -8,7 +8,11 @@ pub mod api_keys;
 pub mod combos;
 pub mod connections;
 pub mod kv;
+pub mod migrate;
 pub mod nodes;
+pub mod pricing;
+pub mod proxy_pools;
+pub mod request_details;
 pub mod settings;
 pub mod usage;
 
@@ -20,7 +24,7 @@ use std::sync::{Arc, Mutex};
 pub use connections::{Connection, ConnectionFilter};
 pub use settings::Settings;
 
-/// Schema version stored in `_meta.schema_version` (reference `SCHEMA_VERSION`).
+/// Schema version stored in `_meta.backupSchemaVersion` (reference `SCHEMA_VERSION`).
 pub const SCHEMA_VERSION: i64 = 2;
 
 const PRAGMA_SQL: &str = "
@@ -66,33 +70,6 @@ const SCHEMA_SQL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_rd_conn ON requestDetails(connectionId)",
 ];
 
-/// Columns of each table, used to add missing columns to older databases
-/// (reference `syncSchemaFromTables`).
-const COLUMNS: &[(&str, &[(&str, &str)])] = &[
-    (
-        "apiKeys",
-        &[
-            ("accessRestricted", "INTEGER DEFAULT 0"),
-            ("accessAllow", "TEXT"),
-            ("note", "TEXT"),
-            ("limitType", "TEXT"),
-            ("limitValue", "REAL"),
-            ("limitReset", "TEXT"),
-            ("expiresAt", "TEXT"),
-        ],
-    ),
-    ("combos", &[("kind", "TEXT")]),
-    (
-        "usageHistory",
-        &[
-            ("endpoint", "TEXT"),
-            ("tokens", "TEXT"),
-            ("meta", "TEXT"),
-            ("apiKey", "TEXT"),
-        ],
-    ),
-];
-
 /// Persistence errors.
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -135,7 +112,10 @@ pub fn data_file(data_dir: &Path) -> PathBuf {
 }
 
 impl Db {
-    /// Open (creating if needed) the database under `data_dir/db/data.sqlite`.
+    /// Open (creating if needed) the database under `data_dir/db/data.sqlite`,
+    /// running reference-compatible migrations, additive column sync, pre-schema
+    /// backups, and one-time legacy JSON import (`db.json`, `usage.json`,
+    /// `disabledModels.json`, `request-details.json`).
     pub fn open(data_dir: &Path) -> Result<Self, DbError> {
         let file = data_file(data_dir);
         if let Some(parent) = file.parent() {
@@ -143,32 +123,22 @@ impl Db {
             std::fs::create_dir_all(parent.join("backups"))?;
         }
         let conn = SqlConnection::open(&file)?;
-        Self::init(conn, Some(file))
+        Self::init(conn, Some(data_dir), Some(file))
     }
 
     /// In-memory database (tests).
     pub fn open_in_memory() -> Result<Self, DbError> {
         let conn = SqlConnection::open_in_memory()?;
-        Self::init(conn, None)
+        Self::init(conn, None, None)
     }
 
-    fn init(conn: SqlConnection, path: Option<PathBuf>) -> Result<Self, DbError> {
+    fn init(
+        mut conn: SqlConnection,
+        data_dir: Option<&Path>,
+        path: Option<PathBuf>,
+    ) -> Result<Self, DbError> {
         conn.execute_batch(PRAGMA_SQL)?;
-        for sql in SCHEMA_SQL {
-            conn.execute_batch(sql)?;
-        }
-        for (table, cols) in COLUMNS {
-            let existing = table_columns(&conn, table)?;
-            for (name, def) in *cols {
-                if !existing.iter().any(|c| c == name) {
-                    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {def}"))?;
-                }
-            }
-        }
-        conn.execute(
-            "INSERT INTO _meta(key, value) VALUES('schema_version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [SCHEMA_VERSION.to_string()],
-        )?;
+        migrate::run_migrations(&mut conn, SCHEMA_SQL, data_dir, path.as_deref())?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path,
@@ -205,16 +175,6 @@ impl Db {
     }
 }
 
-fn table_columns(conn: &SqlConnection, table: &str) -> Result<Vec<String>, DbError> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
-
 /// `parseJson(str, fallback)`.
 pub(crate) fn parse_json(s: Option<String>, fallback: Value) -> Value {
     match s {
@@ -249,13 +209,23 @@ mod tests {
         let v: String = db
             .call_blocking(|c| {
                 Ok(c.query_row(
-                    "SELECT value FROM _meta WHERE key='schema_version'",
+                    "SELECT value FROM _meta WHERE key='backupSchemaVersion'",
                     [],
                     |r| r.get(0),
                 )?)
             })
             .unwrap();
         assert_eq!(v, "2");
+        let sv: String = db
+            .call_blocking(|c| {
+                Ok(c.query_row(
+                    "SELECT value FROM _meta WHERE key='schemaVersion'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(sv, "1");
     }
 
     #[test]

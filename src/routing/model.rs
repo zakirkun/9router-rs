@@ -117,6 +117,28 @@ pub fn infer_provider_from_model_name(model_name: &str) -> &'static str {
     "openai"
 }
 
+async fn resolve_node_prefix(db: &Db, prefix: &str) -> Result<Option<String>, DbError> {
+    if registry::is_reserved_prefix(prefix) {
+        return Ok(None);
+    }
+    for node_type in [
+        "openai-compatible",
+        "anthropic-compatible",
+        "custom-embedding",
+    ] {
+        let nodes = db.get_provider_nodes(Some(node_type)).await?;
+        if let Some(matched) = nodes
+            .into_iter()
+            .find(|n| n.get("prefix").and_then(Value::as_str) == Some(prefix))
+        {
+            if let Some(id) = matched.get("id").and_then(Value::as_str) {
+                return Ok(Some(id.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// `getModelInfo(modelStr)` (src/sse/services/model.js).
 pub async fn get_model_info(db: &Db, model_str: &str) -> Result<ModelInfo, DbError> {
     let parsed = parse_model(model_str);
@@ -124,25 +146,11 @@ pub async fn get_model_info(db: &Db, model_str: &str) -> Result<ModelInfo, DbErr
     if !parsed.is_alias {
         let model = parsed.model.unwrap_or_default();
         if let Some(prefix) = parsed.provider_alias.as_deref() {
-            if !registry::is_reserved_prefix(prefix) {
-                for node_type in [
-                    "openai-compatible",
-                    "anthropic-compatible",
-                    "custom-embedding",
-                ] {
-                    let nodes = db.get_provider_nodes(Some(node_type)).await?;
-                    if let Some(matched) = nodes
-                        .into_iter()
-                        .find(|n| n.get("prefix").and_then(Value::as_str) == Some(prefix))
-                    {
-                        if let Some(id) = matched.get("id").and_then(Value::as_str) {
-                            return Ok(ModelInfo {
-                                provider: Some(id.to_string()),
-                                model,
-                            });
-                        }
-                    }
-                }
+            if let Some(node_id) = resolve_node_prefix(db, prefix).await? {
+                return Ok(ModelInfo {
+                    provider: Some(node_id),
+                    model,
+                });
             }
         }
         return Ok(ModelInfo {
@@ -161,7 +169,7 @@ pub async fn get_model_info(db: &Db, model_str: &str) -> Result<ModelInfo, DbErr
     }
 
     let aliases = db.get_model_aliases().await?;
-    let info = resolve_model_alias_from_map(&alias_name, &aliases)
+    let mut info = resolve_model_alias_from_map(&alias_name, &aliases)
         .or_else(|| {
             BUILTIN_MODEL_ALIASES
                 .iter()
@@ -178,6 +186,12 @@ pub async fn get_model_info(db: &Db, model_str: &str) -> Result<ModelInfo, DbErr
             provider: Some(infer_provider_from_model_name(&alias_name).to_string()),
             model: alias_name,
         });
+
+    if let Some(ref prov) = info.provider {
+        if let Some(node_id) = resolve_node_prefix(db, prov).await? {
+            info.provider = Some(node_id);
+        }
+    }
 
     fallback_to_claude_oauth(db, info).await
 }

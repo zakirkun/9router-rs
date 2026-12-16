@@ -7,6 +7,7 @@ pub mod chat_core;
 pub mod count_tokens;
 pub mod embeddings;
 pub mod gemini_native;
+pub mod media;
 pub mod models;
 pub mod non_stream;
 pub mod sse_to_json;

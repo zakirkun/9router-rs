@@ -172,8 +172,11 @@ impl<'a> DefaultExecutor<'a> {
             return Ok(format!("{}/messages", base.trim_end_matches('/')));
         }
         if self.provider == "ollama-local" {
+            let env_host = std::env::var("OLLAMA_HOST").ok();
             let host = credentials
                 .psd_str("baseUrl")
+                .or_else(|| credentials.psd_str("ollamaHost"))
+                .or(env_host.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(OLLAMA_LOCAL_DEFAULT_HOST)
@@ -183,6 +186,111 @@ impl<'a> DefaultExecutor<'a> {
             } else {
                 format!("{host}/api/chat")
             });
+        }
+        if self.provider == "azure" {
+            let env_ep = std::env::var("AZURE_ENDPOINT").ok();
+            let env_ver = std::env::var("AZURE_API_VERSION").ok();
+            let env_dep = std::env::var("AZURE_DEPLOYMENT").ok();
+            let endpoint = credentials
+                .psd_str("azureEndpoint")
+                .or(env_ep.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://api.openai.com")
+                .trim_end_matches('/');
+            let api_version = credentials
+                .psd_str("apiVersion")
+                .or(env_ver.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("2024-10-01-preview");
+            let is_pool = credentials.psd_str("deploymentMode") == Some("pool");
+            let deployment = if is_pool && !model.is_empty() {
+                model
+            } else {
+                credentials
+                    .psd_str("deployment")
+                    .filter(|s| !s.is_empty())
+                    .or(if !model.is_empty() { Some(model) } else { None })
+                    .or(env_dep.as_deref().filter(|s| !s.is_empty()))
+                    .unwrap_or("gpt-4")
+            };
+            let encoded_dep: String =
+                url::form_urlencoded::byte_serialize(deployment.as_bytes()).collect();
+            return Ok(format!(
+                "{endpoint}/openai/deployments/{encoded_dep}/chat/completions?api-version={api_version}"
+            ));
+        }
+        if self.provider == "vertex" || self.provider == "vertex-partner" {
+            let uses_oauth = credentials.access_token_str().is_some();
+            let raw_key = if uses_oauth {
+                None
+            } else {
+                credentials
+                    .api_key_str()
+                    .filter(|k| !k.trim().starts_with('{'))
+            };
+            let project_id = credentials
+                .project_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| credentials.psd_str("projectId").filter(|s| !s.is_empty()));
+            if self.provider == "vertex-partner" {
+                let Some(pid) = project_id else {
+                    return Err(ExecutorError::Config(
+                        "Vertex partner models require a project_id in providerSpecificData".into(),
+                    ));
+                };
+                let url = format!(
+                    "https://aiplatform.googleapis.com/v1/projects/{pid}/locations/global/endpoints/openapi/chat/completions"
+                );
+                return Ok(match raw_key {
+                    Some(k) => format!("{url}?key={k}"),
+                    None => url,
+                });
+            }
+            let action = if stream {
+                "streamGenerateContent"
+            } else {
+                "generateContent"
+            };
+            let location = credentials
+                .psd_str("location")
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if uses_oauth { "us-central1" } else { "global" });
+            let mut url = match project_id {
+                Some(pid) => format!(
+                    "https://aiplatform.googleapis.com/v1/projects/{pid}/locations/{location}/publishers/google/models/{model}:{action}"
+                ),
+                None if uses_oauth => {
+                    return Err(ExecutorError::Config(
+                        "Vertex OAuth requires a project_id in providerSpecificData".into(),
+                    ));
+                }
+                None => format!(
+                    "https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:{action}"
+                ),
+            };
+            if stream {
+                url.push_str("?alt=sse");
+            }
+            if let Some(k) = raw_key {
+                url.push_str(if stream { "&key=" } else { "?key=" });
+                url.push_str(k);
+            }
+            return Ok(url);
+        }
+        if self.provider == "gemini-cli" {
+            let base =
+                self.get_base_urls().into_iter().next().unwrap_or_else(|| {
+                    "https://cloudcode-pa.googleapis.com/v1internal".to_string()
+                });
+            let action = if stream {
+                "streamGenerateContent?alt=sse"
+            } else {
+                "generateContent"
+            };
+            return Ok(format!("{base}:{action}"));
         }
         let base_urls = self.get_base_urls();
         let raw_url = base_urls
@@ -246,6 +354,47 @@ impl<'a> DefaultExecutor<'a> {
             }
         }
         strip_unsupported_params(self.provider, model, &mut transformed);
+        if self.provider == "gemini-cli" {
+            let already_wrapped =
+                transformed.get("request").is_some() && transformed.get("model").is_some();
+            if !already_wrapped {
+                let project = credentials
+                    .project_id
+                    .clone()
+                    .or_else(|| credentials.psd_str("projectId").map(str::to_string))
+                    .or_else(|| {
+                        transformed
+                            .get("project")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    });
+                transformed = json!({
+                    "project": project,
+                    "model": model,
+                    "request": transformed,
+                });
+            }
+        }
+        if self.provider == "github" {
+            if let Some(obj) = transformed.as_object_mut() {
+                let lower = model.to_ascii_lowercase();
+                let needs_max_comp = lower.contains("gpt-5")
+                    || lower.contains("o1-")
+                    || lower.contains("o3-")
+                    || lower.contains("o4-");
+                if needs_max_comp {
+                    if let Some(mt) = obj.remove("max_tokens") {
+                        obj.entry("max_completion_tokens".to_string()).or_insert(mt);
+                    }
+                }
+                if obj.get("reasoning_effort").and_then(Value::as_str) == Some("none") {
+                    obj.remove("reasoning_effort");
+                }
+            }
+        }
+        if self.provider == "codex" {
+            normalize_codex_request_body(&mut transformed);
+        }
         transformed = inject_reasoning_content(self.provider, &self.transport, model, transformed);
         finalize_claude_request(
             transformed,
@@ -292,6 +441,67 @@ impl<'a> DefaultExecutor<'a> {
             }
         }
         apply_auth_descriptor(&mut headers, &auth_desc, credentials);
+
+        // Specialized provider headers (Azure, GitHub Copilot, Gemini CLI, Codex, Vertex)
+        if self.provider == "azure" {
+            remove_header_ci(&mut headers, "authorization");
+            let env_key = std::env::var("OPENAI_API_KEY").ok();
+            if let Some(key) = credentials
+                .api_key_str()
+                .or_else(|| credentials.access_token_str())
+                .or(env_key.as_deref())
+            {
+                headers.insert("api-key".to_string(), key.to_string());
+            }
+            let env_org = std::env::var("AZURE_ORGANIZATION").ok();
+            if let Some(org) = credentials
+                .psd_str("organization")
+                .or(env_org.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                headers.insert("OpenAI-Organization".to_string(), org.to_string());
+            }
+        } else if self.provider == "github" {
+            let tok = credentials
+                .copilot_token
+                .as_ref()
+                .map(Secret::expose)
+                .filter(|s| !s.is_empty())
+                .or_else(|| credentials.access_token_str());
+            if let Some(t) = tok {
+                headers.insert("Authorization".to_string(), format!("Bearer {t}"));
+            }
+            headers
+                .entry("copilot-integration-id".to_string())
+                .or_insert_with(|| "vscode-chat".to_string());
+            headers
+                .entry("openai-intent".to_string())
+                .or_insert_with(|| "conversation-panel".to_string());
+            headers
+                .entry("X-Initiator".to_string())
+                .or_insert_with(|| "user".to_string());
+            headers.insert("x-request-id".to_string(), uuid::Uuid::new_v4().to_string());
+        } else if self.provider == "gemini-cli" {
+            if let Some(t) = credentials.access_token_str() {
+                headers.insert("Authorization".to_string(), format!("Bearer {t}"));
+            }
+            headers
+                .entry("X-Goog-Api-Client".to_string())
+                .or_insert_with(|| "gl-node/22.17.0".to_string());
+            headers
+                .entry("User-Agent".to_string())
+                .or_insert_with(|| format!("GeminiCLI/0.1.0/{model} (linux; x64)"));
+        } else if self.provider == "vertex" || self.provider == "vertex-partner" {
+            if let Some(t) = credentials.access_token_str() {
+                headers.insert("Authorization".to_string(), format!("Bearer {t}"));
+            } else {
+                remove_header_ci(&mut headers, "authorization");
+            }
+        } else if self.provider == "codex" {
+            headers
+                .entry("originator".to_string())
+                .or_insert_with(|| "codex_cli_rs".to_string());
+        }
 
         // Anthropic beta flags + Claude request headers
         let client_beta = credentials
@@ -422,16 +632,40 @@ impl<'a> DefaultExecutor<'a> {
             let url = self.build_url(model, stream, url_index, credentials)?;
             let transformed =
                 self.transform_request(model, body.clone(), stream, credentials, &url);
-            let headers =
+            let mut headers =
                 self.build_headers(credentials, stream, model, &transformed, provider_overrides);
             let body_bytes = serde_json::to_vec(&transformed)?;
+
+            // Relay proxy pool support (vercel / cloudflare / deno / netlify)
+            let dispatch_url = if let Some(relay_url) = credentials
+                .psd_str("vercelRelayUrl")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(parsed) = url::Url::parse(&url) {
+                    let target_origin = parsed.origin().ascii_serialization();
+                    let mut target_path = parsed.path().to_string();
+                    if let Some(q) = parsed.query() {
+                        target_path.push('?');
+                        target_path.push_str(q);
+                    }
+                    headers.insert("x-relay-target".to_string(), target_origin);
+                    headers.insert("x-relay-path".to_string(), target_path);
+                    relay_url.to_string()
+                } else {
+                    url.clone()
+                }
+            } else {
+                url.clone()
+            };
+
             let client = clients
-                .client_for(&url, Some(credentials))
+                .client_for(&dispatch_url, Some(credentials))
                 .map_err(ExecutorError::Proxy)?;
 
             let mut retries_done: usize = 0;
             loop {
-                let mut req = client.post(&url).body(body_bytes.clone());
+                let mut req = client.post(&dispatch_url).body(body_bytes.clone());
                 let mut hmap = HeaderMap::new();
                 for (k, v) in &headers {
                     if let (Ok(hn), Ok(hv)) = (
@@ -550,6 +784,9 @@ impl<'a> DefaultExecutor<'a> {
         clients: &HttpClients,
         credentials: &Credentials,
     ) -> Option<RefreshedCredentials> {
+        if self.provider == "github" {
+            return self.refresh_github_copilot(clients, credentials).await;
+        }
         let refresh_token = credentials
             .refresh_token
             .as_ref()
@@ -563,6 +800,43 @@ impl<'a> DefaultExecutor<'a> {
             "kilocode" => None,
             _ => self.refresh_from_grant(clients, refresh_token).await,
         }
+    }
+
+    async fn refresh_github_copilot(
+        &self,
+        clients: &HttpClients,
+        credentials: &Credentials,
+    ) -> Option<RefreshedCredentials> {
+        let gh_token = credentials.access_token_str()?;
+        let url = "https://api.github.com/copilot_internal/v2/token";
+        let client = clients.client_for(url, Some(credentials)).ok()?;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(20),
+            client
+                .get(url)
+                .header("Authorization", format!("token {gh_token}"))
+                .header("Accept", "application/json")
+                .header("User-Agent", "GithubCopilot/1.0")
+                .send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let data: Value = resp.json().await.ok()?;
+        let token = data.get("token").and_then(Value::as_str)?;
+        let now = chrono::Utc::now().timestamp();
+        let expires_in = data
+            .get("expires_at")
+            .and_then(Value::as_i64)
+            .map(|exp| (exp - now).max(60));
+        Some(RefreshedCredentials {
+            access_token: Some(Secret::new(token)),
+            refresh_token: credentials.refresh_token.clone(),
+            expires_in,
+        })
     }
 
     async fn refresh_from_grant(
@@ -1206,6 +1480,53 @@ fn merge_anthropic_beta(a: &str, b: &str) -> String {
         }
     }
     out.join(",")
+}
+
+fn is_server_item_id(id: &str) -> bool {
+    id.starts_with("rs_")
+        || id.starts_with("fc_")
+        || id.starts_with("resp_")
+        || id.starts_with("msg_")
+}
+
+/// Normalize Responses API payloads for Codex (`open-sse/executors/codex.js`):
+/// converts `role=system` → `role=developer` and strips server-generated item IDs when `store=false`.
+fn normalize_codex_request_body(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let store_false = obj.get("store") != Some(&Value::Bool(true));
+    if let Some(Value::Array(input)) = obj.get_mut("input") {
+        input.retain_mut(|item| {
+            if let Some(s) = item.as_str() {
+                return !(store_false && is_server_item_id(s));
+            }
+            if let Some(item_obj) = item.as_object_mut() {
+                if store_false
+                    && item_obj.get("type").and_then(Value::as_str) == Some("item_reference")
+                {
+                    return false;
+                }
+                let is_system_msg = item_obj.get("role").and_then(Value::as_str) == Some("system")
+                    && matches!(
+                        item_obj.get("type").and_then(Value::as_str),
+                        None | Some("message")
+                    );
+                if is_system_msg {
+                    item_obj.insert("role".into(), json!("developer"));
+                }
+                if store_false
+                    && item_obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_server_item_id)
+                {
+                    item_obj.remove("id");
+                }
+            }
+            true
+        });
+    }
 }
 
 #[cfg(test)]
