@@ -9,6 +9,7 @@ use crate::db::{Connection, ConnectionFilter};
 use crate::error::json_response;
 use crate::handlers::models::build_models_list;
 use crate::registry;
+use crate::server::icons;
 use crate::state::AppState;
 use crate::util::parse_iso_ms;
 use axum::extract::State;
@@ -245,6 +246,8 @@ pub async fn public_status(State(state): State<AppState>) -> Response {
             "shortId": short_id,
             "provider": provider_id,
             "providerName": provider_display_name(&provider_id),
+            "providerIcon": icons::provider_icon_url(&provider_id),
+            "icon": icons::model_icon_url(&provider_id, short_id),
             "ownedBy": owned_by,
             "isCombo": false,
             "comboMembers": [],
@@ -326,6 +329,8 @@ pub async fn public_status(State(state): State<AppState>) -> Response {
             "shortId": full_id,
             "provider": "combo",
             "providerName": "Model Combo",
+            "providerIcon": Value::Null,
+            "icon": Value::Null,
             "ownedBy": "combo",
             "isCombo": true,
             "comboMembers": members,
@@ -374,6 +379,7 @@ pub async fn public_status(State(state): State<AppState>) -> Response {
                 "id": provider_id,
                 "alias": registry::provider_alias(provider_id),
                 "name": provider_display_name(provider_id),
+                "icon": icons::provider_icon_url(provider_id),
                 "status": status,
                 "healthySlots": healthy_slots,
                 "cooldownSlots": cooldown_slots,
@@ -391,6 +397,7 @@ pub async fn public_status(State(state): State<AppState>) -> Response {
                 "id": provider_id,
                 "alias": registry::provider_alias(provider_id),
                 "name": provider_display_name(provider_id),
+                "icon": icons::provider_icon_url(provider_id),
                 "status": if is_no_auth { "operational" } else { "catalog" },
                 "healthySlots": if is_no_auth { 1 } else { 0 },
                 "cooldownSlots": 0,
@@ -404,6 +411,7 @@ pub async fn public_status(State(state): State<AppState>) -> Response {
                 "id": provider_id,
                 "alias": registry::provider_alias(provider_id),
                 "name": provider_display_name(provider_id),
+                "icon": icons::provider_icon_url(provider_id),
                 "status": "catalog",
                 "healthySlots": 0,
                 "cooldownSlots": 0,

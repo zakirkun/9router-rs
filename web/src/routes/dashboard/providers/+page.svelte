@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api, formatTimestamp } from '$lib/api';
   import Icon from '$lib/components/Icon.svelte';
+  import ProviderIcon from '$lib/components/ProviderIcon.svelte';
   import StatusPill from '$lib/components/StatusPill.svelte';
   import Toggle from '$lib/components/Toggle.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
@@ -859,6 +860,7 @@
 
                   <td class="px-3 py-3">
                     <div class="flex flex-wrap items-center gap-2">
+                      <ProviderIcon providerId={conn.provider} label={conn.provider} size={22} />
                       <span class="font-mono text-[13px] font-semibold text-ink">
                         {conn.provider}
                       </span>
@@ -1029,6 +1031,7 @@
             <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
               <div class="min-w-0">
                 <div class="flex items-center gap-2">
+                  <ProviderIcon providerId={node.id} label={node.name} size={20} />
                   <span class="font-semibold text-ink">{node.name}</span>
                   <span class="pill pill-accent font-mono">{node.prefix}/*</span>
                   <span class="pill pill-neutral font-mono">{node.type}</span>

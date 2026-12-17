@@ -106,3 +106,13 @@ This document tracks the line-by-line gap audit comparing the unmodified referen
 - [x] **Serverless Proxy Pool Deployers** — `POST /api/proxy-pools/{cloudflare,deno,netlify,vercel}-deploy` (`src/server/api/proxy_deploy.rs`)
 - [x] **Auxiliary Managers** — Tunnel & Tailscale (`/api/tunnel/*`), Headroom (`/api/headroom/*`), pxpipe (`/api/pxpipe/*`), `/api/providers/web-login`, `/api/version/update` (`src/server/api/aux_services.rs`)
 - [x] **CLI Subcommands & Runtime Operations** — `ninerouter connect`, `ninerouter show [--json]`, `ninerouter xai video`, `-v` version alias, `<dataDir>/launcher.pid` lifecycle file, `0.0.0.0` LAN warning, and all env vars (`REQUIRE_API_KEY`, `OBSERVABILITY_*`, `SEARXNG_URL`, `DISABLE_BACKGROUND_TOKEN_REFRESH`, `STRICT_SSL`, `SHUTDOWN_SECRET`) (`src/cli.rs`, `src/config.rs`, `src/main.rs`)
+
+---
+
+## Static Assets, Images & Brand Icons (IMPLEMENTED)
+
+- [x] **All reference `public/` assets embedded in the binary** — every one of the 218 files under `_reference_9router/public/` (172 provider/model logos in `/providers/*.png|svg`, `/favicon.svg`, `/icons/icon-{192,512}.svg`, `/backgrounds/wallpaper{,-dark}.svg`, 34 `/i18n/literals/*.json`, `/sw.js`, `file/globe/next/vercel/window.svg`) plus `src/app/favicon.ico` copied byte-for-byte into `web/static/` → `ui/` → `rust-embed`; `src/app/manifest.js` served as `/manifest.webmanifest` (`application/manifest+json`).
+- [x] **Next.js `public/` serving semantics** — missing file-like paths return `404` (no SPA HTML masquerading as an image), 1-day `Cache-Control` on brand assets, `immutable` on `/_app/immutable/*` (`src/server/static_ui.rs`).
+- [x] **Provider & model icon resolution in Rust** — `src/shared/utils/providerIcon.js` `ICON_ALIASES` plus `providers/page.js` compatible-node marks (`oai-cc`, `oai-r`, `anthropic-m`) ported to `src/server/icons.rs`; only icons that actually ship are returned, SVG-only marks are found, and model-family marks (Claude/GPT/Gemini/Grok/DeepSeek/Qwen/GLM/Kimi/Mistral/MiniMax/MiMo/...) identify models served through aggregators. Surfaced as `icon` / `providerIcon` on `GET /api/public/status`.
+- [x] **Dashboard `ProviderIcon` component** — TS port (`web/src/lib/providerIcon.ts`) with session 404 memo + monogram fallback, used on the landing Model Status Board (provider rail, rows, inspector, combo pipeline), Overview, Providers & Custom Nodes, Combos, Models & Cooldowns, and Usage pages.
+- [x] **Verified** — `tests/assets.rs` serves every `web/static` file byte-for-byte, cross-checks completeness against `_reference_9router/public` when present, and asserts MIME types, cache headers, 404s, resolver aliases, and status-board icon fields.

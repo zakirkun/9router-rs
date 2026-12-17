@@ -20,3 +20,5 @@ Thumbs.db
 /web/.svelte-kit/
 
 .impeccable/
+
+ui/

@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api, formatCompact, formatNumber, formatTimestamp, formatUsd } from '$lib/api';
   import Icon from '$lib/components/Icon.svelte';
+  import ProviderIcon from '$lib/components/ProviderIcon.svelte';
   import StatusPill from '$lib/components/StatusPill.svelte';
   import UsageChart from '$lib/components/UsageChart.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
@@ -283,7 +284,10 @@
             {#each providerRows as p (p.name)}
               <div class="py-2.5 first:pt-1 last:pb-1">
                 <div class="flex items-center justify-between text-xs">
-                  <span class="font-mono font-semibold text-ink">{p.name}</span>
+                  <span class="inline-flex items-center gap-2">
+                    <ProviderIcon providerId={p.name} label={p.name} size={18} />
+                    <span class="font-mono font-semibold text-ink">{p.name}</span>
+                  </span>
                   <span class="font-mono text-accent tnum">{formatUsd(p.cost)}</span>
                 </div>
                 <div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-panel-subtle">
@@ -343,7 +347,14 @@
                   <td class="px-4 py-2.5 whitespace-nowrap text-subtle tnum">
                     {formatTimestamp(row.timestamp)}
                   </td>
-                  <td class="px-3 py-2.5 font-mono text-ink">{row.provider ?? '—'}</td>
+                  <td class="px-3 py-2.5 font-mono text-ink">
+                    <span class="inline-flex items-center gap-1.5">
+                      {#if row.provider}
+                        <ProviderIcon providerId={row.provider} label={row.provider} size={16} />
+                      {/if}
+                      <span>{row.provider ?? '—'}</span>
+                    </span>
+                  </td>
                   <td class="px-3 py-2.5 font-mono text-ink-secondary">{row.model ?? '—'}</td>
                   <td class="hidden px-3 py-2.5 font-mono text-[11px] text-subtle md:table-cell">
                     {row.endpoint ?? '—'}
@@ -411,7 +422,14 @@
                   <td class="px-4 py-2.5 whitespace-nowrap text-subtle tnum">
                     {formatTimestamp(d.timestamp)}
                   </td>
-                  <td class="px-3 py-2.5 font-mono text-ink">{d.provider ?? '—'}</td>
+                  <td class="px-3 py-2.5 font-mono text-ink">
+                    <span class="inline-flex items-center gap-1.5">
+                      {#if d.provider}
+                        <ProviderIcon providerId={d.provider} label={d.provider} size={16} />
+                      {/if}
+                      <span>{d.provider ?? '—'}</span>
+                    </span>
+                  </td>
                   <td class="px-3 py-2.5 font-mono text-ink-secondary">{d.model ?? '—'}</td>
                   <td class="hidden max-w-xs truncate px-3 py-2.5 font-mono text-[11px] text-subtle md:table-cell">
                     {d.id}

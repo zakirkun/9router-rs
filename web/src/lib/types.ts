@@ -24,6 +24,8 @@ export interface PublicProviderStatus {
   id: string;
   alias: string;
   name: string;
+  /** Rust-resolved brand mark (`/providers/{id}.png|svg`) or null. */
+  icon?: string | null;
   status: PublicModelStatusKind;
   healthySlots: number;
   cooldownSlots: number;
@@ -45,6 +47,10 @@ export interface PublicModelItem {
   shortId: string;
   provider: string;
   providerName: string;
+  /** Serving provider's brand mark resolved by the Rust gateway. */
+  providerIcon?: string | null;
+  /** Model-family mark (e.g. Claude via OpenRouter) or provider mark. */
+  icon?: string | null;
   ownedBy: string;
   isCombo: boolean;
   comboMembers: string[];

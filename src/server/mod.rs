@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod guard;
+pub mod icons;
 pub mod peer;
 pub mod static_ui;
 

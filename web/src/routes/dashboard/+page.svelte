@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api, formatCompact, formatNumber, formatTimestamp, formatUsd } from '$lib/api';
   import Icon from '$lib/components/Icon.svelte';
+  import ProviderIcon from '$lib/components/ProviderIcon.svelte';
   import StatusPill from '$lib/components/StatusPill.svelte';
   import UsageChart from '$lib/components/UsageChart.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
@@ -289,8 +290,27 @@
                 <td class="px-4 py-2.5 whitespace-nowrap text-subtle tnum">
                   {formatTimestamp(row.timestamp)}
                 </td>
-                <td class="px-3 py-2.5 font-mono text-ink">{row.provider ?? '—'}</td>
-                <td class="px-3 py-2.5 font-mono text-ink-secondary">{row.model ?? '—'}</td>
+                <td class="px-3 py-2.5 font-mono text-ink">
+                  <span class="inline-flex items-center gap-1.5">
+                    {#if row.provider}
+                      <ProviderIcon providerId={row.provider} label={row.provider} size={16} />
+                    {/if}
+                    <span>{row.provider ?? '—'}</span>
+                  </span>
+                </td>
+                <td class="px-3 py-2.5 font-mono text-ink-secondary">
+                  <span class="inline-flex items-center gap-1.5">
+                    {#if row.model}
+                      <ProviderIcon
+                        providerId={row.provider}
+                        modelId={row.model}
+                        label={row.model}
+                        size={14}
+                      />
+                    {/if}
+                    <span>{row.model ?? '—'}</span>
+                  </span>
+                </td>
                 <td class="px-3 py-2.5 text-right font-mono text-ink-secondary tnum">
                   {formatCompact((row.promptTokens || 0) + (row.completionTokens || 0))}
                 </td>

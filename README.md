@@ -167,6 +167,7 @@ See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#5-complete-environment-variable-refe
 | Proxy Pools, Relays & Outbound Proxy | **Full Parity** | Per-connection proxy, named HTTP/SOCKS5 & Vercel/Cloudflare/Deno/Netlify relay pools (`strictProxy`), dynamic SQLite `outboundProxy*`, `NO_PROXY`. |
 | Security Guard & Observability | **Full Parity** | Socket-derived peer IP, `TRUST_PROXY`, deny-by-default `/api/*`, 5-fail login lockout, remote default-password `403`, per-key allowlists/USD+token quotas, `requestDetails` capture, SSE `/api/usage/stream`. |
 | Web Management Dashboard | **Full Parity (Native SvelteKit)** | SvelteKit 2 + Svelte 5 + Tailwind CSS v4 SPA embedded in binary via `rust-embed` (Overview, Providers + OAuth Import + Nodes + Proxy Pools, Combos, API Keys, Models & Cooldowns, Translator Inspector, Usage, Settings & DB Export/Import). |
+| Static Assets, Provider & Model Icons | **Full Parity** | All 218 reference `public/` files (172 provider/model logos, favicon, PWA icons, backgrounds, i18n literals, `sw.js`) + `favicon.ico` + `/manifest.webmanifest` embedded byte-for-byte; Rust icon resolver (`src/server/icons.rs`) feeds `icon`/`providerIcon` on `/api/public/status`. |
 | Desktop/Optional Sidecars (MITM, Tunnels, Tray, Playwright Web, Cloud Sync, OIDC/SAML) | **Deferred** | Intentionally excluded from the lean single-binary core; all SQLite tables (`mitmAlias`, etc.) remain forward-compatible. |
 
 ---

@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api } from '$lib/api';
   import Icon from '$lib/components/Icon.svelte';
+  import ProviderIcon from '$lib/components/ProviderIcon.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
   import type { Combo, ComboPresetItem, GatewaySettings } from '$lib/types';
 
@@ -333,6 +334,7 @@
                   >
                     {idx + 1}
                   </span>
+                  <ProviderIcon modelId={m} label={m} size={16} />
                   <span class="truncate font-mono text-ink">{m}</span>
                 </div>
                 <div class="flex items-center gap-1">
@@ -413,6 +415,7 @@
                     class="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel-subtle px-2 py-1 font-mono text-[11px] text-ink-secondary"
                   >
                     <span class="text-[10px] font-semibold text-accent tnum">{idx + 1}</span>
+                    <ProviderIcon modelId={model} label={model} size={14} />
                     <span>{model}</span>
                   </span>
                 {/each}

@@ -306,6 +306,12 @@
     border: 1px solid var(--theme-border);
   }
 
+  /* Reference provider brand marks (`/providers/*`); dark logos stay legible on carbon */
+  .dark .provider-mark {
+    background-color: #f2f4f4;
+    padding: 2px;
+  }
+
   .kbd {
     display: inline-flex;
     align-items: center;

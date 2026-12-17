@@ -11,6 +11,7 @@
   import CodeSnippetPanel from '$lib/components/CodeSnippetPanel.svelte';
   import Icon from '$lib/components/Icon.svelte';
   import LocaleMenu from '$lib/components/LocaleMenu.svelte';
+  import ProviderIcon from '$lib/components/ProviderIcon.svelte';
   import StatusPill from '$lib/components/StatusPill.svelte';
   import { commandPalette } from '$lib/stores/command.svelte';
   import { i18n } from '$lib/stores/i18n.svelte';
@@ -516,6 +517,7 @@
                 class:bg-danger={prov.status === 'degraded'}
                 class:bg-subtle={prov.status === 'catalog'}
               ></span>
+              <ProviderIcon providerId={prov.id} src={prov.icon} label={prov.name} size={16} />
               <span>{prov.name}</span>
               <span class="font-mono text-[11px] text-subtle tnum">{prov.modelCount}</span>
             </button>
@@ -686,6 +688,25 @@
                   onclick={() => openInspector(model)}
                 >
                   <td class="px-4 py-2.5">
+                    <div class="flex items-start gap-2.5">
+                      {#if model.isCombo}
+                        <span
+                          class="mt-px inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-combo-soft text-combo"
+                          aria-hidden="true"
+                        >
+                          <Icon name="layers" size={12} />
+                        </span>
+                      {:else}
+                        <ProviderIcon
+                          providerId={model.provider}
+                          modelId={model.id}
+                          src={model.icon}
+                          label={model.providerName}
+                          size={20}
+                          class="mt-px"
+                        />
+                      {/if}
+                      <div class="min-w-0">
                     <div class="flex items-center gap-2">
                       <span class="font-mono text-[13px] font-medium text-ink break-all">
                         {model.id}
@@ -705,10 +726,22 @@
                         {model.comboMembers.join(' → ')}
                       </div>
                     {/if}
+                      </div>
+                    </div>
                   </td>
 
                   <td class="hidden px-3 py-2.5 text-xs text-ink-secondary sm:table-cell">
-                    {model.providerName}
+                    <span class="inline-flex items-center gap-1.5">
+                      {#if !model.isCombo}
+                        <ProviderIcon
+                          providerId={model.provider}
+                          src={model.providerIcon}
+                          label={model.providerName}
+                          size={14}
+                        />
+                      {/if}
+                      <span>{model.providerName}</span>
+                    </span>
                   </td>
 
                   <td class="hidden px-3 py-2.5 font-mono text-xs text-subtle tnum md:table-cell">
@@ -904,6 +937,24 @@
       class="flex h-full w-full max-w-lg flex-col border-l border-border-strong bg-panel shadow-xl"
     >
       <div class="flex items-start justify-between gap-3 border-b border-border bg-rail px-5 py-4">
+        <div class="flex min-w-0 items-start gap-3">
+          {#if inspected.isCombo}
+            <span
+              class="mt-0.5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-combo-soft text-combo"
+              aria-hidden="true"
+            >
+              <Icon name="layers" size={18} />
+            </span>
+          {:else}
+            <ProviderIcon
+              providerId={inspected.provider}
+              modelId={inspected.id}
+              src={inspected.icon}
+              label={inspected.providerName}
+              size={36}
+              class="mt-0.5"
+            />
+          {/if}
         <div class="min-w-0">
           <div class="flex items-center gap-2">
             <StatusPill status={inspected.status} />
@@ -923,6 +974,7 @@
               {/if}
             {/if}
           </p>
+        </div>
         </div>
         <button
           type="button"
@@ -1019,6 +1071,7 @@
                   >
                     {idx + 1}
                   </span>
+                  <ProviderIcon modelId={member} label={member} size={16} />
                   <span class="truncate">{member}</span>
                 </li>
               {/each}

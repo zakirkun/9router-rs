@@ -1,1 +1,0 @@
-import{g as _}from"./DQU-cMen.js";import{w as t,x as l,y as o,z as p,A as a,B as y}from"./CK0aL-eX.js";function c(s,e,g,i){var f=s[t];if(a||f!==e||l){var r=_(e);(!a||r!==y(s,"style"))&&(r==null?o(s,"style"):p(s,r)),s[t]=e}return i}export{c as s};

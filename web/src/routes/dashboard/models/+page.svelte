@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api, formatContext, formatRemaining } from '$lib/api';
   import Icon from '$lib/components/Icon.svelte';
+  import ProviderIcon from '$lib/components/ProviderIcon.svelte';
   import StatusPill from '$lib/components/StatusPill.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
   import type { CustomModelEntry, ModelCatalogItem } from '$lib/types';
@@ -251,6 +252,12 @@
           <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs">
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
+                <ProviderIcon
+                  providerId={item.provider}
+                  modelId={`${item.provider}/${item.model}`}
+                  label={item.provider}
+                  size={18}
+                />
                 <span class="font-mono font-semibold text-ink">
                   {item.provider}/{item.model}
                 </span>
@@ -342,6 +349,12 @@
               <tr class="hover:bg-panel-subtle/60">
                 <td class="px-4 py-2.5">
                   <div class="flex flex-wrap items-center gap-2">
+                    <ProviderIcon
+                      providerId={m.owned_by}
+                      modelId={m.id}
+                      label={m.owned_by ?? m.id}
+                      size={18}
+                    />
                     <span class="font-mono text-[13px] font-medium text-ink">{m.id}</span>
                     {#if ping}
                       <span
@@ -353,7 +366,12 @@
                   </div>
                 </td>
                 <td class="hidden px-3 py-2.5 font-mono text-subtle sm:table-cell">
-                  {m.owned_by ?? '—'}
+                  <span class="inline-flex items-center gap-1.5">
+                    {#if m.owned_by}
+                      <ProviderIcon providerId={m.owned_by} label={m.owned_by} size={14} />
+                    {/if}
+                    <span>{m.owned_by ?? '—'}</span>
+                  </span>
                 </td>
                 <td class="hidden px-3 py-2.5 font-mono text-subtle tnum md:table-cell">
                   {formatContext(m.context_length)} / {formatContext(m.max_completion_tokens)}

@@ -278,6 +278,13 @@ Every component is crisp, tactile, and keyboard-accessible, transitioning color 
 ### Model Status Board & Slide-Over Inspector
 - **Signature Component:** Dense, live-updating telemetry table pairing monospace model IDs, provider badges, capability tags (`Vision`, `Tools`, `Reasoning`, `PDF`), context window sizes (`tabular-nums`), and real-time status pills with live cooldown countdowns. Clicking any row opens a right-anchored slide-over inspector drawer displaying provider readiness, combo membership, ready-to-copy OpenAI/Anthropic/cURL wire snippets (`CodeSnippetPanel`), and an authenticated one-click live ping control.
 
+### Provider & Model Marks
+- **Source:** The official 9Router brand logos (`/providers/*.png|svg`, embedded from the reference `public/` folder), resolved by the gateway (`icon`, `providerIcon` on `/api/public/status`) or by `ProviderIcon.svelte` on dashboard pages.
+- **Sizing:** 14–16px inline beside provider names in tables and chips, 20–22px as row leaders, 36px in the inspector header. Corner radius scales at ~24% of the mark size.
+- **Fallback:** When no mark ships, a two-letter monospace monogram sits on a `panel-subtle` tile with a hairline border, never an emoji or generic glyph.
+- **Combos:** Composite routes use the Violet Combo layers glyph on a `combo-soft` tile instead of any single provider's logo.
+- **Dark mode:** Marks sit on a light `#f2f4f4` chip with 2px padding so black-on-transparent logos stay legible on carbon surfaces.
+
 ## Do's and Don'ts
 
 ### Do:
