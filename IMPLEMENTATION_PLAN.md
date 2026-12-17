@@ -152,3 +152,9 @@ claude/gemini/responses/pipeline/mgmt = parallel porting agents).
 ## M17 — Packaging & docs [lead]
 - [x] `[profile.release]` verified, multi-stage `Dockerfile` + `.dockerignore`
 - [x] `README.md` (architecture, build/run, CLI/env/config reference, parity matrix, cleanup)
+
+## M18 — Strict 1:1 Source-Faithful Frontend & Backend Parity Audit [lead]
+- [x] Port all 26 reference pages (`_reference_9router/src/app/**`) and shared components/modals/i18n/styles 1:1 into SvelteKit 5 (`web/` → `ui/`, 0 `svelte-check` errors)
+- [x] Audit & align all 176 `/api/*` routes (0 missing routes, 0 HTTP method gaps) across CLI tools (27 routes), OAuth (21 static + 33 dynamic providers), Providers/Nodes/Models/Availability, Auth/SSO/Settings/Locale/Shutdown, Usage/Quota/Translator, Aux managers (Tunnel/Headroom/pxpipe/MCP/Serverless deployers)
+- [x] Audit & align core handlers (`chat`, `chat_core`, `sse_to_json`, `embeddings`, `systemone`, `video`, `media`, `models`, `gemini_native`), all specialized provider executors + Bedrock, streaming/Ollama/usage, routing/combos/capacity adapter, 9-filter RTK/Caveman/Ponytail/CustomPromptPairs, and SQLite v2 repos + WAL-safe `backup_db_lite`
+- [x] Full verification gate green (`cargo fmt --all -- --check`, `cargo check --all-targets`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets` 267/267, `cargo build --release`)

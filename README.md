@@ -47,16 +47,21 @@ src/
 │                         capacity_adapter (multimodal routing & context trimming), per-key quotas
 ├── handlers/             chat, chat_core (401/403 refresh, Claude thinking recovery, Antigravity 429 recovery,
 │                         requestDetails observability), bypass, non_stream, sse_to_json, count_tokens,
-│                         models (+info), embeddings, gemini_native, media (images, TTS, multipart STT, web fetch/search, Ollama)
-├── db/                   SQLite v2 schema (byte-compatible with 9router) + v1→v2 upgrade + legacy JSON auto-migration
+│                         models (+info), embeddings, gemini_native, systemone, video (OpenRouter/Vertex Veo),
+│                         media & media_adapters (15 search, 6 fetch, image, TTS/voices, multipart STT, Ollama)
+├── rtk/                  9-filter RTK tool-result compression, Caveman/Ponytail prompts, custom prompt presets
+├── db/                   SQLite v2 schema (byte-compatible with 9router) + v1→v2 upgrade + WAL-safe lite backup + legacy JSON auto-migration
 ├── auth/                 HMAC-SHA256 API keys, machine-id/CLI token, HS256 JWT + bcrypt, login limiter, background_refresh
-└── server/               Axum router, next.config.mjs rewrites, peer-IP hygiene, dashboardGuard,
-                          full /api/* management & OAuth token-import routes, rust-embed SvelteKit UI
+└── server/               Axum router (176/176 reference /api/* routes, 0 method gaps), next.config.mjs rewrites,
+                          peer-IP hygiene, dashboardGuard, api/{auth,sso,settings,keys,combos,providers,providers_ext,
+                          nodes,models_mgmt,availability,usage_live,translator,oauth_engine,oauth_import,mcp,
+                          proxy_deploy,aux_services,cli_tools/*,misc,status}, rust-embed SvelteKit UI
 
-web/                      SvelteKit 2 + Svelte 5 + Tailwind CSS v4 management dashboard
-├── src/lib/              Typed /api/* client, domain types, theme/toast stores, SVG icons
-└── src/routes/           Login + Dashboard (Overview, Providers + OAuth Import + Nodes + Proxy Pools,
-                          Combos, API Keys, Models & Cooldowns, Translator Inspector, Usage, Settings & DB Backup)
+web/                      Strict 1:1 SvelteKit 2 + Svelte 5 + Tailwind CSS v4 port of all 26 reference pages
+├── src/lib/              Shared components, modals, stores, 35-locale i18n, provider icons & domain constants
+└── src/routes/           Landing, Login, Status, Docs & all Dashboard pages (Endpoint, Providers/New/Detail,
+                          Combos, Usage, Quota, CLI Tools, Profile, Proxy Pools, Token Saver, Translator,
+                          Console Log, MITM, PXPIPE, Media Providers)
 ui/                       Static build output (@sveltejs/adapter-static) embedded into the Rust binary
 ```
 
@@ -106,7 +111,9 @@ cargo test --all-targets
 
 # Targeted suites
 cargo test --test golden              # 92 differential JS-vs-Rust translator cases
+cargo test --test assets              # All 218 embedded public assets, MIME types, cache & 404 checks
 cargo test --test compat_existing_db  # Existing JS 9router DATA_DIR, legacy JSON & executor parity
+cargo test --test deep_parity         # Kiro/Cursor/CommandCode, Ollama NDJSON, SSO, TTS, CLI-tools & aux APIs
 cargo test --test integration         # End-to-end gateway, guard, failover, streaming & Responses API
 cargo test --test remaining_parity    # Bedrock SigV4/EventStream, Fusion/Smart combos, SSRF, OAuth import
 ```
@@ -166,9 +173,10 @@ See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#5-complete-environment-variable-refe
 | Drop-In SQLite v2, Legacy JSON Migration & Pricing | **Full Parity** | Byte-compatible SQLite v2, v1→v2 auto-upgrade with pre-schema backups, legacy `db.json` auto-import, `GET/POST /api/settings/database`, live USD cost math (`assets/pricing.json` + overrides). |
 | Proxy Pools, Relays & Outbound Proxy | **Full Parity** | Per-connection proxy, named HTTP/SOCKS5 & Vercel/Cloudflare/Deno/Netlify relay pools (`strictProxy`), dynamic SQLite `outboundProxy*`, `NO_PROXY`. |
 | Security Guard & Observability | **Full Parity** | Socket-derived peer IP, `TRUST_PROXY`, deny-by-default `/api/*`, 5-fail login lockout, remote default-password `403`, per-key allowlists/USD+token quotas, `requestDetails` capture, SSE `/api/usage/stream`. |
-| Web Management Dashboard | **Full Parity (Native SvelteKit)** | SvelteKit 2 + Svelte 5 + Tailwind CSS v4 SPA embedded in binary via `rust-embed` (Overview, Providers + OAuth Import + Nodes + Proxy Pools, Combos, API Keys, Models & Cooldowns, Translator Inspector, Usage, Settings & DB Export/Import). |
-| Static Assets, Provider & Model Icons | **Full Parity** | All 218 reference `public/` files (172 provider/model logos, favicon, PWA icons, backgrounds, i18n literals, `sw.js`) + `favicon.ico` + `/manifest.webmanifest` embedded byte-for-byte; Rust icon resolver (`src/server/icons.rs`) feeds `icon`/`providerIcon` on `/api/public/status`. |
-| Desktop/Optional Sidecars (MITM, Tunnels, Tray, Playwright Web, Cloud Sync, OIDC/SAML) | **Deferred** | Intentionally excluded from the lean single-binary core; all SQLite tables (`mitmAlias`, etc.) remain forward-compatible. |
+| Web Management Dashboard | **Full Parity (1:1 SvelteKit)** | All **26 / 26** reference pages ported 1:1 into SvelteKit 2 + Svelte 5 + Tailwind CSS v4 and embedded via `rust-embed` (Landing, Login, Status, Docs, Endpoint, Providers/New/Detail, Combos, Usage, Quota, CLI Tools, Profile, Proxy Pools, Token Saver, Translator, Console Log, MITM, PXPIPE, Media Providers). |
+| Enterprise SSO, CLI Tools, MCP & Aux APIs | **Full Parity (176/176 routes)** | OIDC (PKCE + JWKS) & SAML 2.0 SSO, all 27 `/api/cli-tools/*` writers/profiles/MITM routes, local MCP stdio→SSE bridge, 4 serverless proxy-pool deployers, Tunnel/Tailscale, Headroom & pxpipe managers, RTK/Caveman/Ponytail prompt modifiers. |
+| Static Assets, Provider & Model Icons | **Full Parity** | All 218 reference `public/` files (172 provider/model logos, favicon, PWA icons, backgrounds, 34 i18n literals, `sw.js`) + `favicon.ico` + `/manifest.webmanifest` embedded byte-for-byte; `src/server/icons.rs` + `ProviderIcon.svelte`. |
+| Environment-Gated External Drivers | **Scoped by Design** | Playwright headless-browser `*-web` automation, `wreq-js` TLS JA3 impersonation, local binary subprocess executors (`devin-cli` ACP, `trae` SOLO), OS tray app, and cloud sync remain outside the standalone Rust binary while keeping SQLite schemas 100% compatible. |
 
 ---
 
