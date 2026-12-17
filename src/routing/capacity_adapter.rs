@@ -283,41 +283,53 @@ pub struct CapacityAdapterConfig {
     pub video_input: ModalityAdapterRule,
 }
 
-fn migrate_model_list(val: Option<&Value>, default_model: &str) -> Vec<String> {
-    match val.and_then(Value::as_array) {
-        Some(arr) => arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                if s == LEGACY_ADAPTER_MODEL {
-                    DEFAULT_ADAPTER_MODEL.to_string()
-                } else {
-                    s.to_string()
-                }
-            })
-            .collect(),
-        None => vec![default_model.to_string()],
+fn upgrade_legacy_model(s: &str) -> String {
+    if s == LEGACY_ADAPTER_MODEL {
+        DEFAULT_ADAPTER_MODEL.to_string()
+    } else {
+        s.to_string()
     }
 }
 
+fn migrate_model_list(val: Option<&Value>) -> Vec<String> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            item.as_str()
+                .or_else(|| item.get("model").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(upgrade_legacy_model)
+        .collect()
+}
+
+/// Normalize one capability entry (`normalizeCapEntry` + `getCapacityAdapterConfig` in `capacityAdapter.js`).
+/// Enabled pools with no models fall back to `[DEFAULT_ADAPTER_MODEL]` so the toggle is never a no-op.
 fn parse_modality_rule(
     raw_field: Option<&Value>,
     top_enabled: Option<bool>,
     top_round_robin: bool,
     default_model: &str,
 ) -> ModalityAdapterRule {
-    if let Some(obj) = raw_field.and_then(Value::as_object) {
+    let mut rule = if let Some(arr) = raw_field.and_then(Value::as_array) {
+        ModalityAdapterRule {
+            enabled: top_enabled.unwrap_or(true),
+            round_robin: top_round_robin,
+            models: migrate_model_list(Some(&Value::Array(arr.clone()))),
+        }
+    } else if let Some(obj) = raw_field.and_then(Value::as_object) {
         let enabled = obj
             .get("enabled")
             .and_then(Value::as_bool)
-            .unwrap_or_else(|| top_enabled.unwrap_or(false));
+            .unwrap_or_else(|| top_enabled.unwrap_or(true));
         let round_robin = obj
             .get("roundRobin")
             .and_then(Value::as_bool)
             .unwrap_or(top_round_robin);
-        let models = migrate_model_list(obj.get("models"), default_model);
+        let models = migrate_model_list(obj.get("models"));
         ModalityAdapterRule {
             enabled,
             round_robin,
@@ -325,11 +337,16 @@ fn parse_modality_rule(
         }
     } else {
         ModalityAdapterRule {
-            enabled: top_enabled.unwrap_or(false),
+            enabled: false,
             round_robin: top_round_robin,
-            models: migrate_model_list(raw_field, default_model),
+            models: Vec::new(),
         }
+    };
+
+    if rule.enabled && rule.models.is_empty() {
+        rule.models.push(default_model.to_string());
     }
+    rule
 }
 
 /// Parse `settings.capacityAdapter` supporting BOTH reference nested per-modality objects
@@ -430,24 +447,14 @@ pub fn augment_models_with_capacity_adapter_detailed(
         };
     }
 
+    // Flatten enabled models across all capability pools in priority order, deduped
+    // (`getCapacityAdapterModels` in `capacityAdapter.js:46-60`).
     let mut candidates: Vec<String> = Vec::new();
-    let mut use_round_robin = cfg.strategy == "round-robin";
-    for cap in &hard {
-        let rule = match *cap {
-            "vision" => &cfg.vision,
-            "pdf" => &cfg.pdf,
-            "audioInput" => &cfg.audio_input,
-            "videoInput" => &cfg.video_input,
-            _ => continue,
-        };
+    for rule in [&cfg.vision, &cfg.pdf, &cfg.audio_input, &cfg.video_input] {
         if !rule.enabled {
             continue;
         }
-        if rule.round_robin {
-            use_round_robin = true;
-        }
         for m in &rule.models {
-            // Only pick adapter candidates that actually satisfy all required hard capabilities
             if hard.iter().all(|c| model_has_capability(m, c))
                 && !candidates.contains(m)
                 && !models.contains(m)
@@ -455,6 +462,26 @@ pub fn augment_models_with_capacity_adapter_detailed(
                 candidates.push(m.clone());
             }
         }
+    }
+    // Strategy from the first required hard capability whose pool is enabled and non-empty
+    // (`getActiveAdapterStrategy` in `capacityAdapter.js:70-78`).
+    let mut use_round_robin = cfg.strategy == "round-robin";
+    for cap in ["vision", "pdf", "audioInput", "videoInput"] {
+        if !hard.contains(&cap) {
+            continue;
+        }
+        let rule = match cap {
+            "vision" => &cfg.vision,
+            "pdf" => &cfg.pdf,
+            "audioInput" => &cfg.audio_input,
+            "videoInput" => &cfg.video_input,
+            _ => continue,
+        };
+        if !rule.enabled || rule.models.is_empty() {
+            continue;
+        }
+        use_round_robin = rule.round_robin || cfg.strategy == "round-robin";
+        break;
     }
     if candidates.is_empty() {
         return CapacityAugmentation {
@@ -484,17 +511,21 @@ pub fn augment_models_with_capacity_adapter(
     (res.models, res.adapter_models)
 }
 
+/// Estimate block length matching `blockLength(content)` in `capacityAdapter.js:109-115`:
+/// text blocks count by characters; non-text blocks (e.g. base64 images) count as 50 chars
+/// so binary media payloads do not blow away conversation history.
 fn value_char_len(v: &Value) -> usize {
     match v {
-        Value::String(s) => s.len(),
-        Value::Array(arr) => arr.iter().map(value_char_len).sum(),
-        Value::Object(map) => {
-            if let Some(t) = map.get("text").and_then(Value::as_str) {
-                t.len()
-            } else {
-                serde_json::to_string(v).map(|s| s.len()).unwrap_or(0)
-            }
-        }
+        Value::String(s) => s.chars().count(),
+        Value::Array(arr) => arr
+            .iter()
+            .map(|b| {
+                b.get("text")
+                    .and_then(Value::as_str)
+                    .map(|t| t.chars().count())
+                    .unwrap_or(50)
+            })
+            .sum(),
         _ => 0,
     }
 }
@@ -518,7 +549,7 @@ pub fn strip_history_for_context(body: Value, context_window: Option<u64>) -> Va
     let Some(items) = body.get(key).and_then(Value::as_array) else {
         return body;
     };
-    if items.len() <= 2 {
+    if items.is_empty() {
         return body;
     }
 
@@ -532,11 +563,17 @@ pub fn strip_history_for_context(body: Value, context_window: Option<u64>) -> Va
             non_system.push(item.clone());
         }
     }
+    if non_system.is_empty() {
+        return body;
+    }
 
-    let tail_len = trailing_user_items(&non_system).len().max(1);
+    let tail_len = trailing_user_items(&non_system).len();
     let split_at = non_system.len().saturating_sub(tail_len);
     let older = &non_system[..split_at];
     let tail = &non_system[split_at..];
+    if older.is_empty() {
+        return body;
+    }
 
     let msg_len = |m: &Value| -> usize {
         m.get("content")
@@ -650,5 +687,37 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["role"], json!("system"));
         assert_eq!(msgs[1]["content"], json!("latest question"));
+    }
+
+    #[test]
+    fn default_settings_fall_back_to_default_adapter_model_and_base64_counts_as_50_chars() {
+        let settings = Settings::default();
+        let mut req = HashSet::new();
+        req.insert("vision".to_string());
+        let (aug, added) = augment_models_with_capacity_adapter(
+            &["deepseek/deepseek-reasoner".into()],
+            &req,
+            &settings,
+        );
+        assert_eq!(added, vec![DEFAULT_ADAPTER_MODEL.to_string()]);
+        assert_eq!(aug[0], DEFAULT_ADAPTER_MODEL);
+
+        // Large base64 image in trailing turn counts as 50 chars, so prior turns stay intact.
+        let huge_b64 = format!("data:image/png;base64,{}", "A".repeat(20_000));
+        let body = json!({
+            "messages": [
+                { "role": "system", "content": "sys" },
+                { "role": "user", "content": "turn 1" },
+                { "role": "assistant", "content": "reply 1" },
+                { "role": "user", "content": [
+                    { "type": "text", "text": "describe" },
+                    { "type": "image_url", "image_url": { "url": huge_b64 } }
+                ]}
+            ]
+        });
+        // 500 tokens * 0.8 * 4 = 1600 chars budget: total counted chars < 100
+        let trimmed = strip_history_for_context(body, Some(500));
+        let msgs = trimmed["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
     }
 }

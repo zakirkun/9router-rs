@@ -1,6 +1,7 @@
 //! Account selection, locking and recovery
 //! (reference: `src/sse/services/auth.js`).
 
+use crate::db::proxy_pools::ProxyPoolFilter;
 use crate::db::{now_iso, Connection, ConnectionFilter, Db, DbError};
 use crate::error::format_retry_after;
 use crate::registry;
@@ -12,9 +13,44 @@ use crate::routing::fallback::{
 use crate::secret::Secret;
 use crate::types::Credentials;
 use crate::util::parse_iso_ms;
+use rand::Rng;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 use tokio::sync::Mutex;
+
+static PROXY_POOL_ROTATE_STATE: LazyLock<std::sync::Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// `pickProxyPoolId(poolIds, strategy, providerId)` (`src/lib/network/connectionProxy.js`).
+fn pick_proxy_pool_id(pool_ids: &[String], strategy: &str, provider_id: &str) -> Option<String> {
+    if pool_ids.is_empty() {
+        return None;
+    }
+    if pool_ids.len() == 1 {
+        return pool_ids.first().cloned();
+    }
+    match strategy {
+        "round-robin" => {
+            let idx = if let Ok(mut guard) = PROXY_POOL_ROTATE_STATE.lock() {
+                let next = guard
+                    .get(provider_id)
+                    .map(|prev| (prev + 1) % pool_ids.len())
+                    .unwrap_or(0);
+                guard.insert(provider_id.to_string(), next);
+                next
+            } else {
+                0
+            };
+            pool_ids.get(idx).cloned()
+        }
+        "random" => {
+            let idx = rand::rng().random_range(0..pool_ids.len());
+            pool_ids.get(idx).cloned()
+        }
+        _ => pool_ids.first().cloned(),
+    }
+}
 
 /// Coordinates round-robin updates so concurrent requests don't race on the same slot.
 #[derive(Debug, Default)]
@@ -54,12 +90,52 @@ impl CredentialSelector {
         let _guard = self.selection_mutex.lock().await;
         let provider_id = registry::resolve_provider_alias(provider);
 
-        // Virtual connection for no-auth free providers.
+        // Virtual connection for no-auth free providers (with optional proxy pool from settings,
+        // matching `src/sse/services/auth.js:80-105`).
         if registry::is_no_auth_provider(&provider_id) {
+            let settings = db.get_settings().await?;
+            let override_cfg = settings.provider_strategy(&provider_id);
+            let strategy = override_cfg
+                .and_then(|o| o.get("rotateStrategy"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("none");
+            let mut picked_id = override_cfg
+                .and_then(|o| o.get("proxyPoolId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if strategy != "none" {
+                let active_pools = db
+                    .get_proxy_pools(ProxyPoolFilter {
+                        is_active: Some(true),
+                        test_status: None,
+                    })
+                    .await
+                    .unwrap_or_default();
+                let pool_ids: Vec<String> = active_pools
+                    .into_iter()
+                    .filter(|p| {
+                        p.get("proxyUrl")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| !u.trim().is_empty())
+                    })
+                    .filter_map(|p| p.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                picked_id = pick_proxy_pool_id(&pool_ids, strategy, &provider_id);
+            }
+            let mut psd = Map::new();
+            psd.insert(
+                "proxyPoolId".into(),
+                json!(picked_id.as_deref().unwrap_or("")),
+            );
+            hydrate_connection_proxy(db, &mut psd).await;
             return Ok(CredentialLookup::Found(Box::new(Credentials {
                 connection_id: Some("noauth".to_string()),
                 connection_name: Some("Public".to_string()),
                 access_token: Some(Secret::new("public")),
+                provider_specific_data: psd,
                 available_account_count: 1,
                 no_auth: true,
                 ..Credentials::default()
@@ -153,7 +229,9 @@ impl CredentialSelector {
             let sticky_limit = settings.sticky_round_robin_limit(&provider_id);
             let mut by_recency = available.clone();
             by_recency.sort_by(|a, b| compare_recency_desc(a, b));
-            let current = by_recency[0];
+            let Some(&current) = by_recency.first() else {
+                return Ok(CredentialLookup::None);
+            };
             let current_count = current.consecutive_use_count();
 
             if current.last_used_at().is_some() && current_count < sticky_limit {
@@ -165,7 +243,9 @@ impl CredentialSelector {
             } else {
                 let mut by_oldest = available;
                 by_oldest.sort_by(|a, b| compare_oldest_first(a, b));
-                let picked = by_oldest[0];
+                let Some(&picked) = by_oldest.first() else {
+                    return Ok(CredentialLookup::None);
+                };
                 let mut patch = Map::new();
                 patch.insert("lastUsedAt".into(), json!(now_iso()));
                 patch.insert("consecutiveUseCount".into(), json!(1));
@@ -173,7 +253,10 @@ impl CredentialSelector {
                 picked
             }
         } else {
-            available[0]
+            let Some(&first) = available.first() else {
+                return Ok(CredentialLookup::None);
+            };
+            first
         };
 
         let mut creds = connection_to_credentials(chosen, available_count);
@@ -182,9 +265,23 @@ impl CredentialSelector {
     }
 }
 
+/// `getAzureDeploymentPool(data)` (`open-sse/providers/azureDeployment.js`):
+/// returns trimmed non-empty strings from `enabledModels` when `deploymentMode === "pool"`
+/// (with backward-compat fallback to legacy `deployments` array if `enabledModels` is absent).
 fn azure_deployment_pool(c: &Connection) -> Vec<String> {
     let psd = c.provider_specific_data();
+    if psd.get("deploymentMode").and_then(Value::as_str) != Some("pool") {
+        return Vec::new();
+    }
     let mut out = Vec::new();
+    if let Some(arr) = psd.get("enabledModels").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(s.to_string());
+            }
+        }
+        return out;
+    }
     if let Some(arr) = psd.get("deployments").and_then(Value::as_array) {
         for item in arr {
             if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -210,44 +307,81 @@ async fn hydrate_connection_proxy(db: &Db, psd: &mut Map<String, Value>) {
         .get("proxyPoolId")
         .and_then(Value::as_str)
         .map(str::trim)
-        .unwrap_or("");
-    if raw_pool_id.is_empty() || raw_pool_id == "__none__" {
-        return;
-    }
-    let Ok(Some(pool)) = db.get_proxy_pool_by_id(raw_pool_id).await else {
-        return;
+        .unwrap_or("")
+        .to_string();
+    let pool_id = if raw_pool_id == "__none__" {
+        String::new()
+    } else {
+        raw_pool_id
     };
-    let strict = pool.get("strictProxy") == Some(&Value::Bool(true));
-    let is_active = pool.get("isActive") == Some(&Value::Bool(true));
-    let proxy_url = pool
-        .get("proxyUrl")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let no_proxy = pool
-        .get("noProxy")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let pool_type = pool.get("type").and_then(Value::as_str).unwrap_or("http");
 
-    if is_active && !proxy_url.is_empty() {
-        if matches!(pool_type, "vercel" | "cloudflare" | "deno" | "netlify") {
-            psd.insert("connectionProxyEnabled".into(), json!(false));
-            psd.insert("connectionProxyUrl".into(), json!(""));
-            psd.insert("connectionNoProxy".into(), json!(no_proxy));
-            psd.insert("vercelRelayUrl".into(), json!(proxy_url));
-            psd.insert("strictProxy".into(), json!(strict));
-        } else {
-            psd.insert("connectionProxyEnabled".into(), json!(true));
-            psd.insert("connectionProxyUrl".into(), json!(proxy_url));
-            psd.insert("connectionNoProxy".into(), json!(no_proxy));
-            psd.insert("strictProxy".into(), json!(strict));
+    let legacy_enabled = psd.get("connectionProxyEnabled") == Some(&Value::Bool(true));
+    let legacy_url = psd
+        .get("connectionProxyUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let legacy_no_proxy = psd
+        .get("connectionNoProxy")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    let mut pool_strict_proxy = false;
+    if !pool_id.is_empty() {
+        if let Ok(Some(pool)) = db.get_proxy_pool_by_id(&pool_id).await {
+            let strict = pool.get("strictProxy") == Some(&Value::Bool(true));
+            pool_strict_proxy = strict;
+            let is_active = pool.get("isActive") == Some(&Value::Bool(true));
+            let proxy_url = pool
+                .get("proxyUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let no_proxy = pool
+                .get("noProxy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let pool_type = pool.get("type").and_then(Value::as_str).unwrap_or("http");
+
+            if is_active && !proxy_url.is_empty() {
+                if matches!(pool_type, "vercel" | "cloudflare" | "deno" | "netlify") {
+                    psd.insert("connectionProxyEnabled".into(), json!(false));
+                    psd.insert("connectionProxyUrl".into(), json!(""));
+                    psd.insert("connectionNoProxy".into(), json!(no_proxy));
+                    psd.insert("connectionProxyPoolId".into(), json!(pool_id));
+                    psd.insert("vercelRelayUrl".into(), json!(proxy_url));
+                    psd.insert("strictProxy".into(), json!(strict));
+                } else {
+                    psd.insert("connectionProxyEnabled".into(), json!(true));
+                    psd.insert("connectionProxyUrl".into(), json!(proxy_url));
+                    psd.insert("connectionNoProxy".into(), json!(no_proxy));
+                    psd.insert("connectionProxyPoolId".into(), json!(pool_id));
+                    psd.insert("vercelRelayUrl".into(), json!(""));
+                    psd.insert("strictProxy".into(), json!(strict));
+                }
+                return;
+            }
         }
-    } else if strict {
-        // Strict pool guarantee: even if inactive/empty, prevent silent direct fallback.
-        psd.insert("strictProxy".into(), json!(true));
     }
+
+    // Legacy proxy fallback or no proxy config (preserving strictProxy guarantee from pool).
+    psd.insert("connectionProxyEnabled".into(), json!(legacy_enabled));
+    psd.insert("connectionProxyUrl".into(), json!(legacy_url));
+    psd.insert("connectionNoProxy".into(), json!(legacy_no_proxy));
+    psd.insert(
+        "connectionProxyPoolId".into(),
+        if pool_id.is_empty() {
+            Value::Null
+        } else {
+            json!(pool_id)
+        },
+    );
+    psd.insert("vercelRelayUrl".into(), json!(""));
+    psd.insert("strictProxy".into(), json!(pool_strict_proxy));
 }
 
 fn priority_of(c: &Connection) -> i64 {

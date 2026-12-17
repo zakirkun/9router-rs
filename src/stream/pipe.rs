@@ -84,21 +84,52 @@ where
         source_format == Format::OpenAiResponses && target_format == Format::OpenAiResponses;
 
     tokio::spawn(async move {
+        const PENDING_COMPLETION_FLUSH_MS: Duration = Duration::from_millis(3_000);
         let mut byte_stream = upstream.bytes_stream();
         let mut es_decoder = unwrap_aws_eventstream
             .then(|| crate::executor::bedrock::EventStreamToSseDecoder::new(target_format));
+        let mut pending_completion_deadline: Option<tokio::time::Instant> = None;
+
         loop {
-            let next = tokio::select! {
+            enum Step {
+                ClientClosed,
+                PendingCompletionFlush,
+                Upstream(
+                    Result<Option<Result<Bytes, reqwest::Error>>, tokio::time::error::Elapsed>,
+                ),
+            }
+
+            let step = tokio::select! {
                 biased;
-                _ = tx.closed() => {
-                    tracing::debug!("client disconnected; aborting upstream stream");
-                    break;
-                }
-                chunk = tokio::time::timeout(stall_timeout, byte_stream.next()) => chunk,
+                _ = tx.closed() => Step::ClientClosed,
+                _ = async {
+                    if let Some(deadline) = pending_completion_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => Step::PendingCompletionFlush,
+                chunk = tokio::time::timeout(stall_timeout, byte_stream.next()) => Step::Upstream(chunk),
             };
 
-            match next {
-                Ok(Some(Ok(bytes))) => {
+            match step {
+                Step::ClientClosed => {
+                    tracing::debug!("client disconnected; aborting upstream stream");
+                    transformer.ensure_finalized();
+                    break;
+                }
+                Step::PendingCompletionFlush => {
+                    pending_completion_deadline = None;
+                    for frame in transformer.flush_pending_completion() {
+                        if tx.send(Ok(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    if tx.is_closed() {
+                        break;
+                    }
+                }
+                Step::Upstream(Ok(Some(Ok(bytes)))) => {
                     let feed = if let Some(ref mut dec) = es_decoder {
                         match dec.push(&bytes) {
                             Ok(sse_bytes) => sse_bytes,
@@ -119,11 +150,20 @@ where
                             }
                         }
                     }
+                    if transformer.has_pending_completion() {
+                        if pending_completion_deadline.is_none() {
+                            pending_completion_deadline =
+                                Some(tokio::time::Instant::now() + PENDING_COMPLETION_FLUSH_MS);
+                        }
+                    } else {
+                        pending_completion_deadline = None;
+                    }
                     if tx.is_closed() {
+                        transformer.ensure_finalized();
                         break;
                     }
                 }
-                Ok(Some(Err(err))) => {
+                Step::Upstream(Ok(Some(Err(err)))) => {
                     tracing::warn!(error = %err, "upstream stream error");
                     let terminal = if is_responses_passthrough {
                         build_aborted_responses_terminal_bytes()
@@ -133,7 +173,7 @@ where
                     let _ = tx.send(Ok(terminal)).await;
                     break;
                 }
-                Ok(None) => {
+                Step::Upstream(Ok(None)) => {
                     if let Some(ref mut dec) = es_decoder {
                         match dec.finish() {
                             Ok(tail) if !tail.is_empty() => {
@@ -156,7 +196,7 @@ where
                     }
                     break;
                 }
-                Err(_) => {
+                Step::Upstream(Err(_)) => {
                     tracing::warn!(
                         timeout_ms = stall_timeout.as_millis() as u64,
                         "upstream stream stall timeout"

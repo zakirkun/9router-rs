@@ -292,7 +292,7 @@ impl Db {
                 next.insert(k.clone(), v.clone());
             }
             if let Some(Value::String(prompt)) = updates.get("customPrompt") {
-                if !updates.contains_key("customPromptConfig") {
+                if !crate::translator::concerns::truthy(updates.get("customPromptConfig")) {
                     let active_name = current.get("customPromptConfig").and_then(|c| c.get("active")).cloned();
                     let mut cfg = current.get("customPromptConfig").cloned().unwrap_or(Value::Null);
                     let mut updated = false;

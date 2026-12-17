@@ -54,6 +54,10 @@ pub fn build_router(state: AppState) -> Router {
             post(media::handle_responses_compact),
         )
         .route(
+            "/v1/v1/responses/compact",
+            post(media::handle_responses_compact),
+        )
+        .route(
             "/api/v1/responses/compact",
             post(media::handle_responses_compact),
         )
@@ -63,6 +67,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tags", get(media::handle_ollama_tags))
         .route("/api/chat", post(chat::handle_chat))
         .route("/v1/api/chat", post(chat::handle_chat))
+        .route("/v1/v1/api/chat", post(chat::handle_chat))
         .route("/api/v1/api/chat", post(chat::handle_chat))
         // Media endpoints (images, TTS, STT, web fetch & search)
         .route(
@@ -70,13 +75,22 @@ pub fn build_router(state: AppState) -> Router {
             post(media::handle_images_generations),
         )
         .route(
+            "/v1/v1/images/generations",
+            post(media::handle_images_generations),
+        )
+        .route(
             "/api/v1/images/generations",
             post(media::handle_images_generations),
         )
         .route("/v1/audio/speech", post(media::handle_audio_speech))
+        .route("/v1/v1/audio/speech", post(media::handle_audio_speech))
         .route("/api/v1/audio/speech", post(media::handle_audio_speech))
         .route(
             "/v1/audio/transcriptions",
+            post(media::handle_audio_transcriptions),
+        )
+        .route(
+            "/v1/v1/audio/transcriptions",
             post(media::handle_audio_transcriptions),
         )
         .route(
@@ -84,16 +98,23 @@ pub fn build_router(state: AppState) -> Router {
             post(media::handle_audio_transcriptions),
         )
         .route("/v1/web/fetch", post(media::handle_web_fetch))
+        .route("/v1/v1/web/fetch", post(media::handle_web_fetch))
         .route("/api/v1/web/fetch", post(media::handle_web_fetch))
         .route("/v1/search", post(media::handle_web_search))
+        .route("/v1/v1/search", post(media::handle_web_search))
         .route("/api/v1/search", post(media::handle_web_search))
         .route("/v1/audio/voices", get(media_adapters::handle_audio_voices))
+        .route(
+            "/v1/v1/audio/voices",
+            get(media_adapters::handle_audio_voices),
+        )
         .route(
             "/api/v1/audio/voices",
             get(media_adapters::handle_audio_voices),
         )
         // System One decision/extraction API
         .route("/v1/systemone", post(systemone::handle_systemone))
+        .route("/v1/v1/systemone", post(systemone::handle_systemone))
         .route("/api/v1/systemone", post(systemone::handle_systemone))
         .route("/systemone", post(systemone::handle_systemone))
         // Video Generation API
@@ -102,13 +123,22 @@ pub fn build_router(state: AppState) -> Router {
             post(video::handle_video_generations),
         )
         .route(
+            "/v1/v1/videos/generations",
+            post(video::handle_video_generations),
+        )
+        .route(
             "/api/v1/videos/generations",
             post(video::handle_video_generations),
         )
         .route("/v1/videos/edits", post(video::handle_video_edits))
+        .route("/v1/v1/videos/edits", post(video::handle_video_edits))
         .route("/api/v1/videos/edits", post(video::handle_video_edits))
         .route(
             "/v1/videos/extensions",
+            post(video::handle_video_extensions),
+        )
+        .route(
+            "/v1/v1/videos/extensions",
             post(video::handle_video_extensions),
         )
         .route(
@@ -116,6 +146,7 @@ pub fn build_router(state: AppState) -> Router {
             post(video::handle_video_extensions),
         )
         .route("/v1/videos/{id}", get(video::handle_video_get))
+        .route("/v1/v1/videos/{id}", get(video::handle_video_get))
         .route("/api/v1/videos/{id}", get(video::handle_video_get))
         // Root /v1 alias (`GET` lists models per reference `api/v1/route.js`; `POST` routes chat)
         .route("/v1", get(models::handle_models).post(chat::handle_chat))
@@ -129,8 +160,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/v1/models", get(models::handle_models))
         .route("/api/v1/models", get(models::handle_models))
         .route("/v1/models/info", get(models::handle_model_info))
+        .route("/v1/v1/models/info", get(models::handle_model_info))
         .route("/api/v1/models/info", get(models::handle_model_info))
         .route("/v1/models/{*model}", get(models::handle_model_by_id))
+        .route("/v1/v1/models/{*model}", get(models::handle_model_by_id))
         .route("/api/v1/models/{*model}", get(models::handle_model_by_id))
         // Embeddings
         .route("/v1/embeddings", post(embeddings::handle_embeddings))
@@ -154,30 +187,30 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/init", get(api::misc::init))
         .route("/api/version", get(api::misc::version))
         .route("/api/public/status", get(api::status::public_status))
-        // Media Provider TTS catalog routes
+        // Media Provider TTS catalog routes (exact reference paths)
         .route(
             "/api/media-providers/tts/voices",
-            get(media_adapters::handle_audio_voices),
+            get(media_adapters::handle_media_tts_voices),
         )
         .route(
-            "/api/media-providers/tts/edge-voices",
-            get(media_adapters::handle_edge_tts_voices),
+            "/api/media-providers/tts/deepgram/voices",
+            get(media_adapters::handle_deepgram_tts_voices),
         )
         .route(
-            "/api/media-providers/tts/elevenlabs-voices",
+            "/api/media-providers/tts/elevenlabs/voices",
             get(media_adapters::handle_elevenlabs_voices),
         )
         .route(
-            "/api/media-providers/tts/elevenlabs-models",
+            "/api/media-providers/tts/elevenlabs/models",
             get(media_adapters::handle_elevenlabs_models),
         )
         .route(
-            "/api/media-providers/tts/local-voices",
-            get(media_adapters::handle_local_tts_voices),
+            "/api/media-providers/tts/inworld/voices",
+            get(media_adapters::handle_inworld_tts_voices),
         )
         .route(
-            "/api/media-providers/tts/providers",
-            get(media_adapters::handle_tts_providers),
+            "/api/media-providers/tts/minimax/voices",
+            get(media_adapters::handle_minimax_tts_voices),
         )
         .route(
             "/api/settings/require-login",
@@ -210,7 +243,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Shutdown & Update
         .route("/api/shutdown", post(api::misc::shutdown))
-        .route("/api/version/shutdown", post(api::misc::shutdown))
+        .route("/api/version/shutdown", post(api::misc::version_shutdown))
         .route(
             "/api/version/update",
             post(api::aux_services::version_update),
@@ -343,10 +376,6 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Static OAuth / token import endpoints + local auto-imports (before dynamic {provider}/{action})
         .route(
-            "/api/oauth/import",
-            post(api::oauth_import::generic_oauth_import),
-        )
-        .route(
             "/api/oauth/codex/import-token",
             post(api::oauth_import::codex_import_token),
         )
@@ -355,12 +384,33 @@ pub fn build_router(state: AppState) -> Router {
             post(api::oauth_import::codex_bulk_import),
         )
         .route(
+            "/api/oauth/commandcode/auto-import",
+            get(api::oauth_import::commandcode_auto_import),
+        )
+        .route(
+            "/api/oauth/cursor/auto-import",
+            get(api::oauth_import::cursor_auto_import),
+        )
+        .route(
+            "/api/oauth/cursor/import",
+            get(api::oauth_import::cursor_import_get).post(api::oauth_import::cursor_import),
+        )
+        .route("/api/oauth/gitlab/pat", post(api::oauth_import::gitlab_pat))
+        .route(
             "/api/oauth/grok-cli/bulk-import",
             post(api::oauth_import::grok_cli_bulk_import),
         )
         .route(
+            "/api/oauth/iflow/cookie",
+            post(api::oauth_import::iflow_cookie),
+        )
+        .route(
             "/api/oauth/kiro/api-key",
             post(api::oauth_import::kiro_api_key),
+        )
+        .route(
+            "/api/oauth/kiro/auto-import",
+            get(api::oauth_import::kiro_auto_import),
         )
         .route(
             "/api/oauth/kiro/import",
@@ -379,18 +429,12 @@ pub fn build_router(state: AppState) -> Router {
             post(api::oauth_import::kiro_social_exchange),
         )
         .route(
-            "/api/oauth/cursor/import",
-            get(api::oauth_import::cursor_import_get).post(api::oauth_import::cursor_import),
-        )
-        .route(
-            "/api/oauth/iflow/cookie",
-            post(api::oauth_import::iflow_cookie),
-        )
-        .route("/api/oauth/gitlab/pat", post(api::oauth_import::gitlab_pat))
-        .route("/api/oauth/zed/import", post(api::oauth_import::zed_import))
-        .route(
             "/api/oauth/xiaomi-mimo/api-key",
             post(api::oauth_import::xiaomi_mimo_api_key),
+        )
+        .route(
+            "/api/oauth/xiaomi-mimo/auto-import",
+            get(api::oauth_import::xiaomi_mimo_auto_import),
         )
         .route(
             "/api/oauth/xiaomi-mimo/login/start",
@@ -401,9 +445,10 @@ pub fn build_router(state: AppState) -> Router {
             get(api::oauth_import::xiaomi_mimo_login_status),
         )
         .route(
-            "/api/oauth/{provider}/auto-import",
-            get(api::oauth_import::local_auto_import),
+            "/api/oauth/zed/auto-import",
+            get(api::oauth_import::zed_auto_import),
         )
+        .route("/api/oauth/zed/import", post(api::oauth_import::zed_import))
         // Dynamic interactive OAuth engine (`authorize`, `exchange`, `device-code`, `poll`, `start-proxy`, ...)
         .route(
             "/api/oauth/{provider}/{action}",
@@ -440,7 +485,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/providers/web-login",
-            post(api::aux_services::providers_web_login),
+            get(api::aux_services::providers_web_login_get)
+                .post(api::aux_services::providers_web_login_post)
+                .delete(api::aux_services::providers_web_login_delete),
         )
         .route(
             "/api/providers/{id}",
@@ -506,10 +553,40 @@ pub fn build_router(state: AppState) -> Router {
             get(api::usage_live::codex_reset_credits_get)
                 .post(api::usage_live::codex_reset_credits_post),
         )
-        // CLI tools settings, profiles, Cowork MCP registry & Antigravity MITM (static before {slug})
+        // CLI tools settings, profiles, Cowork MCP registry & Antigravity MITM (all 27 reference routes)
         .route(
             "/api/cli-tools/all-statuses",
             get(api::cli_tools::all_statuses),
+        )
+        .route(
+            "/api/cli-tools/antigravity-mitm",
+            get(api::cli_tools::antigravity_mitm_get)
+                .post(api::cli_tools::antigravity_mitm_post)
+                .delete(api::cli_tools::antigravity_mitm_delete)
+                .patch(api::cli_tools::antigravity_mitm_patch),
+        )
+        .route(
+            "/api/cli-tools/antigravity-mitm/alias",
+            get(api::cli_tools::antigravity_mitm_alias_get)
+                .put(api::cli_tools::antigravity_mitm_alias_put),
+        )
+        .route(
+            "/api/cli-tools/claude-settings",
+            get(api::cli_tools::claude_settings_get)
+                .post(api::cli_tools::claude_settings_post)
+                .delete(api::cli_tools::claude_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/cline-settings",
+            get(api::cli_tools::cline_settings_get)
+                .post(api::cli_tools::cline_settings_post)
+                .delete(api::cli_tools::cline_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/codewhale-settings",
+            get(api::cli_tools::codewhale_settings_get)
+                .post(api::cli_tools::codewhale_settings_post)
+                .delete(api::cli_tools::codewhale_settings_delete),
         )
         .route(
             "/api/cli-tools/codex-profiles",
@@ -518,8 +595,16 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(api::cli_tools::codex_profiles_delete),
         )
         .route(
-            "/api/cli-tools/hermes-profiles",
-            get(api::cli_tools::hermes_profiles_get),
+            "/api/cli-tools/codex-settings",
+            get(api::cli_tools::codex_settings_get)
+                .post(api::cli_tools::codex_settings_post)
+                .delete(api::cli_tools::codex_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/copilot-settings",
+            get(api::cli_tools::copilot_settings_get)
+                .post(api::cli_tools::copilot_settings_post)
+                .delete(api::cli_tools::copilot_settings_delete),
         )
         .route(
             "/api/cli-tools/cowork-mcp-registry",
@@ -530,23 +615,97 @@ pub fn build_router(state: AppState) -> Router {
             post(api::cli_tools::cowork_mcp_tools),
         )
         .route(
-            "/api/cli-tools/antigravity-mitm",
-            get(api::cli_tools::antigravity_mitm_get)
-                .post(api::cli_tools::antigravity_mitm_post)
-                .delete(api::cli_tools::antigravity_mitm_delete),
+            "/api/cli-tools/cowork-settings",
+            get(api::cli_tools::cowork_settings_get)
+                .post(api::cli_tools::cowork_settings_post)
+                .delete(api::cli_tools::cowork_settings_delete),
         )
         .route(
-            "/api/cli-tools/antigravity-mitm/alias",
-            get(api::cli_tools::antigravity_mitm_alias_get)
-                .put(api::cli_tools::antigravity_mitm_alias_put)
-                .delete(api::cli_tools::antigravity_mitm_alias_delete),
+            "/api/cli-tools/crush-settings",
+            get(api::cli_tools::crush_settings_get)
+                .post(api::cli_tools::crush_settings_post)
+                .delete(api::cli_tools::crush_settings_delete),
         )
         .route(
-            "/api/cli-tools/{slug}",
-            get(api::cli_tools::cli_tool_settings_get)
-                .post(api::cli_tools::cli_tool_settings_post)
-                .patch(api::cli_tools::cli_tool_settings_post)
-                .delete(api::cli_tools::cli_tool_settings_delete),
+            "/api/cli-tools/deepseek-tui-settings",
+            get(api::cli_tools::deepseek_tui_settings_get)
+                .post(api::cli_tools::deepseek_tui_settings_post)
+                .delete(api::cli_tools::deepseek_tui_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/devin-settings",
+            get(api::cli_tools::devin_settings_get),
+        )
+        .route(
+            "/api/cli-tools/droid-settings",
+            get(api::cli_tools::droid_settings_get)
+                .post(api::cli_tools::droid_settings_post)
+                .delete(api::cli_tools::droid_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/forge-settings",
+            get(api::cli_tools::forge_settings_get)
+                .post(api::cli_tools::forge_settings_post)
+                .delete(api::cli_tools::forge_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/grok-build-settings",
+            get(api::cli_tools::grok_build_settings_get)
+                .post(api::cli_tools::grok_build_settings_post)
+                .delete(api::cli_tools::grok_build_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/hermes-profiles",
+            get(api::cli_tools::hermes_profiles_get),
+        )
+        .route(
+            "/api/cli-tools/hermes-settings",
+            get(api::cli_tools::hermes_settings_get)
+                .post(api::cli_tools::hermes_settings_post)
+                .delete(api::cli_tools::hermes_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/jcode-settings",
+            get(api::cli_tools::jcode_settings_get)
+                .post(api::cli_tools::jcode_settings_post)
+                .delete(api::cli_tools::jcode_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/kilo-settings",
+            get(api::cli_tools::kilo_settings_get)
+                .post(api::cli_tools::kilo_settings_post)
+                .delete(api::cli_tools::kilo_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/omp-settings",
+            get(api::cli_tools::omp_settings_get)
+                .post(api::cli_tools::omp_settings_post)
+                .delete(api::cli_tools::omp_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/openclaw-settings",
+            get(api::cli_tools::openclaw_settings_get)
+                .post(api::cli_tools::openclaw_settings_post)
+                .delete(api::cli_tools::openclaw_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/opencode-settings",
+            get(api::cli_tools::opencode_settings_get)
+                .post(api::cli_tools::opencode_settings_post)
+                .patch(api::cli_tools::opencode_settings_patch)
+                .delete(api::cli_tools::opencode_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/pi-settings",
+            get(api::cli_tools::pi_settings_get)
+                .post(api::cli_tools::pi_settings_post)
+                .delete(api::cli_tools::pi_settings_delete),
+        )
+        .route(
+            "/api/cli-tools/smelt-settings",
+            get(api::cli_tools::smelt_settings_get)
+                .post(api::cli_tools::smelt_settings_post)
+                .delete(api::cli_tools::smelt_settings_delete),
         )
         // Local-only MCP stdio-to-SSE bridge
         .route("/api/mcp/{plugin}/sse", get(api::mcp::mcp_sse))
@@ -590,7 +749,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/headroom/extras",
-            get(api::aux_services::headroom_extras).post(api::aux_services::headroom_extras),
+            get(api::aux_services::headroom_extras_get)
+                .post(api::aux_services::headroom_extras_post)
+                .delete(api::aux_services::headroom_extras_delete),
         )
         .route(
             "/api/headroom/proxy/{*path}",
@@ -598,12 +759,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         // pxpipe manager
         .route("/api/pxpipe/status", get(api::aux_services::pxpipe_status))
-        .route("/api/pxpipe/health", get(api::aux_services::pxpipe_health))
+        .route(
+            "/api/pxpipe/health",
+            get(api::aux_services::pxpipe_health).post(api::aux_services::pxpipe_health),
+        )
         .route("/api/pxpipe/stats", get(api::aux_services::pxpipe_stats))
         .route("/api/pxpipe/logs", get(api::aux_services::pxpipe_logs))
         .route(
             "/api/pxpipe/install",
-            post(api::aux_services::pxpipe_action),
+            post(api::aux_services::pxpipe_install),
         )
         .route("/api/pxpipe/start", post(api::aux_services::pxpipe_action))
         .route("/api/pxpipe/stop", post(api::aux_services::pxpipe_action))

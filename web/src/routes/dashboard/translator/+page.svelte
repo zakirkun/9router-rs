@@ -1,221 +1,322 @@
-<script lang="ts">
-  import { api } from '$lib/api';
-  import Icon from '$lib/components/Icon.svelte';
-  import { toasts } from '$lib/stores/toast.svelte';
+<script>
+  import { Card, Button } from "$lib/shared/components";
+  import { useCopyToClipboard } from "$lib/shared/hooks/useCopyToClipboard.svelte.js";
+  import { useTheme } from "$lib/shared/hooks/useTheme.svelte.js";
+  import MonacoEditor from "./MonacoEditor.svelte";
 
-  const PRESETS: Record<string, { label: string; payload: Record<string, unknown> }> = {
-    claude: {
-      label: 'Claude Messages → OpenAI',
-      payload: {
-        model: 'openai/gpt-4o',
-        max_tokens: 256,
-        stream: true,
-        system: 'Be concise.',
-        messages: [{ role: 'user', content: 'Explain zero-copy streaming in Rust.' }]
-      }
-    },
-    openai: {
-      label: 'OpenAI Chat → Anthropic',
-      payload: {
-        model: 'claude/claude-sonnet-4-5-20250929',
-        stream: true,
-        messages: [
-          { role: 'system', content: 'Respond in JSON.' },
-          { role: 'user', content: 'List three systems languages.' }
-        ]
-      }
-    },
-    responses: {
-      label: 'OpenAI Responses → Gemini',
-      payload: {
-        model: 'gemini/gemini-2.5-pro',
-        input: 'Summarize HTTP/2 multiplexing in two sentences.',
-        stream: false
-      }
-    },
-    gemini: {
-      label: 'Gemini Native → OpenAI',
-      payload: {
-        model: 'openai/gpt-4o-mini',
-        contents: [{ role: 'user', parts: [{ text: 'Hello from Gemini format.' }] }]
-      }
-    }
+  const STEPS = [
+    { id: 1, label: "Client Request", file: "1_req_client.json", lang: "json", desc: "Raw request from client" },
+    { id: 2, label: "Source Body", file: "2_req_source.json", lang: "json", desc: "After initial conversion" },
+    { id: 3, label: "OpenAI Intermediate", file: "3_req_openai.json", lang: "json", desc: "source → openai" },
+    { id: 4, label: "Target Request", file: "4_req_target.json", lang: "json", desc: "openai → target + URL + headers" },
+    { id: 5, label: "Provider Response", file: "5_res_provider.txt", lang: "text", desc: "Raw SSE from provider" },
+    { id: 6, label: "OpenAI Response", file: "6_res_openai.txt", lang: "text", desc: "target → openai (response)" },
+    { id: 7, label: "Client Response", file: "7_res_client.txt", lang: "text", desc: "Final response to client" },
+  ];
+
+  const EDITOR_OPTIONS = {
+    minimap: { enabled: false },
+    fontSize: 12,
+    lineNumbers: "on",
+    scrollBeyondLastLine: false,
+    wordWrap: "on",
+    automaticLayout: true,
   };
 
-  let step = $state<1 | 2 | 3>(3);
-  let inputJson = $state(JSON.stringify(PRESETS.claude.payload, null, 2));
-  let result = $state<Record<string, unknown> | null>(null);
-  let error = $state('');
-  let running = $state(false);
+  const BADGE_COLORS = {
+    blue: "bg-blue-500/10 text-blue-500",
+    orange: "bg-orange-500/10 text-orange-500",
+    green: "bg-green-500/10 text-green-600 dark:text-green-400",
+    purple: "bg-purple-500/10 text-purple-500",
+  };
 
-  function loadPreset(key: string) {
-    const preset = PRESETS[key];
-    if (!preset) return;
-    inputJson = JSON.stringify(preset.payload, null, 2);
-    error = '';
+  const theme = useTheme();
+  const clip = useCopyToClipboard();
+
+  let contents = $state({});
+  let expanded = $state({ 1: true });
+  let loading = $state({});
+  let meta = $state(null);
+
+  function setLoad(key, val) {
+    loading = { ...loading, [key]: val };
+  }
+  function setContent(id, val) {
+    contents = { ...contents, [id]: val };
+  }
+  function toggle(id) {
+    expanded = { ...expanded, [id]: !expanded[id] };
   }
 
-  function formatInput() {
+  function openNext(nextId) {
+    const next = {};
+    STEPS.forEach((s) => {
+      next[s.id] = false;
+    });
+    next[nextId] = true;
+    expanded = next;
+  }
+
+  async function handleLoad(stepId) {
+    const step = STEPS.find((s) => s.id === stepId);
+    setLoad(`load-${stepId}`, true);
     try {
-      const parsed = JSON.parse(inputJson);
-      inputJson = JSON.stringify(parsed, null, 2);
-      error = '';
-    } catch (err) {
-      error = err instanceof Error ? err.message : 'Invalid JSON';
+      const res = await fetch(`/api/translator/load?file=${step.file}`);
+      const data = await res.json();
+      if (data.success) {
+        setContent(stepId, data.content);
+        if (stepId === 1) await detectMeta(data.content);
+      } else {
+        alert(data.error || "File not found");
+      }
+    } catch (e) {
+      alert(e.message);
+    }
+    setLoad(`load-${stepId}`, false);
+  }
+
+  async function detectMeta(rawContent) {
+    try {
+      const body = typeof rawContent === "string" ? JSON.parse(rawContent) : rawContent;
+      const res = await fetch("/api/translator/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ step: 1, body }),
+      });
+      const data = await res.json();
+      if (data.success) meta = data.result;
+    } catch {
+      /* ignore */
     }
   }
 
-  async function runTranslate() {
-    error = '';
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(inputJson) as Record<string, unknown>;
-    } catch (err) {
-      error = `Invalid JSON input: ${err instanceof Error ? err.message : 'parse error'}`;
-      return;
-    }
+  function save(file, content) {
+    return fetch("/api/translator/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file, content }),
+    }).catch(() => {});
+  }
 
-    running = true;
+  async function handleToOpenAI() {
+    setLoad("toOpenAI", true);
     try {
-      result = await api.translateStep(step, parsed);
-    } catch (err) {
-      error = err instanceof Error ? err.message : 'Translation failed';
-      result = null;
+      const raw = contents[1];
+      const body = JSON.parse(raw);
+      save("1_req_client.json", raw);
+      save(
+        "2_req_source.json",
+        JSON.stringify({ timestamp: new Date().toISOString(), headers: {}, body: body.body || body }, null, 2)
+      );
+
+      const res = await fetch("/api/translator/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ step: 2, body }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        alert(data.error);
+        return;
+      }
+      const str = JSON.stringify(data.result.body, null, 2);
+      setContent(3, str);
+      openNext(3);
+    } catch (e) {
+      alert(e.message);
     } finally {
-      running = false;
+      setLoad("toOpenAI", false);
     }
   }
 
-  async function copyResult() {
-    if (!result) return;
-    await navigator.clipboard.writeText(JSON.stringify(result, null, 2));
-    toasts.success('Copied translated output');
+  async function handleToTarget() {
+    setLoad("toTarget", true);
+    try {
+      const raw = contents[3];
+      const openaiBody = JSON.parse(raw);
+      save("3_req_openai.json", raw);
+
+      const res = await fetch("/api/translator/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ step: 3, body: { ...openaiBody, provider: meta?.provider, model: meta?.model } }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        alert(data.error);
+        return;
+      }
+      const step4Content = { ...data.result, provider: meta?.provider, model: meta?.model };
+      setContent(4, JSON.stringify(step4Content, null, 2));
+      openNext(4);
+    } catch (e) {
+      alert(e.message);
+    } finally {
+      setLoad("toTarget", false);
+    }
+  }
+
+  async function handleSend() {
+    setLoad("send", true);
+    try {
+      const raw = contents[4];
+      const step4 = JSON.parse(raw);
+      save("4_req_target.json", raw);
+
+      const provider = step4.provider || meta?.provider;
+      const model = step4.model || meta?.model;
+
+      if (!provider || !model) {
+        alert("Missing provider or model. Please run step 1 first to detect them.");
+        return;
+      }
+
+      const res = await fetch("/api/translator/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider, model, body: step4.body || step4 }),
+      });
+
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: res.statusText }));
+        alert(err.error || "Send failed");
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let full = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        full += decoder.decode(value, { stream: true });
+      }
+
+      setContent(5, full);
+      openNext(5);
+
+      await fetch("/api/translator/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file: "5_res_provider.txt", content: full }),
+      });
+    } catch (e) {
+      alert(e.message);
+    } finally {
+      setLoad("send", false);
+    }
+  }
+
+  async function handleCopy(id) {
+    if (!contents[id]) return;
+    clip.copy(contents[id], `translator-step-${id}`);
+  }
+
+  function handleFormat(id) {
+    try {
+      const obj = JSON.parse(contents[id]);
+      setContent(id, JSON.stringify(obj, null, 2));
+    } catch {
+      /* not JSON, skip */
+    }
   }
 </script>
 
-<svelte:head>
-  <title>Translator Inspector · 9Router</title>
-</svelte:head>
+{#snippet metaBadge(label, value, color)}
+  <span class={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-mono ${BADGE_COLORS[color]}`}>
+    <span class="text-text-muted/70 font-sans text-[10px]">{label}:</span>{value}
+  </span>
+{/snippet}
 
-<div class="space-y-5">
-  <div class="flex flex-wrap items-end justify-between gap-3">
+{#snippet stepAction(stepId)}
+  {#if stepId === 1}
+    <Button size="sm" icon="arrow_forward" loading={loading["toOpenAI"]} onClick={handleToOpenAI}>→ OpenAI</Button>
+  {:else if stepId === 3}
+    <Button size="sm" icon="arrow_forward" loading={loading["toTarget"]} onClick={handleToTarget}>→ Target</Button>
+  {:else if stepId === 4}
+    <Button size="sm" icon="send" loading={loading["send"]} onClick={handleSend}>Send</Button>
+  {/if}
+{/snippet}
+
+<div class="p-8 space-y-3">
+  <!-- Header -->
+  <div class="flex items-center justify-between mb-2">
     <div>
-      <h1 class="text-xl font-semibold tracking-tight text-ink">Live Protocol Translator</h1>
-      <p class="mt-0.5 text-sm text-ink-secondary">
-        Inspect every hop of the Rust wire translation pipeline without sending upstream traffic.
-      </p>
+      <h1 class="text-2xl font-bold text-text-main">Translator Debug</h1>
+      <p class="text-sm text-text-muted mt-1">Replay request flow — matches log files</p>
     </div>
-
-    <div class="flex flex-wrap items-center gap-1.5">
-      {#each Object.entries(PRESETS) as [key, p]}
-        <button type="button" class="btn btn-secondary btn-sm" onclick={() => loadPreset(key)}>
-          {p.label}
-        </button>
-      {/each}
-    </div>
+    {#if meta}
+      <div class="flex items-center gap-2 flex-wrap justify-end">
+        {@render metaBadge("src", meta.sourceFormat, "blue")}
+        <span class="material-symbols-outlined text-text-muted text-[14px]">arrow_forward</span>
+        {@render metaBadge("dst", meta.targetFormat, "orange")}
+        {@render metaBadge("provider", meta.provider, "green")}
+        {@render metaBadge("model", meta.model, "purple")}
+      </div>
+    {/if}
   </div>
 
-  <!-- 3-step pipeline selector -->
-  <section class="sheet grid divide-y divide-border sm:grid-cols-3 sm:divide-x sm:divide-y-0">
-    {#each [
-      { id: 1, title: 'Step 1 · Client → OpenAI', desc: 'Normalize incoming protocol into canonical OpenAI IR' },
-      { id: 2, title: 'Step 2 · OpenAI → Target', desc: 'Translate canonical IR into target provider body' },
-      { id: 3, title: 'Step 3 · Full Target + URL', desc: 'Include resolved upstream URL & redacted headers' }
-    ] as s}
-      <button
-        type="button"
-        class="px-4 py-3 text-left transition-colors"
-        class:bg-accent-soft={step === s.id}
-        class:hover:bg-panel-subtle={step !== s.id}
-        onclick={() => (step = s.id as 1 | 2 | 3)}
-      >
-        <div
-          class="text-xs font-semibold"
-          class:text-accent={step === s.id}
-          class:text-ink={step !== s.id}
-        >
-          {s.title}
-        </div>
-        <div class="mt-0.5 text-[11px] text-subtle">{s.desc}</div>
-      </button>
-    {/each}
-  </section>
-
-  <!-- Split Workbench -->
-  <div class="grid gap-5 lg:grid-cols-2">
-    <section class="sheet flex flex-col overflow-hidden">
-      <div class="flex items-center justify-between border-b border-border bg-rail/60 px-4 py-2.5">
-        <span class="text-xs font-semibold text-ink">Client Request Payload (JSON)</span>
-        <div class="flex items-center gap-2">
-          <button type="button" class="btn btn-ghost btn-sm h-7 text-xs" onclick={formatInput}>
-            Format
-          </button>
+  {#each STEPS as step (step.id)}
+    {@const isExpanded = !!expanded[step.id]}
+    {@const content = contents[step.id] || ""}
+    <Card>
+      <div class="p-4 space-y-3">
+        <!-- Step header -->
+        <div class="flex items-center justify-between">
           <button
             type="button"
-            data-action="run-translate"
-            class="btn btn-primary btn-sm h-7"
-            disabled={running}
-            onclick={runTranslate}
+            aria-expanded={isExpanded}
+            onclick={() => toggle(step.id)}
+            class="flex items-center gap-2 flex-1 text-left group"
           >
-            <Icon name="zap" size={12} />
-            <span>{running ? 'Translating…' : 'Translate'}</span>
+            <span class="material-symbols-outlined text-[20px] text-text-muted group-hover:text-primary transition-colors">
+              {isExpanded ? "expand_more" : "chevron_right"}
+            </span>
+            <span class="text-xs font-mono text-text-muted w-4">{step.id}</span>
+            <h3 class="text-sm font-semibold text-text-main">{step.label}</h3>
+            <span class="text-xs text-text-muted font-mono">{step.file}</span>
+            {#if content}
+              <span class="text-xs text-green-600 dark:text-green-400">({content.length} chars)</span>
+            {/if}
           </button>
+          {#if !isExpanded}
+            <div class="flex gap-1 shrink-0">
+              <Button
+                size="sm"
+                variant="ghost"
+                icon="folder_open"
+                aria-label={`Load ${step.label}`}
+                loading={loading[`load-${step.id}`]}
+                onClick={() => handleLoad(step.id)}
+              />
+              {@render stepAction(step.id)}
+            </div>
+          {/if}
         </div>
-      </div>
 
-      <textarea
-        bind:value={inputJson}
-        rows="18"
-        spellcheck="false"
-        class="flex-1 resize-y bg-panel p-4 font-mono text-xs leading-relaxed text-ink focus:outline-none"
-      ></textarea>
-    </section>
-
-    <section class="sheet flex flex-col overflow-hidden">
-      <div class="flex items-center justify-between border-b border-border bg-rail/60 px-4 py-2.5">
-        <span class="text-xs font-semibold text-ink">Translated Output</span>
-        {#if result}
-          <button type="button" class="btn btn-secondary btn-sm h-7" onclick={copyResult}>
-            <Icon name="copy" size={12} />
-            <span>Copy JSON</span>
-          </button>
+        <!-- Expanded content -->
+        {#if isExpanded}
+          <div class="border border-border rounded-lg overflow-hidden">
+            <MonacoEditor
+              height="400px"
+              defaultLanguage={step.lang === "text" ? "plaintext" : "json"}
+              value={content}
+              onChange={(v) => {
+                setContent(step.id, v || "");
+                if (step.id === 1) detectMeta(v || "");
+              }}
+              theme={theme.isDark ? "vs-dark" : "vs"}
+              options={EDITOR_OPTIONS}
+            />
+          </div>
+          <div class="flex gap-2 flex-wrap">
+            <Button size="sm" variant="outline" icon="folder_open" loading={loading[`load-${step.id}`]} onClick={() => handleLoad(step.id)}>Load</Button>
+            <Button size="sm" variant="outline" icon="data_object" onClick={() => handleFormat(step.id)}>Format</Button>
+            <Button size="sm" variant="outline" icon="content_copy" onClick={() => handleCopy(step.id)}>Copy</Button>
+            {@render stepAction(step.id)}
+          </div>
         {/if}
       </div>
-
-      {#if error}
-        <div class="p-4">
-          <div class="rounded-lg border border-danger/35 bg-danger-soft px-3.5 py-2.5 text-xs text-danger">
-            {error}
-          </div>
-        </div>
-      {:else if !result}
-        <div class="flex flex-1 flex-col items-center justify-center p-8 text-center">
-          <Icon name="code" size={24} class="text-subtle" />
-          <p class="mt-2 text-sm font-medium text-ink-secondary">Ready to inspect</p>
-          <p class="mt-1 max-w-xs text-xs text-subtle">
-            Pick a preset or paste any OpenAI, Claude, Responses, or Gemini payload and click
-            <strong class="text-ink">Translate</strong>.
-          </p>
-        </div>
-      {:else}
-        <div class="flex flex-wrap items-center gap-2 border-b border-border bg-panel-subtle/60 px-4 py-2 text-xs">
-          {#if result.sourceFormat}
-            <span class="pill pill-neutral font-mono">src: {result.sourceFormat}</span>
-          {/if}
-          {#if result.targetFormat}
-            <span class="pill pill-accent font-mono">dst: {result.targetFormat}</span>
-          {/if}
-          {#if result.provider}
-            <span class="pill pill-operational font-mono">{result.provider}</span>
-          {/if}
-          {#if result.url}
-            <code class="truncate font-mono text-[11px] text-subtle">{result.url}</code>
-          {/if}
-        </div>
-        <pre
-          class="max-h-[460px] flex-1 overflow-auto p-4 font-mono text-xs leading-relaxed text-ink"
-        ><code>{JSON.stringify(result, null, 2)}</code></pre>
-      {/if}
-    </section>
-  </div>
+    </Card>
+  {/each}
 </div>

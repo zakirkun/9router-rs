@@ -16,6 +16,7 @@ const ALLOWED_PROXY_SCHEMES: &[&str] = &["http", "https", "socks5", "socks4", "s
 #[derive(Debug, Clone)]
 pub struct HttpClients {
     direct: Client,
+    direct_no_redirect: Client,
     env_proxy_client: Option<Client>,
     keepalive: Duration,
     outbound_http_proxy: Option<String>,
@@ -31,10 +32,13 @@ pub struct HttpClients {
 impl HttpClients {
     /// Build the default direct client + env-configured proxy client.
     pub fn from_config(cfg: &RuntimeConfig) -> Result<Self, reqwest::Error> {
-        let direct = build_client(cfg.fetch_keepalive_timeout, None, false)?;
+        let direct = build_client(cfg.fetch_keepalive_timeout, None, false, false, true)?;
+        let direct_no_redirect =
+            build_client(cfg.fetch_keepalive_timeout, None, false, false, false)?;
         let env_proxy_client = build_env_proxy_client(cfg).ok().flatten();
         Ok(Self {
             direct,
+            direct_no_redirect,
             env_proxy_client,
             keepalive: cfg.fetch_keepalive_timeout,
             outbound_http_proxy: cfg.outbound_http_proxy.clone(),
@@ -101,6 +105,36 @@ impl HttpClients {
         target_url: &str,
         creds: Option<&Credentials>,
     ) -> Result<Client, String> {
+        self.client_for_with_options(target_url, creds, false, true)
+    }
+
+    /// Pick a fresh-socket `reqwest::Client` (no pooled keep-alive reuse) for retries
+    /// after stale-connection 502s or transport resets (`forceFreshSocket` in `proxyFetch.js`).
+    pub fn fresh_client_for(
+        &self,
+        target_url: &str,
+        creds: Option<&Credentials>,
+    ) -> Result<Client, String> {
+        self.client_for_with_options(target_url, creds, true, true)
+    }
+
+    /// Pick a `reqwest::Client` that refuses HTTP redirects (`redirect: "error"` in `bedrock.js`),
+    /// preventing AWS SigV4 signed requests from replaying `x-amz-security-token` elsewhere.
+    pub fn no_redirect_client_for(
+        &self,
+        target_url: &str,
+        creds: Option<&Credentials>,
+    ) -> Result<Client, String> {
+        self.client_for_with_options(target_url, creds, false, false)
+    }
+
+    fn client_for_with_options(
+        &self,
+        target_url: &str,
+        creds: Option<&Credentials>,
+        fresh_socket: bool,
+        follow_redirects: bool,
+    ) -> Result<Client, String> {
         // 1. Per-connection explicit proxy (providerSpecificData)
         if let Some(c) = creds {
             let enabled = c
@@ -113,26 +147,44 @@ impl HttpClients {
                 .get("strictProxy")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if enabled {
-                let raw_url = c.psd_str("connectionProxyUrl").unwrap_or("").trim();
-                let no_proxy = c.psd_str("connectionNoProxy").unwrap_or("").trim();
-                if !raw_url.is_empty() && !should_bypass_no_proxy(target_url, no_proxy) {
-                    let normalized = normalize_proxy_url(raw_url);
-                    return self.cached_proxy_client(&normalized).map_err(|e| {
-                        if strict {
-                            format!(
-                                "[ProxyFetch] Proxy required but failed (strictProxy=true): {e}"
-                            )
-                        } else {
-                            e.to_string()
-                        }
-                    });
-                } else if strict && raw_url.is_empty() {
-                    return Err(
-                        "[ProxyFetch] Proxy required but none resolved (strictProxy=true)".into(),
-                    );
-                }
-            } else if strict {
+            let has_relay = c
+                .psd_str("vercelRelayUrl")
+                .is_some_and(|u| !u.trim().is_empty());
+            let raw_url = c.psd_str("connectionProxyUrl").unwrap_or("").trim();
+            let no_proxy = c.psd_str("connectionNoProxy").unwrap_or("").trim();
+            let bypassed = !no_proxy.is_empty() && should_bypass_no_proxy(target_url, no_proxy);
+            let proxy_intended = enabled
+                || !raw_url.is_empty()
+                || c.psd_str("proxyPoolId")
+                    .is_some_and(|s| !s.trim().is_empty())
+                || c.psd_str("connectionProxyPoolId")
+                    .is_some_and(|s| !s.trim().is_empty());
+
+            if enabled && !raw_url.is_empty() && !bypassed {
+                let normalized = normalize_proxy_url(raw_url);
+                let client_res = if fresh_socket || !follow_redirects {
+                    build_client(
+                        self.keepalive,
+                        Some(&normalized),
+                        false,
+                        fresh_socket,
+                        follow_redirects,
+                    )
+                } else {
+                    self.cached_proxy_client(&normalized)
+                };
+                return client_res.map_err(|e| {
+                    if strict {
+                        format!("[ProxyFetch] Proxy required but failed (strictProxy=true): {e}")
+                    } else {
+                        e.to_string()
+                    }
+                });
+            }
+
+            // Strict mode means "never leave over the direct IP" when a proxy was intended
+            // and neither resolved nor routed via an HTTP relay pool (proxyFetch.js L579-585).
+            if strict && proxy_intended && !has_relay && !bypassed {
                 return Err(
                     "[ProxyFetch] Proxy required but none resolved (strictProxy=true)".into(),
                 );
@@ -143,7 +195,19 @@ impl HttpClients {
         let settings_pair = self.settings_proxy.read().ok().and_then(|g| g.clone());
         if let Some((proxy_url, no_proxy)) = settings_pair {
             if !should_bypass_no_proxy(target_url, &no_proxy) {
-                if let Ok(c) = self.cached_proxy_client(&normalize_proxy_url(&proxy_url)) {
+                let normalized = normalize_proxy_url(&proxy_url);
+                let client_res = if fresh_socket || !follow_redirects {
+                    build_client(
+                        self.keepalive,
+                        Some(&normalized),
+                        false,
+                        fresh_socket,
+                        follow_redirects,
+                    )
+                } else {
+                    self.cached_proxy_client(&normalized)
+                };
+                if let Ok(c) = client_res {
                     return Ok(c);
                 }
             }
@@ -151,14 +215,31 @@ impl HttpClients {
 
         // 3. Environment outbound proxy (respecting NO_PROXY)
         if let Some(env_url) = self.env_proxy_url(target_url) {
-            if let Some(c) = &self.env_proxy_client {
-                return Ok(c.clone());
-            }
-            if let Ok(c) = self.cached_proxy_client(&normalize_proxy_url(&env_url)) {
+            if !fresh_socket && follow_redirects {
+                if let Some(c) = &self.env_proxy_client {
+                    return Ok(c.clone());
+                }
+                if let Ok(c) = self.cached_proxy_client(&normalize_proxy_url(&env_url)) {
+                    return Ok(c);
+                }
+            } else if let Ok(c) = build_client(
+                self.keepalive,
+                Some(&normalize_proxy_url(&env_url)),
+                false,
+                fresh_socket,
+                follow_redirects,
+            ) {
                 return Ok(c);
             }
         }
 
+        if fresh_socket {
+            return build_client(self.keepalive, None, false, true, follow_redirects)
+                .map_err(|e| e.to_string());
+        }
+        if !follow_redirects {
+            return Ok(self.direct_no_redirect.clone());
+        }
         Ok(self.direct.clone())
     }
 
@@ -194,7 +275,7 @@ impl HttpClients {
                 return Ok(client.clone());
             }
         }
-        let client = build_client(self.keepalive, Some(proxy_url), false)?;
+        let client = build_client(self.keepalive, Some(proxy_url), false, false, true)?;
         if let Ok(mut cache) = self.proxy_cache.lock() {
             if cache.len() >= MAX_CACHED_PROXY_CLIENTS {
                 if let Some(first_key) = cache.keys().next().cloned() {
@@ -229,10 +310,18 @@ fn build_client(
     keepalive: Duration,
     proxy_url: Option<&str>,
     no_env_proxy: bool,
+    fresh_socket: bool,
+    follow_redirects: bool,
 ) -> Result<Client, reqwest::Error> {
-    let mut builder = Client::builder()
-        .pool_idle_timeout(keepalive)
-        .tcp_keepalive(Some(Duration::from_secs(30)));
+    let mut builder = Client::builder().tcp_keepalive(Some(Duration::from_secs(30)));
+    if fresh_socket {
+        builder = builder.pool_max_idle_per_host(0);
+    } else {
+        builder = builder.pool_idle_timeout(keepalive);
+    }
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
     if let Some(p) = proxy_url {
         builder = builder.proxy(Proxy::all(p)?);
     } else if !no_env_proxy {
@@ -323,5 +412,54 @@ mod tests {
             "example.com"
         ));
         assert!(should_bypass_no_proxy("https://any.com/a", "*"));
+    }
+
+    #[test]
+    fn strict_proxy_allows_relay_pool_and_blocks_unresolved_pool() {
+        let cfg = RuntimeConfig::for_test(std::env::temp_dir());
+        let clients = HttpClients::from_config(&cfg).unwrap();
+
+        // Relay pool with strictProxy=true and connectionProxyEnabled=false must NOT fail
+        let mut relay_creds = Credentials::default();
+        relay_creds
+            .provider_specific_data
+            .insert("strictProxy".into(), serde_json::json!(true));
+        relay_creds
+            .provider_specific_data
+            .insert("connectionProxyEnabled".into(), serde_json::json!(false));
+        relay_creds.provider_specific_data.insert(
+            "vercelRelayUrl".into(),
+            serde_json::json!("https://relay.example.com/api"),
+        );
+        assert!(clients
+            .client_for("https://relay.example.com/api", Some(&relay_creds))
+            .is_ok());
+
+        // Strict proxy with intended pool and no resolved proxy MUST fail
+        let mut strict_empty = Credentials::default();
+        strict_empty
+            .provider_specific_data
+            .insert("strictProxy".into(), serde_json::json!(true));
+        strict_empty
+            .provider_specific_data
+            .insert("proxyPoolId".into(), serde_json::json!("pool-1"));
+        assert!(clients
+            .client_for(
+                "https://api.openai.com/v1/chat/completions",
+                Some(&strict_empty)
+            )
+            .is_err());
+
+        // strictProxy=true with NO proxy intended (e.g. Qoder replay guard) passes
+        let mut no_intent = Credentials::default();
+        no_intent
+            .provider_specific_data
+            .insert("strictProxy".into(), serde_json::json!(true));
+        assert!(clients
+            .client_for(
+                "https://api.openai.com/v1/chat/completions",
+                Some(&no_intent)
+            )
+            .is_ok());
     }
 }

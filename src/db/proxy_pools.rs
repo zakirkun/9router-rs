@@ -1,7 +1,7 @@
 //! Proxy pools repository (`proxyPools` table)
 //! (reference: `src/lib/db/repos/proxyPoolsRepo.js`).
 
-use crate::db::{now_iso, parse_json, Db, DbError};
+use crate::db::{now_iso, parse_json, strip_nul, Db, DbError};
 use rusqlite::{params, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
 
@@ -41,7 +41,8 @@ fn upsert_pool(conn: &rusqlite::Connection, pool: &Map<String, Value>) -> Result
     let test_status = pool
         .get("testStatus")
         .and_then(Value::as_str)
-        .map(str::to_string);
+        .filter(|s| !s.is_empty())
+        .map(strip_nul);
     let created_at = pool
         .get("createdAt")
         .and_then(Value::as_str)
@@ -65,7 +66,7 @@ fn upsert_pool(conn: &rusqlite::Connection, pool: &Map<String, Value>) -> Result
            isActive=excluded.isActive, testStatus=excluded.testStatus,
            data=excluded.data, updatedAt=excluded.updatedAt",
         params![
-            id,
+            strip_nul(&id),
             is_active,
             test_status,
             serde_json::to_string(&Value::Object(rest))?,
@@ -152,11 +153,15 @@ impl Db {
             );
             pool.insert(
                 "noProxy".into(),
-                data.get("noProxy").cloned().unwrap_or_else(|| json!("")),
+                json!(data.get("noProxy").and_then(Value::as_str).unwrap_or("")),
             );
             pool.insert(
                 "type".into(),
-                data.get("type").cloned().unwrap_or_else(|| json!("http")),
+                json!(data
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("http")),
             );
             pool.insert(
                 "isActive".into(),
@@ -168,9 +173,11 @@ impl Db {
             );
             pool.insert(
                 "testStatus".into(),
-                data.get("testStatus")
-                    .cloned()
-                    .unwrap_or_else(|| json!("unknown")),
+                json!(data
+                    .get("testStatus")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown")),
             );
             pool.insert(
                 "lastTestedAt".into(),

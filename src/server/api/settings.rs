@@ -64,11 +64,99 @@ pub async fn get_settings(State(state): State<AppState>) -> Response {
     }
 }
 
+const MAX_PROMPT_CONFIG_BYTES: usize = 1024 * 1024;
+
+fn validate_and_normalize_prompt_config(config: &Value) -> Result<Value, &'static str> {
+    let Some(obj) = config.as_object() else {
+        return Err("Invalid prompt presets");
+    };
+    let Some(presets) = obj.get("presets").and_then(Value::as_array) else {
+        return Err("Invalid prompt presets");
+    };
+    let Some(active) = obj.get("active").and_then(Value::as_str) else {
+        return Err("Invalid prompt presets");
+    };
+    let serialized_len = serde_json::to_string(config).map(|s| s.len()).unwrap_or(0);
+    if serialized_len > MAX_PROMPT_CONFIG_BYTES {
+        return Err("Prompt presets exceed 1 MB");
+    }
+
+    let mut names = std::collections::HashSet::new();
+    let mut normalized_presets = Vec::with_capacity(presets.len());
+    for preset in presets {
+        let Some(po) = preset.as_object() else {
+            return Err("Enter a preset name");
+        };
+        let Some(name) = po.get("name").and_then(Value::as_str) else {
+            return Err("Enter a preset name");
+        };
+        if name.trim().is_empty() || name != name.trim() {
+            return Err("Enter a preset name");
+        }
+        if !names.insert(name.to_ascii_lowercase()) {
+            return Err("Preset names must be unique");
+        }
+        let Some(system) = po.get("system").and_then(Value::as_str) else {
+            return Err("Invalid prompt preset");
+        };
+        let Some(pairs) = po.get("pairs").and_then(Value::as_array) else {
+            return Err("Invalid prompt preset");
+        };
+        let mut norm_pairs = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            let user = pair
+                .get("user")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let assistant = pair
+                .get("assistant")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let (Some(u), Some(a)) = (user, assistant) else {
+                return Err("Complete both messages in each pair");
+            };
+            norm_pairs.push(json!({ "user": u, "assistant": a }));
+        }
+        normalized_presets.push(json!({
+            "name": name,
+            "system": system,
+            "pairs": norm_pairs,
+        }));
+    }
+
+    let active_ok = if normalized_presets.is_empty() {
+        active.is_empty()
+    } else {
+        normalized_presets
+            .iter()
+            .any(|p| p.get("name").and_then(Value::as_str) == Some(active))
+    };
+    if !active_ok {
+        return Err("Invalid active preset");
+    }
+
+    Ok(json!({
+        "active": active,
+        "presets": normalized_presets,
+    }))
+}
+
 /// `PATCH /api/settings`.
 pub async fn patch_settings(State(state): State<AppState>, body_bytes: Bytes) -> Response {
     let Ok(Value::Object(mut body)) = serde_json::from_slice::<Value>(&body_bytes) else {
         return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
     };
+
+    if let Some(cfg) = body.get("customPromptConfig") {
+        match validate_and_normalize_prompt_config(cfg) {
+            Ok(norm) => {
+                body.insert("customPromptConfig".into(), norm);
+            }
+            Err(err) => {
+                return json_response(400, &json!({ "error": err }), &[]);
+            }
+        }
+    }
 
     if let Some(v) = body.get("customPromptEnabled") {
         if !v.is_boolean() {

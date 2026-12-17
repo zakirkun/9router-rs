@@ -2,63 +2,55 @@
 <html lang="en">
 	<head>
 		<meta charset="utf-8" />
-		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<meta name="theme-color" content="#0a0a0a" />
+		<title>9Router - AI Infrastructure Management</title>
 		<meta
 			name="description"
-			content="9Router — High-performance Rust AI gateway with real-time model status, multi-provider routing, combos, and protocol translation."
+			content="One endpoint for all your AI providers. Manage keys, monitor usage, and scale effortlessly."
 		/>
-		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-		<link rel="alternate icon" href="/favicon.ico" sizes="any" />
-		<link rel="apple-touch-icon" href="/icons/icon-192.svg" />
+		<link rel="icon" href="/favicon.svg" />
 		<link rel="manifest" href="/manifest.webmanifest" />
-		<title>9Router — Model Status & Gateway</title>
 		<script>
-			(function () {
-				try {
-					var saved = localStorage.getItem('9router_theme');
-					var dark =
-						saved === 'dark' ||
-						(saved !== 'light' &&
-							window.matchMedia &&
-							window.matchMedia('(prefers-color-scheme: dark)').matches);
-					document.documentElement.classList.toggle('dark', dark);
-					document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
-				} catch (e) {}
-			})();
+			(function(){try{var s=localStorage.getItem('theme');var t=s?(JSON.parse(s).state||{}).theme:'system';t=t||'system';var m=window.matchMedia('(prefers-color-scheme: dark)').matches;if(t==='dark'||(t==='system'&&m)){document.documentElement.classList.add('dark')}}catch(e){}})();
 		</script>
-		<link href="/_app/immutable/entry/start.BvPVYqW8.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/Dj-DYJn2.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/eceuYVAc.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/BSKBgeo0.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/B3fd5lIn.js" rel="modulepreload">
-		<link href="/_app/immutable/entry/app.Cce7_vOa.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/BeN656Nv.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/DFRntuoe.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/DsefKdqE.js" rel="modulepreload">
-		<link href="/_app/immutable/nodes/0.Cbo-Bd6P.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/CYzFpPrC.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/C2aKvRYz.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/DyUP9LLx.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/vCXQKn5H.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/B5DaL4qK.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/BPQFKXPl.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/TTtRar-4.js" rel="modulepreload">
+		<script>
+			var d=document,r=d.documentElement,f=function(){r.classList.add('fonts-loaded')};if(d.fonts&&d.fonts.load){d.fonts.load('24px "Material Symbols Outlined"').then(f).catch(f);setTimeout(f,3000)}else{f()}
+		</script>
+		<link href="/_app/immutable/entry/start.C55uUQLU.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BSnzkDM0.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/06x2uOYx.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CdGbNil8.js" rel="modulepreload">
+		<link href="/_app/immutable/entry/app.rrqrgrE9.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/Dp1pzeXC.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/Bn8ZrTxS.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DFVKC2wt.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/C3j6PT_8.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BaPvhUN5.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DCh4Vpff.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BilcJxsA.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/lwWkDEWV.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BFyYFVcC.js" rel="modulepreload">
+		<link href="/_app/immutable/nodes/0.BvuVn6Dd.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CB_7iSLZ.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/B2jFtX3u.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CYW3Gwl0.js" rel="modulepreload">
 		
-		<link href="/_app/immutable/assets/0.CTS4w-pE.css" rel="stylesheet">
+		<link href="/_app/immutable/assets/0.5c-OQibM.css" rel="stylesheet">
 	</head>
-	<body data-sveltekit-preload-data="hover" class="bg-canvas text-ink antialiased">
+	<body class="font-sans antialiased" style="--font-inter: 'Inter Variable';">
 		<div style="display: contents">
 			<script>
 				{
-					__sveltekit_otrvzy = {
+					__sveltekit_vjgs9f = {
 						base: ""
 					};
 
 					const element = document.currentScript.parentElement;
 
 					Promise.all([
-						import("/_app/immutable/entry/start.BvPVYqW8.js"),
-						import("/_app/immutable/entry/app.Cce7_vOa.js")
+						import("/_app/immutable/entry/start.C55uUQLU.js"),
+						import("/_app/immutable/entry/app.rrqrgrE9.js")
 					]).then(([kit, app]) => {
 						kit.start(app, element);
 					});

@@ -348,12 +348,24 @@ pub fn model_lock_key(model: Option<&str>) -> String {
 }
 
 /// `isModelLockActive(connection, model)`.
+/// Checks both the model-specific lock and the account-wide `modelLock___all` lock so an
+/// expired per-model lock never masks an active account-wide lock.
 pub fn is_model_lock_active(conn: &Connection, model: Option<&str>, now_ms: i64) -> bool {
     let key = model_lock_key(model);
-    let expiry = conn
+    if conn
         .str_field(&key)
-        .or_else(|| conn.str_field(MODEL_LOCK_ALL));
-    expiry.and_then(parse_iso_ms).is_some_and(|t| t > now_ms)
+        .and_then(parse_iso_ms)
+        .is_some_and(|t| t > now_ms)
+    {
+        return true;
+    }
+    if key != MODEL_LOCK_ALL {
+        return conn
+            .str_field(MODEL_LOCK_ALL)
+            .and_then(parse_iso_ms)
+            .is_some_and(|t| t > now_ms);
+    }
+    false
 }
 
 /// `getEarliestModelLockUntil(connection)` → epoch ms of earliest active `modelLock_*`.

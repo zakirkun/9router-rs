@@ -106,7 +106,9 @@ impl Connection {
             auth_type: s("authType").unwrap_or_else(|| "oauth".into()),
             name: s("name"),
             email: s("email"),
-            priority: v.get("priority").and_then(Value::as_f64).map(|f| f as i64),
+            priority: v
+                .get("priority")
+                .and_then(|val| val.as_i64().or_else(|| val.as_f64().map(|f| f as i64))),
             is_active: v.get("isActive") != Some(&Value::Bool(false)),
             created_at: s("createdAt").unwrap_or_default(),
             updated_at: s("updatedAt").unwrap_or_default(),
@@ -214,9 +216,9 @@ fn upsert(conn: &rusqlite::Connection, c: &Connection) -> Result<(), DbError> {
            email=excluded.email, priority=excluded.priority, isActive=excluded.isActive,
            data=excluded.data, updatedAt=excluded.updatedAt",
         params![
-            c.id,
+            strip_nul(&c.id),
             strip_nul(&c.provider),
-            c.auth_type,
+            strip_nul(&c.auth_type),
             c.name.as_deref().map(strip_nul),
             c.email.as_deref().map(strip_nul),
             c.priority,
@@ -370,6 +372,9 @@ impl Db {
             };
             let normalized = reset_health_state_on_activation(&existing, &patch);
             let mut merged = apply_patch(&existing, &normalized);
+            if merged.id.is_empty() {
+                merged.id = existing.id.clone();
+            }
             merged.updated_at = now_iso();
             upsert(&tx, &merged)?;
             if patch.contains_key("priority") {
@@ -489,15 +494,15 @@ impl Db {
             };
             let mut extra = Map::new();
             for f in OPTIONAL_FIELDS {
+                if *f == "email" {
+                    continue;
+                }
                 if let Some(v) = data.get(*f).filter(|v| !v.is_null()) {
                     extra.insert((*f).to_string(), v.clone());
                 }
             }
             if !psd.is_empty() {
                 extra.insert("providerSpecificData".into(), Value::Object(psd));
-            }
-            if let Some(e) = data.get("email") {
-                extra.insert("email".into(), e.clone());
             }
             let conn = Connection {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -557,14 +562,70 @@ impl Db {
         .await
     }
 
-    /// `cleanupProviderConnections()` — remove inactive/corrupt connections missing credentials.
-    pub async fn cleanup_provider_connections(&self) -> Result<usize, DbError> {
+    /// `reorderProviderConnections(providerId)` — normalize priorities to contiguous 1..N.
+    pub async fn reorder_provider_connections(&self, provider: &str) -> Result<(), DbError> {
+        let provider = provider.to_string();
         self.call(move |c| {
-            let n = c.execute(
-                "DELETE FROM providerConnections WHERE provider = '' OR authType = ''",
-                [],
-            )?;
-            Ok(n)
+            let tx = c.transaction()?;
+            reorder_in_tx(&tx, &provider)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// `cleanupProviderConnections()` — prune null optional fields and empty `providerSpecificData`
+    /// objects from connection records (reference: `connectionsRepo.js:304-333`).
+    pub async fn cleanup_provider_connections(&self) -> Result<usize, DbError> {
+        const FIELDS_TO_CHECK: &[&str] = &[
+            "displayName",
+            "email",
+            "globalPriority",
+            "defaultModel",
+            "accessToken",
+            "refreshToken",
+            "expiresAt",
+            "tokenType",
+            "scope",
+            "projectId",
+            "apiKey",
+            "testStatus",
+            "lastTested",
+            "lastError",
+            "lastErrorAt",
+            "rateLimitedUntil",
+            "expiresIn",
+            "consecutiveUseCount",
+        ];
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let mut list = load(&tx, "SELECT * FROM providerConnections", &[])?;
+            let mut cleaned = 0usize;
+            for conn in &mut list {
+                let mut dirty = false;
+                for &field in FIELDS_TO_CHECK {
+                    if conn.data.get(field).is_some_and(Value::is_null) {
+                        conn.data.remove(field);
+                        cleaned += 1;
+                        dirty = true;
+                    }
+                }
+                if conn
+                    .data
+                    .get("providerSpecificData")
+                    .and_then(Value::as_object)
+                    .is_some_and(Map::is_empty)
+                {
+                    conn.data.remove("providerSpecificData");
+                    cleaned += 1;
+                    dirty = true;
+                }
+                if dirty {
+                    upsert(&tx, conn)?;
+                }
+            }
+            tx.commit()?;
+            Ok(cleaned)
         })
         .await
     }
@@ -661,5 +722,42 @@ mod tests {
         let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         assert_eq!(keys.first().map(String::as_str), Some("accessToken"));
         assert_eq!(keys.last().map(String::as_str), Some("updatedAt"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_prunes_null_optional_fields_and_empty_provider_specific_data() {
+        let db = Db::open_in_memory().unwrap();
+        let c = db
+            .create_provider_connection(obj(json!({
+                "provider": "openai",
+                "authType": "apikey",
+                "name": "k1",
+                "apiKey": "sk-1"
+            })))
+            .await
+            .unwrap();
+        // Simulate legacy/updated connection row carrying explicit null optional fields
+        // and an empty providerSpecificData object in the JSON `data` blob.
+        db.update_provider_connection(
+            &c.id,
+            obj(json!({
+                "refreshToken": null,
+                "lastError": null,
+                "providerSpecificData": {}
+            })),
+        )
+        .await
+        .unwrap();
+        let cleaned = db.cleanup_provider_connections().await.unwrap();
+        assert_eq!(cleaned, 3);
+        let reloaded = db
+            .get_provider_connection_by_id(&c.id)
+            .await
+            .unwrap()
+            .expect("connection must not be deleted");
+        assert!(!reloaded.data.contains_key("refreshToken"));
+        assert!(!reloaded.data.contains_key("lastError"));
+        assert!(!reloaded.data.contains_key("providerSpecificData"));
+        assert_eq!(reloaded.api_key(), Some("sk-1"));
     }
 }

@@ -1,0 +1,150 @@
+<script>
+  import Card from "$lib/shared/components/Card.svelte";
+  import ProviderIcon from "$lib/shared/components/ProviderIcon.svelte";
+  import Badge from "$lib/shared/components/Badge.svelte";
+  import QuotaProgressBar from "./QuotaProgressBar.svelte";
+  import { calculatePercentage } from "./utils";
+
+  const planVariants = {
+    free: "default",
+    pro: "primary",
+    ultra: "success",
+    enterprise: "info",
+  };
+
+  let {
+    provider = "",
+    name = "",
+    plan = null,
+    quotas = [],
+    message = null,
+    loading = false,
+    error = null,
+    onRefresh,
+  } = $props();
+
+  let refreshing = $state(false);
+
+  async function handleRefresh() {
+    if (!onRefresh || refreshing) return;
+    refreshing = true;
+    try {
+      await onRefresh();
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  let providerColor = $derived.by(() => {
+    const colors = {
+      github: "#000000",
+      antigravity: "#4285F4",
+      codex: "#10A37F",
+      kiro: "#FF9900",
+      qoder: "#EC4899",
+      "qoder-cn": "#EC4899",
+      claude: "#D97757",
+    };
+    return colors[provider?.toLowerCase()] || "#6B7280";
+  });
+</script>
+
+<Card padding="md" class="flex flex-col gap-4">
+  <div class="flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <div
+        class="size-10 rounded-lg flex items-center justify-center p-1.5"
+        style={`background-color: ${providerColor}15;`}
+      >
+        <ProviderIcon
+          src={`/providers/${provider}.png`}
+          alt={provider || "Provider"}
+          size={40}
+          className="object-contain rounded-lg"
+          fallbackText={provider?.slice(0, 2).toUpperCase() || "PR"}
+          fallbackColor={providerColor}
+        />
+      </div>
+
+      <div>
+        <h3 class="font-semibold text-text-primary">{name || provider}</h3>
+        {#if plan}
+          <Badge variant={planVariants[plan?.toLowerCase()] || "default"} size="xs">
+            {plan}
+          </Badge>
+        {/if}
+      </div>
+    </div>
+
+    <button
+      type="button"
+      onclick={handleRefresh}
+      disabled={refreshing || loading}
+      class="p-2 rounded-lg hover:bg-black/5 dark:hover:bg-white/5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+      title="Refresh quota"
+    >
+      <span class={`material-symbols-outlined text-[20px] text-text-muted ${refreshing || loading ? "animate-spin" : ""}`}>
+        refresh
+      </span>
+    </button>
+  </div>
+
+  {#if loading}
+    <div class="space-y-4">
+      <div class="space-y-2">
+        <div class="h-4 bg-black/5 dark:bg-white/5 rounded animate-pulse"></div>
+        <div class="h-2 bg-black/5 dark:bg-white/5 rounded animate-pulse"></div>
+      </div>
+      <div class="space-y-2">
+        <div class="h-4 bg-black/5 dark:bg-white/5 rounded animate-pulse"></div>
+        <div class="h-2 bg-black/5 dark:bg-white/5 rounded animate-pulse"></div>
+      </div>
+    </div>
+  {/if}
+
+  {#if !loading && error}
+    <div class="p-4 rounded-lg bg-red-500/10 border border-red-500/20">
+      <div class="flex items-start gap-2">
+        <span class="material-symbols-outlined text-red-500 text-[20px]">error</span>
+        <p class="text-sm text-red-600 dark:text-red-400">{error}</p>
+      </div>
+    </div>
+  {/if}
+
+  {#if !loading && !error && message}
+    <div class="p-4 rounded-lg bg-blue-500/10 border border-blue-500/20">
+      <div class="flex items-start gap-2">
+        <span class="material-symbols-outlined text-blue-500 text-[20px]">info</span>
+        <p class="text-sm text-blue-600 dark:text-blue-400">{message}</p>
+      </div>
+    </div>
+  {/if}
+
+  {#if !loading && !error && !message && quotas?.length > 0}
+    <div class="space-y-4">
+      {#each quotas as quota, index (`${quota.name}-${index}`)}
+        {@const percentage =
+          quota.remainingPercentage !== undefined
+            ? Math.round(((quota.total - quota.used) / quota.total) * 100)
+            : calculatePercentage(quota.used, quota.total)}
+        {@const unlimited = quota.total === 0 || quota.total === null}
+        <QuotaProgressBar
+          label={quota.name}
+          used={quota.used}
+          total={quota.total}
+          {percentage}
+          {unlimited}
+          resetTime={quota.resetAt}
+          recurring={quota.recurring !== false}
+        />
+      {/each}
+    </div>
+  {/if}
+
+  {#if !loading && !error && !message && quotas?.length === 0}
+    <div class="text-center py-8 text-text-muted">
+      <span class="material-symbols-outlined text-[48px] opacity-20">data_usage</span>
+      <p class="text-sm mt-2">No quota data available</p>
+    </div>
+  {/if}
+</Card>

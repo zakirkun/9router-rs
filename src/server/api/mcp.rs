@@ -150,8 +150,12 @@ pub async fn mcp_sse(State(state): State<AppState>, Path(plugin): Path<String>) 
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/event-stream"),
     );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
     resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
     resp
 }
 

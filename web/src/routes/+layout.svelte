@@ -1,19 +1,15 @@
-<script lang="ts">
-  import '../app.css';
-  import { onMount } from 'svelte';
-  import { theme } from '$lib/stores/theme.svelte';
-  import { i18n } from '$lib/stores/i18n.svelte';
-  import ToastHost from '$lib/components/ToastHost.svelte';
-  import CommandPalette from '$lib/components/CommandPalette.svelte';
+<script>
+  import "../app.css";
+  import ThemeProvider from "$lib/shared/components/ThemeProvider.svelte";
+  import RuntimeI18nProvider from "$lib/i18n/RuntimeI18nProvider.svelte";
+  import DeferredGoogleAnalytics from "$lib/shared/components/DeferredGoogleAnalytics.svelte";
 
   let { children } = $props();
-
-  onMount(() => {
-    theme.init();
-    void i18n.init();
-  });
 </script>
 
-{@render children()}
-<CommandPalette />
-<ToastHost />
+<ThemeProvider>
+  <RuntimeI18nProvider>
+    {@render children?.()}
+  </RuntimeI18nProvider>
+</ThemeProvider>
+<DeferredGoogleAnalytics gaId="G-LC959F603F" />

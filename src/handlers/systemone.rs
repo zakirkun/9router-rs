@@ -4,8 +4,8 @@
 use crate::auth::api_key::extract_client_api_key;
 use crate::db::usage::UsageEntry;
 use crate::error::{error_response, format_provider_error, json_response, unavailable_response};
-use crate::executor::parse_upstream_error;
 use crate::executor::providers::generate_opencode_session_id;
+use crate::executor::{check_and_refresh_token, parse_upstream_error_for_provider};
 use crate::registry;
 use crate::routing::credentials::{
     clear_account_error, mark_account_unavailable, CredentialLookup,
@@ -97,6 +97,43 @@ fn systemone_config(provider: &str) -> Option<Value> {
         .cloned()
 }
 
+/// Resolve custom System One model metadata (`upstreamModelId`, `payloadShape`) from SQLite `customModels`.
+async fn lookup_custom_systemone_model(
+    state: &AppState,
+    provider: &str,
+    model: &str,
+) -> (Option<String>, Option<String>) {
+    let Ok(custom_models) = state.db.get_custom_models().await else {
+        return (None, None);
+    };
+    let alias = registry::provider_alias(provider);
+    for entry in custom_models {
+        if entry.get("type").and_then(Value::as_str) != Some("systemone") {
+            continue;
+        }
+        let ep = entry.get("provider").and_then(Value::as_str).unwrap_or("");
+        if ep != provider && ep != alias {
+            continue;
+        }
+        let eid = entry.get("id").and_then(Value::as_str).unwrap_or("");
+        if eid != model {
+            continue;
+        }
+        let upstream_id = entry
+            .get("upstreamModelId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let shape = entry
+            .get("payloadShape")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return (upstream_id, shape);
+    }
+    (None, None)
+}
+
 /// Execute a single System One upstream call for `(provider, model, creds)`.
 pub async fn execute_systemone_call(
     state: &AppState,
@@ -105,6 +142,8 @@ pub async fn execute_systemone_call(
     body: &Value,
     creds: &Credentials,
 ) -> Result<(Value, Option<Map<String, Value>>), (u16, String, Option<i64>)> {
+    let (custom_upstream, custom_shape) =
+        lookup_custom_systemone_model(state, provider, model).await;
     let cfg = systemone_config(provider);
     let mut target_url =
         build_systemone_url(creds.psd_str("baseUrl"), cfg.as_ref()).ok_or_else(|| {
@@ -114,6 +153,16 @@ pub async fn execute_systemone_call(
                 None,
             )
         })?;
+
+    let alias = registry::provider_alias(provider);
+    let resolved_upstream = custom_upstream.unwrap_or_else(|| {
+        let u = registry::models::get_model_upstream_id(&alias, model, Some(body));
+        if u.is_empty() {
+            model.to_string()
+        } else {
+            u
+        }
+    });
 
     if target_url.contains("{accountId}") {
         let Some(acct) = creds.psd_str("accountId").filter(|s| !s.is_empty()) else {
@@ -126,25 +175,16 @@ pub async fn execute_systemone_call(
         target_url = target_url.replace("{accountId}", acct);
     }
     if target_url.contains("{model}") {
-        target_url = target_url.replace("{model}", model);
+        target_url = target_url.replace("{model}", &resolved_upstream);
     }
 
-    if let Some(err) = validate_systemone_payload(body, provider, model, None) {
+    if let Some(err) = validate_systemone_payload(body, provider, model, custom_shape.as_deref()) {
         return Err((400, err.to_string(), None));
     }
 
-    let alias = registry::provider_alias(provider);
-    let upstream_model = registry::models::get_model_upstream_id(&alias, model, Some(body));
     let mut req_body = body.clone();
     if let Some(obj) = req_body.as_object_mut() {
-        obj.insert(
-            "model".into(),
-            json!(if upstream_model.is_empty() {
-                model
-            } else {
-                upstream_model.as_str()
-            }),
-        );
+        obj.insert("model".into(), json!(resolved_upstream));
     }
 
     let client = state
@@ -194,7 +234,7 @@ pub async fn execute_systemone_call(
     })?;
 
     if !resp.status().is_success() {
-        let parsed = parse_upstream_error(resp).await;
+        let parsed = parse_upstream_error_for_provider(Some(provider), resp).await;
         return Err((parsed.status_code, parsed.message, parsed.resets_at_ms));
     }
 
@@ -211,14 +251,22 @@ pub async fn execute_systemone_call(
     }
 
     let usage = parsed.get("usage").and_then(Value::as_object).map(|u| {
+        let prompt_tokens = u
+            .get("input_tokens")
+            .or_else(|| u.get("prompt_tokens"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let completion_tokens = u
+            .get("output_tokens")
+            .or_else(|| u.get("completion_tokens"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         let mut m = Map::new();
+        m.insert("prompt_tokens".into(), json!(prompt_tokens));
+        m.insert("completion_tokens".into(), json!(completion_tokens));
         m.insert(
-            "prompt_tokens".into(),
-            json!(u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0)),
-        );
-        m.insert(
-            "completion_tokens".into(),
-            json!(u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0)),
+            "total_tokens".into(),
+            json!(prompt_tokens + completion_tokens),
         );
         m
     });
@@ -261,27 +309,37 @@ pub async fn handle_systemone(
         return error_response(400, "Missing model", &[]);
     }
 
-    if let Ok(Some(mut ctx)) = get_key_access_context(&state.db, &headers, uri.query()).await {
-        if let Ok(Some(denied)) = ctx.enforce(&state.db, &model_str).await {
-            return denied;
-        }
-    }
-
     let info = match get_model_info(&state.db, &model_str).await {
         Ok(i) => i,
         Err(e) => return error_response(500, &e.to_string(), &[]),
     };
     let Some(provider) = info.provider else {
-        return error_response(400, "Invalid model format for System One", &[]);
+        return error_response(400, "Invalid model format", &[]);
     };
     let model = info.model;
+
+    // Validate payload shape early before key-access/credential lookup (`systemone.js`)
+    let (_, custom_shape) = lookup_custom_systemone_model(&state, &provider, &model).await;
+    if let Some(err) = validate_systemone_payload(&body, &provider, &model, custom_shape.as_deref())
+    {
+        return error_response(400, err, &[]);
+    }
+
+    if let Ok(Some(mut ctx)) = get_key_access_context(&state.db, &headers, uri.query()).await {
+        if let Ok(Some(denied)) = ctx
+            .enforce_resolved(&state.db, &model_str, &provider, &model)
+            .await
+        {
+            return denied;
+        }
+    }
 
     let mut excluded = HashSet::new();
     let mut last_status = None;
     let mut last_error = None;
 
     loop {
-        let creds = match state
+        let mut creds = match state
             .credentials
             .get_provider_credentials(&state.db, &provider, &excluded, Some(&model))
             .await
@@ -291,13 +349,14 @@ pub async fn handle_systemone(
                 retry_after_ms,
                 retry_after_human,
                 last_error: db_err,
-                ..
+                last_error_code,
             }) => {
                 let msg = last_error
                     .or(db_err)
                     .unwrap_or_else(|| "Unavailable".into());
+                let status = last_status.or(last_error_code).unwrap_or(503);
                 return unavailable_response(
-                    503,
+                    status,
                     &format!("[{provider}/{model}] {msg}"),
                     retry_after_ms,
                     &retry_after_human,
@@ -307,8 +366,8 @@ pub async fn handle_systemone(
             Ok(CredentialLookup::None) => {
                 if excluded.is_empty() {
                     return error_response(
-                        404,
-                        &format!("No active credentials for provider: {provider}"),
+                        400,
+                        &format!("No credentials for provider: {provider}"),
                         &[],
                     );
                 }
@@ -322,6 +381,7 @@ pub async fn handle_systemone(
         };
 
         let conn_id = creds.connection_id.clone().unwrap_or_default();
+        check_and_refresh_token(&state.db, &state.http, &provider, &mut creds).await;
         match execute_systemone_call(&state, &provider, &model, &body, &creds).await {
             Ok((response_body, usage)) => {
                 if !conn_id.is_empty() && conn_id != "noauth" {

@@ -9,11 +9,14 @@ use std::net::IpAddr;
 /// Returns `(model_without_marker, Some("1m"))`.
 pub fn strip_model_context_marker(model: &str) -> (String, Option<String>) {
     let trimmed = model.trim();
-    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("[1m]") {
-        return (
-            trimmed[..trimmed.len() - 4].to_string(),
-            Some("1m".to_string()),
-        );
+    if let Some(split) = trimmed.len().checked_sub(4) {
+        if let Some(tail) = trimmed.as_bytes().get(split..) {
+            if tail.eq_ignore_ascii_case(b"[1m]") {
+                if let Some(prefix) = trimmed.get(..split) {
+                    return (prefix.to_string(), Some("1m".to_string()));
+                }
+            }
+        }
     }
     (model.to_string(), None)
 }
@@ -40,7 +43,10 @@ pub fn is_loopback_hostname(raw: &str) -> bool {
         let Some(end) = name.find(']') else {
             return false;
         };
-        name = name[1..end].to_string();
+        let Some(inner) = name.get(1..end) else {
+            return false;
+        };
+        name = inner.to_string();
     } else if let Some(first) = name.find(':') {
         if first == name.rfind(':').unwrap_or(first) {
             name.truncate(first);
@@ -82,6 +88,12 @@ mod tests {
         assert_eq!(
             strip_model_context_marker("gpt-4o"),
             ("gpt-4o".into(), None)
+        );
+        // Must never panic when len - 4 lands inside a multi-byte UTF-8 sequence.
+        assert_eq!(strip_model_context_marker("aモデ"), ("aモデ".into(), None));
+        assert_eq!(
+            strip_model_context_marker("モデ[1M]"),
+            ("モデ".into(), Some("1m".into()))
         );
     }
 

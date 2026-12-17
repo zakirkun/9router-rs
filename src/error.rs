@@ -93,7 +93,7 @@ pub fn format_retry_after(until_ms: i64, now_ms: i64) -> String {
     if diff <= 0 {
         return "reset after 0s".to_string();
     }
-    let total = (diff + 999) / 1000;
+    let total = diff.saturating_add(999) / 1000;
     let h = total / 3600;
     let m = (total % 3600) / 60;
     let s = total % 60;

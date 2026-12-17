@@ -1,9 +1,28 @@
 //! Request details observability repository (`requestDetails` table)
 //! (reference: `src/lib/db/repos/requestDetailsRepo.js`).
 
-use crate::db::{now_iso, parse_json, Db, DbError};
+use crate::db::{now_iso, parse_json, strip_nul, Db, DbError};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Map, Value};
+
+fn normalize_filter_date(raw: &str) -> String {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return dt
+            .with_timezone(&Utc)
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+    }
+    if let Ok(nd) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
+            return Utc
+                .from_utc_datetime(&ndt)
+                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string();
+        }
+    }
+    raw.to_string()
+}
 
 const SENSITIVE_HEADER_SUBSTRINGS: &[&str] =
     &["authorization", "x-api-key", "cookie", "token", "api-key"];
@@ -131,20 +150,51 @@ impl Db {
                 }
             }
 
-            let record = json!({
-                "id": id,
-                "provider": provider,
-                "model": model,
-                "connectionId": connection_id,
-                "timestamp": timestamp,
-                "status": status,
-                "latency": item.remove("latency").unwrap_or_else(|| json!({})),
-                "tokens": item.remove("tokens").unwrap_or_else(|| json!({})),
-                "request": truncate_field(item.remove("request"), max_json_bytes),
-                "providerRequest": truncate_field(item.remove("providerRequest"), max_json_bytes),
-                "providerResponse": truncate_field(item.remove("providerResponse"), max_json_bytes),
-                "response": truncate_field(item.remove("response"), max_json_bytes),
-            });
+            // Settings stores `observabilityMaxJsonSize` in KB (default 5 → 5120 bytes).
+            // Accept both KB values (<= 512) and pre-scaled byte counts gracefully.
+            let effective_max_bytes = if max_json_bytes == 0 {
+                5 * 1024
+            } else if max_json_bytes <= 512 {
+                max_json_bytes * 1024
+            } else {
+                max_json_bytes
+            };
+
+            let mut record_map = Map::new();
+            record_map.insert("id".into(), json!(id));
+            record_map.insert("provider".into(), json!(provider));
+            record_map.insert("model".into(), json!(model));
+            record_map.insert("connectionId".into(), json!(connection_id));
+            record_map.insert("timestamp".into(), json!(timestamp));
+            record_map.insert("status".into(), json!(status));
+            record_map.insert(
+                "latency".into(),
+                item.remove("latency").unwrap_or_else(|| json!({})),
+            );
+            record_map.insert(
+                "tokens".into(),
+                item.remove("tokens").unwrap_or_else(|| json!({})),
+            );
+            record_map.insert(
+                "request".into(),
+                truncate_field(item.remove("request"), effective_max_bytes),
+            );
+            record_map.insert(
+                "providerRequest".into(),
+                truncate_field(item.remove("providerRequest"), effective_max_bytes),
+            );
+            record_map.insert(
+                "providerResponse".into(),
+                truncate_field(item.remove("providerResponse"), effective_max_bytes),
+            );
+            record_map.insert(
+                "response".into(),
+                truncate_field(item.remove("response"), effective_max_bytes),
+            );
+            if let Some(px) = item.remove("pxpipe").filter(|v| !v.is_null()) {
+                record_map.insert("pxpipe".into(), px);
+            }
+            let record = Value::Object(record_map);
 
             let tx = c.transaction()?;
             tx.execute(
@@ -158,12 +208,12 @@ impl Db {
                    status = excluded.status,
                    data = excluded.data",
                 params![
-                    id,
-                    timestamp,
-                    provider,
-                    model,
-                    connection_id,
-                    status,
+                    strip_nul(&id),
+                    strip_nul(&timestamp),
+                    provider.as_deref().map(strip_nul),
+                    model.as_deref().map(strip_nul),
+                    connection_id.as_deref().map(strip_nul),
+                    status.as_deref().map(strip_nul),
                     serde_json::to_string(&record)?,
                 ],
             )?;
@@ -208,11 +258,11 @@ impl Db {
                 conds.push(format!("status = ?{}", binds.len()));
             }
             if let Some(sd) = filter.start_date.filter(|s| !s.is_empty()) {
-                binds.push(sd);
+                binds.push(normalize_filter_date(&sd));
                 conds.push(format!("timestamp >= ?{}", binds.len()));
             }
             if let Some(ed) = filter.end_date.filter(|s| !s.is_empty()) {
-                binds.push(ed);
+                binds.push(normalize_filter_date(&ed));
                 conds.push(format!("timestamp <= ?{}", binds.len()));
             }
 

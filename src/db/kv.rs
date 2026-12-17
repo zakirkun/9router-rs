@@ -2,9 +2,9 @@
 //! (reference: `src/lib/db/helpers/kvStore.js`, `repos/aliasRepo.js`,
 //! `repos/disabledModelsRepo.js`, `repos/pricingRepo.js`).
 
-use crate::db::{parse_json, Db, DbError};
+use crate::db::{parse_json, strip_nul, Db, DbError};
 use rusqlite::{params, OptionalExtension};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 /// Well-known kv scopes.
 pub mod scope {
@@ -37,7 +37,7 @@ impl Db {
 
     /// One entry (`makeKv(scope).get(key)`).
     pub async fn kv_get(&self, scope: &str, key: &str) -> Result<Option<Value>, DbError> {
-        let (scope, key) = (scope.to_string(), key.to_string());
+        let (scope, key) = (strip_nul(scope), strip_nul(key));
         self.call(move |c| {
             let v: Option<String> = c
                 .query_row(
@@ -53,7 +53,7 @@ impl Db {
 
     /// Upsert (`makeKv(scope).set(key, value)`).
     pub async fn kv_set(&self, scope: &str, key: &str, value: Value) -> Result<(), DbError> {
-        let (scope, key) = (scope.to_string(), key.to_string());
+        let (scope, key) = (strip_nul(scope), strip_nul(key));
         self.call(move |c| {
             c.execute(
                 "INSERT INTO kv(scope, key, value) VALUES(?1, ?2, ?3) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
@@ -66,7 +66,7 @@ impl Db {
 
     /// Delete (`makeKv(scope).remove(key)`).
     pub async fn kv_remove(&self, scope: &str, key: &str) -> Result<(), DbError> {
-        let (scope, key) = (scope.to_string(), key.to_string());
+        let (scope, key) = (strip_nul(scope), strip_nul(key));
         self.call(move |c| {
             c.execute(
                 "DELETE FROM kv WHERE scope = ?1 AND key = ?2",
@@ -107,8 +107,25 @@ impl Db {
         self.kv_get_all(scope::DISABLED_MODELS).await
     }
 
+    /// `getDisabledByProvider(providerAlias)` → list of disabled model ids.
+    pub async fn get_disabled_by_provider(
+        &self,
+        provider_alias: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let val = self.kv_get(scope::DISABLED_MODELS, provider_alias).await?;
+        Ok(val
+            .and_then(|v| v.as_array().cloned())
+            .map(|a| {
+                a.into_iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     /// `addCustomModel(entry)` (`kv` scope `customModels`, key = `providerAlias|id|type`),
-    /// merging over existing entry fields transactionally.
+    /// atomically merging over existing entry fields inside a single transaction
+    /// (reference: `aliasRepo.js:34-68`).
     pub async fn add_custom_model(&self, entry: Value) -> Result<Value, DbError> {
         let pa = entry
             .get("providerAlias")
@@ -123,27 +140,118 @@ impl Db {
         let ty = entry
             .get("type")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .unwrap_or("llm")
             .to_string();
         if pa.is_empty() || id.is_empty() {
             return Err(DbError::Invalid("providerAlias and id required".into()));
         }
-        let key = format!("{pa}|{id}|{ty}");
-        let merged = if let Some(Value::Object(mut existing)) =
-            self.kv_get(scope::CUSTOM_MODELS, &key).await?
-        {
-            if let Value::Object(new_map) = entry {
-                for (k, v) in new_map {
-                    existing.insert(k, v);
+        let key = strip_nul(&format!("{pa}|{id}|{ty}"));
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let caps = entry
+            .get("caps")
+            .filter(|v| crate::translator::concerns::truthy(Some(v)))
+            .cloned();
+        let transport = entry
+            .get("transport")
+            .filter(|v| crate::translator::concerns::truthy(Some(v)))
+            .cloned();
+        let clean_upstream = entry
+            .get("upstreamModelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let extra_fields: Vec<(String, Value)> = entry
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter(|(k, v)| {
+                        !matches!(
+                            k.as_str(),
+                            "providerAlias"
+                                | "id"
+                                | "type"
+                                | "name"
+                                | "caps"
+                                | "transport"
+                                | "upstreamModelId"
+                        ) && !v.is_null()
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let existing_raw: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE scope = 'customModels' AND key = ?1",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            let result = if let Some(raw) = existing_raw {
+                let mut next = match parse_json(Some(raw), json!({})) {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                };
+                if let Some(n) = name {
+                    next.insert("name".into(), json!(n));
                 }
-            }
-            Value::Object(existing)
-        } else {
-            entry
-        };
-        self.kv_set(scope::CUSTOM_MODELS, &key, merged.clone())
-            .await?;
-        Ok(merged)
+                if let Some(cval) = caps {
+                    next.insert("caps".into(), cval);
+                }
+                if let Some(tr) = transport {
+                    next.insert("transport".into(), tr);
+                }
+                if let Some(up) = clean_upstream {
+                    next.insert("upstreamModelId".into(), json!(up));
+                }
+                for (k, v) in extra_fields {
+                    next.insert(k, v);
+                }
+                let val = Value::Object(next);
+                tx.execute(
+                    "UPDATE kv SET value = ?1 WHERE scope = 'customModels' AND key = ?2",
+                    params![serde_json::to_string(&val)?, key],
+                )?;
+                val
+            } else {
+                let mut next = Map::new();
+                next.insert("providerAlias".into(), json!(pa));
+                next.insert("id".into(), json!(id));
+                next.insert("type".into(), json!(ty));
+                next.insert("name".into(), json!(name.unwrap_or(id)));
+                if let Some(cval) = caps {
+                    next.insert("caps".into(), cval);
+                }
+                if let Some(tr) = transport {
+                    next.insert("transport".into(), tr);
+                }
+                if let Some(up) = clean_upstream {
+                    next.insert("upstreamModelId".into(), json!(up));
+                }
+                for (k, v) in extra_fields {
+                    next.insert(k, v);
+                }
+                let val = Value::Object(next);
+                tx.execute(
+                    "INSERT INTO kv(scope, key, value) VALUES('customModels', ?1, ?2)",
+                    params![key, serde_json::to_string(&val)?],
+                )?;
+                val
+            };
+            tx.commit()?;
+            Ok(result)
+        })
+        .await
     }
 
     /// `deleteCustomModel({ providerAlias, id, type })`.
@@ -163,7 +271,7 @@ impl Db {
         provider_alias: &str,
         ids: Vec<String>,
     ) -> Result<Vec<String>, DbError> {
-        let pa = provider_alias.to_string();
+        let pa = strip_nul(provider_alias);
         self.call(move |c| {
             let tx = c.transaction()?;
             let existing: Option<String> = tx
@@ -202,7 +310,7 @@ impl Db {
         provider_alias: &str,
         ids: Vec<String>,
     ) -> Result<(), DbError> {
-        let pa = provider_alias.to_string();
+        let pa = strip_nul(provider_alias);
         self.call(move |c| {
             let tx = c.transaction()?;
             if ids.is_empty() {

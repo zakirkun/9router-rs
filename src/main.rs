@@ -93,7 +93,7 @@ async fn run_subcommand(cmd: Command) -> anyhow::Result<()> {
             };
             let mut results = Vec::new();
             for t in &targets {
-                match apply_cli_tool_config(t, &url, api_key.as_deref(), model.as_deref(), None) {
+                match apply_cli_tool_config(t, &url, api_key.as_deref(), model.as_deref()).await {
                     Ok(status) => results.push(status),
                     Err(e) => eprintln!("Failed to configure {t}: {e}"),
                 }
@@ -110,8 +110,10 @@ async fn run_subcommand(cmd: Command) -> anyhow::Result<()> {
             } else {
                 tools.iter().map(String::as_str).collect()
             };
-            let statuses: Vec<serde_json::Value> =
-                targets.iter().map(|t| inspect_cli_tool(t)).collect();
+            let mut statuses = Vec::with_capacity(targets.len());
+            for t in &targets {
+                statuses.push(inspect_cli_tool(t).await);
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&statuses)?);
             } else {

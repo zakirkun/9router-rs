@@ -150,10 +150,14 @@ pub fn canonicalize_usage(usage: &Map<String, Value>) -> Map<String, Value> {
             .get("prompt_tokens")
             .or_else(|| usage.get("input_tokens")),
     );
-    let cached = if !usage.contains_key("cached_tokens")
-        && (usage.contains_key("cache_read_input_tokens")
-            || usage.contains_key("cache_creation_input_tokens"))
-    {
+    let has_cached_key = usage.get("cached_tokens").is_some_and(|v| !v.is_null());
+    let has_claude_cache = usage
+        .get("cache_read_input_tokens")
+        .is_some_and(|v| !v.is_null())
+        || usage
+            .get("cache_creation_input_tokens")
+            .is_some_and(|v| !v.is_null());
+    let cached = if !has_cached_key && has_claude_cache {
         let c = num_or_zero(usage.get("cache_read_input_tokens"));
         prompt += c + cache_creation;
         c
@@ -278,11 +282,18 @@ pub fn extract_usage(chunk: &Value) -> Option<Map<String, Value>> {
                 "completion_tokens".into(),
                 json!(num_or_zero(u.get("completion_tokens"))),
             );
-            if let Some(c) = u
+            let details_cached = u
                 .get("prompt_tokens_details")
-                .and_then(|d| d.get("cached_tokens"))
-                .or_else(|| u.get("prompt_cache_hit_tokens"))
-            {
+                .and_then(|d| d.get("cached_tokens"));
+            let cached = details_cached
+                .filter(|v| as_num(Some(v)).is_some_and(|n| n > 0))
+                .or_else(|| {
+                    u.get("prompt_cache_hit_tokens")
+                        .filter(|v| as_num(Some(v)).is_some_and(|n| n > 0))
+                })
+                .or(details_cached)
+                .or_else(|| u.get("prompt_cache_hit_tokens"));
+            if let Some(c) = cached {
                 m.insert("cached_tokens".into(), c.clone());
             }
             if let Some(r) = u
@@ -359,6 +370,18 @@ pub fn extract_usage_from_response(body: &Value) -> Option<Map<String, Value>> {
                     .and_then(|d| d.get("cached_tokens"))
             }) {
                 m.insert("cached_tokens".into(), c.clone());
+                if as_num(Some(c)).is_some_and(|n| n > 0) {
+                    m.insert(
+                        "prompt_tokens_details".into(),
+                        json!({ "cached_tokens": c }),
+                    );
+                }
+            }
+            if let Some(r) = u
+                .get("output_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+            {
+                m.insert("reasoning_tokens".into(), r.clone());
             }
             return normalize_usage(&m);
         }

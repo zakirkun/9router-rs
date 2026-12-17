@@ -71,6 +71,17 @@ fn content_type_for(path: &str) -> String {
 pub async fn serve_static_or_embedded(State(state): State<AppState>, uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
 
+    // Never serve the SPA index.html for unmatched API endpoints.
+    if raw_path == "api"
+        || raw_path.starts_with("api/")
+        || raw_path == "v1"
+        || raw_path.starts_with("v1/")
+        || raw_path == "v1beta"
+        || raw_path.starts_with("v1beta/")
+    {
+        return not_found();
+    }
+
     // 1. External static directory when configured
     if let Some(dir) = &state.config.static_dir {
         if let Some(resp) = try_serve_from_dir(dir, raw_path).await {

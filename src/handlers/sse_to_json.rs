@@ -793,7 +793,7 @@ pub fn extract_native_responses_json(raw_sse: &str) -> Option<Value> {
         }
         if matches!(
             ev_type,
-            Some("response.completed") | Some("response.incomplete")
+            Some("response.completed") | Some("response.incomplete") | Some("response.done")
         ) {
             if let Some(resp_obj) = parsed.get("response").filter(|v| v.is_object()) {
                 terminal_response = Some(resp_obj.clone());

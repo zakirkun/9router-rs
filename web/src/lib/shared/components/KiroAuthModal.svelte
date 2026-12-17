@@ -1,0 +1,588 @@
+<script>
+  import { untrack } from "svelte";
+  import { Modal, Button, Input } from "$lib/shared/components";
+
+  /**
+   * Kiro Auth Method Selection Modal
+   * Auto-detects token from AWS SSO cache or allows manual import
+   */
+  let { isOpen = false, onMethodSelect = undefined, onClose = undefined } = $props();
+
+  let selectedMethod = $state(null);
+  let idcStartUrl = $state("");
+  let idcRegion = $state("us-east-1");
+  let refreshToken = $state("");
+  let cliProxyJson = $state("");
+  let apiKey = $state("");
+  let apiKeyRegion = $state("us-east-1");
+  let error = $state(null);
+  let importing = $state(false);
+  let autoDetecting = $state(false);
+  let autoDetected = $state(false);
+  let idcCredentials = $state(null);
+
+  // Auto-detect token when import method is selected
+  $effect(() => {
+    const method = selectedMethod;
+    const open = isOpen;
+    if (method !== "import" || !open) return;
+
+    untrack(() => {
+      const autoDetect = async () => {
+        autoDetecting = true;
+        error = null;
+        autoDetected = false;
+        idcCredentials = null;
+
+        try {
+          const res = await fetch("/api/oauth/kiro/auto-import");
+          const data = await res.json();
+
+          if (data.found) {
+            refreshToken = data.refreshToken;
+            autoDetected = true;
+            // Store IDC/organization credentials if present
+            if (data.clientId && data.clientSecret) {
+              idcCredentials = {
+                clientId: data.clientId,
+                clientSecret: data.clientSecret,
+                region: data.region,
+                authMethod: data.authMethod,
+                profileArn: data.profileArn,
+              };
+            }
+          } else {
+            error = data.error || "Could not auto-detect token";
+          }
+        } catch (err) {
+          error = "Failed to auto-detect token";
+        } finally {
+          autoDetecting = false;
+        }
+      };
+
+      autoDetect();
+    });
+  });
+
+  const handleMethodSelect = (method) => {
+    selectedMethod = method;
+    error = null;
+  };
+
+  const handleBack = () => {
+    selectedMethod = null;
+    error = null;
+  };
+
+  const handleImportToken = async () => {
+    if (!refreshToken.trim()) {
+      error = "Please enter a refresh token";
+      return;
+    }
+
+    importing = true;
+    error = null;
+
+    try {
+      const res = await fetch("/api/oauth/kiro/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          refreshToken: refreshToken.trim(),
+          ...(idcCredentials || {}),
+        }),
+      });
+
+      const data = await res.json();
+
+      if (!res.ok) {
+        throw new Error(data.error || "Import failed");
+      }
+
+      // Success - notify parent to refresh connections
+      onMethodSelect("import");
+    } catch (err) {
+      error = err.message;
+    } finally {
+      importing = false;
+    }
+  };
+
+  const handleImportCliProxyJson = async () => {
+    if (!cliProxyJson.trim()) {
+      error = "Please paste CLIProxyAPI auth JSON";
+      return;
+    }
+
+    importing = true;
+    error = null;
+
+    try {
+      const res = await fetch("/api/oauth/kiro/import-cli-proxy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ json: cliProxyJson.trim() }),
+      });
+
+      const data = await res.json();
+
+      if (!res.ok) {
+        throw new Error(data.error || "CLIProxyAPI import failed");
+      }
+
+      onMethodSelect("import-cli-proxy");
+    } catch (err) {
+      error = err.message;
+    } finally {
+      importing = false;
+    }
+  };
+
+  const handleIdcContinue = () => {
+    if (!idcStartUrl.trim()) {
+      error = "Please enter your IDC start URL";
+      return;
+    }
+    onMethodSelect("idc", { startUrl: idcStartUrl.trim(), region: idcRegion });
+  };
+
+  const handleApiKeyImport = async () => {
+    if (!apiKey.trim()) {
+      error = "Please enter an API key";
+      return;
+    }
+
+    importing = true;
+    error = null;
+
+    try {
+      const res = await fetch("/api/oauth/kiro/api-key", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          apiKey: apiKey.trim(),
+          region: apiKeyRegion.trim() || "us-east-1",
+        }),
+      });
+
+      const data = await res.json();
+
+      if (!res.ok) {
+        throw new Error(data.error || "Import failed");
+      }
+
+      // Success - notify parent to refresh connections
+      onMethodSelect("api-key");
+    } catch (err) {
+      error = err.message;
+    } finally {
+      importing = false;
+    }
+  };
+
+  const handleSocialLogin = (provider) => {
+    onMethodSelect("social", { provider });
+  };
+</script>
+
+<Modal {isOpen} title="Connect Kiro" {onClose} size="lg">
+  <div class="flex flex-col gap-4">
+    <!-- Method Selection -->
+    {#if !selectedMethod}
+      <div class="space-y-3">
+        <p class="text-sm text-text-muted mb-4">
+          Choose your authentication method:
+        </p>
+
+        <!-- AWS Builder ID -->
+        <button
+          onclick={() => onMethodSelect("builder-id")}
+          class="w-full p-4 text-left border border-border rounded-lg hover:bg-sidebar transition-colors"
+        >
+          <div class="flex items-start gap-3">
+            <span class="material-symbols-outlined text-primary mt-0.5">shield</span>
+            <div class="flex-1">
+              <h3 class="font-semibold mb-1">AWS Builder ID</h3>
+              <p class="text-sm text-text-muted">
+                Recommended for most users. Free AWS account required.
+              </p>
+            </div>
+          </div>
+        </button>
+
+        <!-- AWS IAM Identity Center (IDC) -->
+        <button
+          onclick={() => handleMethodSelect("idc")}
+          class="w-full p-4 text-left border border-border rounded-lg hover:bg-sidebar transition-colors"
+        >
+          <div class="flex items-start gap-3">
+            <span class="material-symbols-outlined text-primary mt-0.5">business</span>
+            <div class="flex-1">
+              <h3 class="font-semibold mb-1">AWS IAM Identity Center</h3>
+              <p class="text-sm text-text-muted">
+                For enterprise users with custom AWS IAM Identity Center.
+              </p>
+            </div>
+          </div>
+        </button>
+
+        <!-- AWS API Key -->
+        <button
+          onclick={() => handleMethodSelect("api-key")}
+          class="w-full p-4 text-left border border-border rounded-lg hover:bg-sidebar transition-colors"
+        >
+          <div class="flex items-start gap-3">
+            <span class="material-symbols-outlined text-primary mt-0.5">key</span>
+            <div class="flex-1">
+              <h3 class="font-semibold mb-1">API Key</h3>
+              <p class="text-sm text-text-muted">
+                Use a long-lived Kiro/CodeWhisperer API key (headless auth).
+              </p>
+            </div>
+          </div>
+        </button>
+
+        <!-- Google Social Login - HIDDEN -->
+        <button
+          onclick={() => handleMethodSelect("social-google")}
+          class="hidden w-full p-4 text-left border border-border rounded-lg hover:bg-sidebar transition-colors"
+        >
+          <div class="flex items-start gap-3">
+            <span class="material-symbols-outlined text-primary mt-0.5">account_circle</span>
+            <div class="flex-1">
+              <h3 class="font-semibold mb-1">Google Account</h3>
+              <p class="text-sm text-text-muted">
+                Login with your Google account (manual callback).
+              </p>
+            </div>
+          </div>
+        </button>
+
+        <!-- GitHub Social Login - HIDDEN -->
+        <button
+          onclick={() => handleMethodSelect("social-github")}
+          class="hidden w-full p-4 text-left border border-border rounded-lg hover:bg-sidebar transition-colors"
+        >
+          <div class="flex items-start gap-3">
+            <span class="material-symbols-outlined text-primary mt-0.5">code</span>
+            <div class="flex-1">
+              <h3 class="font-semibold mb-1">GitHub Account</h3>
+              <p class="text-sm text-text-muted">
+                Login with your GitHub account (manual callback).
+              </p>
+            </div>
+          </div>
+        </button>
+
+        <!-- Import Token -->
+        <button
+          onclick={() => handleMethodSelect("import")}
+          class="w-full p-4 text-left border border-border rounded-lg hover:bg-sidebar transition-colors"
+        >
+          <div class="flex items-start gap-3">
+            <span class="material-symbols-outlined text-primary mt-0.5">file_upload</span>
+            <div class="flex-1">
+              <h3 class="font-semibold mb-1">Import Token</h3>
+              <p class="text-sm text-text-muted">
+                Paste refresh token from Kiro IDE.
+              </p>
+            </div>
+          </div>
+        </button>
+
+        <!-- Import CLIProxyAPI JSON -->
+        <button
+          onclick={() => handleMethodSelect("import-cli-proxy")}
+          class="w-full p-4 text-left border border-border rounded-lg hover:bg-sidebar transition-colors"
+        >
+          <div class="flex items-start gap-3">
+            <span class="material-symbols-outlined text-primary mt-0.5">data_object</span>
+            <div class="flex-1">
+              <h3 class="font-semibold mb-1">Import CLIProxyAPI JSON</h3>
+              <p class="text-sm text-text-muted">
+                Paste external_idp auth JSON from CLIProxyAPI/Kiro Microsoft login.
+              </p>
+            </div>
+          </div>
+        </button>
+      </div>
+    {/if}
+
+    <!-- IDC Configuration -->
+    {#if selectedMethod === "idc"}
+      <div class="space-y-4">
+        <div>
+          <label class="block text-sm font-medium mb-2">
+            IDC Start URL <span class="text-red-500">*</span>
+          </label>
+          <Input
+            value={idcStartUrl}
+            oninput={(e) => (idcStartUrl = e.target.value)}
+            placeholder="https://your-org.awsapps.com/start"
+            class="font-mono text-sm"
+          />
+          <p class="text-xs text-text-muted mt-1">
+            Your organization&apos;s AWS IAM Identity Center URL
+          </p>
+        </div>
+
+        <div>
+          <label class="block text-sm font-medium mb-2">
+            AWS Region
+          </label>
+          <Input
+            value={idcRegion}
+            oninput={(e) => (idcRegion = e.target.value)}
+            placeholder="us-east-1"
+            class="font-mono text-sm"
+          />
+          <p class="text-xs text-text-muted mt-1">
+            AWS region for your Identity Center (default: us-east-1)
+          </p>
+        </div>
+
+        {#if error}
+          <p class="text-sm text-red-600">{error}</p>
+        {/if}
+
+        <div class="flex gap-2">
+          <Button onclick={handleIdcContinue} fullWidth>
+            Continue
+          </Button>
+          <Button onclick={handleBack} variant="ghost" fullWidth>
+            Back
+          </Button>
+        </div>
+      </div>
+    {/if}
+
+    <!-- API Key -->
+    {#if selectedMethod === "api-key"}
+      <div class="space-y-4">
+        <div class="bg-blue-50 dark:bg-blue-900/20 p-3 rounded-lg border border-blue-200 dark:border-blue-800">
+          <div class="flex gap-2">
+            <span class="material-symbols-outlined text-blue-600 dark:text-blue-400">info</span>
+            <p class="text-sm text-blue-800 dark:text-blue-200">
+              Paste a long-lived Kiro/CodeWhisperer API key. It is validated
+              against AWS and stored directly as a bearer credential (no refresh).
+            </p>
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-sm font-medium mb-2">
+            API Key <span class="text-red-500">*</span>
+          </label>
+          <Input
+            value={apiKey}
+            oninput={(e) => (apiKey = e.target.value)}
+            placeholder="Paste your Kiro API key..."
+            class="font-mono text-sm"
+          />
+        </div>
+
+        <div>
+          <label class="block text-sm font-medium mb-2">
+            AWS Region
+          </label>
+          <Input
+            value={apiKeyRegion}
+            oninput={(e) => (apiKeyRegion = e.target.value)}
+            placeholder="us-east-1"
+            class="font-mono text-sm"
+          />
+          <p class="text-xs text-text-muted mt-1">
+            AWS region for the key (default: us-east-1)
+          </p>
+        </div>
+
+        {#if error}
+          <div class="bg-red-50 dark:bg-red-900/20 p-3 rounded-lg border border-red-200 dark:border-red-800">
+            <p class="text-sm text-red-600 dark:text-red-400">{error}</p>
+          </div>
+        {/if}
+
+        <div class="flex gap-2">
+          <Button onclick={handleApiKeyImport} fullWidth disabled={importing || !apiKey.trim()}>
+            {importing ? "Validating..." : "Add API Key"}
+          </Button>
+          <Button onclick={handleBack} variant="ghost" fullWidth>
+            Back
+          </Button>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Social Login Info (Google) -->
+    {#if selectedMethod === "social-google"}
+      <div class="space-y-4">
+        <div class="bg-amber-50 dark:bg-amber-900/20 p-4 rounded-lg border border-amber-200 dark:border-amber-800">
+          <div class="flex gap-2">
+            <span class="material-symbols-outlined text-amber-600 dark:text-amber-400">info</span>
+            <div class="flex-1 text-sm">
+              <p class="font-medium text-amber-900 dark:text-amber-100 mb-1">
+                Manual Callback Required
+              </p>
+              <p class="text-amber-800 dark:text-amber-200">
+                After login, you&apos;ll need to copy the callback URL from your browser and paste it back here.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex gap-2">
+          <Button onclick={() => handleSocialLogin("google")} fullWidth>
+            Continue with Google
+          </Button>
+          <Button onclick={handleBack} variant="ghost" fullWidth>
+            Back
+          </Button>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Social Login Info (GitHub) -->
+    {#if selectedMethod === "social-github"}
+      <div class="space-y-4">
+        <div class="bg-amber-50 dark:bg-amber-900/20 p-4 rounded-lg border border-amber-200 dark:border-amber-800">
+          <div class="flex gap-2">
+            <span class="material-symbols-outlined text-amber-600 dark:text-amber-400">info</span>
+            <div class="flex-1 text-sm">
+              <p class="font-medium text-amber-900 dark:text-amber-100 mb-1">
+                Manual Callback Required
+              </p>
+              <p class="text-amber-800 dark:text-amber-200">
+                After login, you&apos;ll need to copy the callback URL from your browser and paste it back here.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex gap-2">
+          <Button onclick={() => handleSocialLogin("github")} fullWidth>
+            Continue with GitHub
+          </Button>
+          <Button onclick={handleBack} variant="ghost" fullWidth>
+            Back
+          </Button>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Import Token -->
+    {#if selectedMethod === "import"}
+      <div class="space-y-4">
+        <!-- Auto-detecting state -->
+        {#if autoDetecting}
+          <div class="text-center py-6">
+            <div class="size-16 mx-auto mb-4 rounded-full bg-brand-500/10 flex items-center justify-center">
+              <span class="material-symbols-outlined text-3xl text-primary animate-spin">
+                progress_activity
+              </span>
+            </div>
+            <h3 class="text-lg font-semibold mb-2">Auto-detecting token...</h3>
+            <p class="text-sm text-text-muted">
+              Reading from AWS SSO cache
+            </p>
+          </div>
+        {/if}
+
+        <!-- Form (shown after auto-detect completes) -->
+        {#if !autoDetecting}
+          <!-- Success message if auto-detected -->
+          {#if autoDetected}
+            <div class="bg-green-50 dark:bg-green-900/20 p-3 rounded-lg border border-green-200 dark:border-green-800">
+              <div class="flex gap-2">
+                <span class="material-symbols-outlined text-green-600 dark:text-green-400">check_circle</span>
+                <p class="text-sm text-green-800 dark:text-green-200">
+                  Token auto-detected from Kiro IDE successfully!
+                </p>
+              </div>
+            </div>
+          {/if}
+
+          <!-- Info message if not auto-detected -->
+          {#if !autoDetected && !error}
+            <div class="bg-blue-50 dark:bg-blue-900/20 p-3 rounded-lg border border-blue-200 dark:border-blue-800">
+              <div class="flex gap-2">
+                <span class="material-symbols-outlined text-blue-600 dark:text-blue-400">info</span>
+                <p class="text-sm text-blue-800 dark:text-blue-200">
+                  Kiro IDE not detected. Please paste your refresh token manually.
+                </p>
+              </div>
+            </div>
+          {/if}
+
+          <div>
+            <label class="block text-sm font-medium mb-2">
+              Refresh Token <span class="text-red-500">*</span>
+            </label>
+            <Input
+              value={refreshToken}
+              oninput={(e) => (refreshToken = e.target.value)}
+              placeholder="Token will be auto-filled..."
+              class="font-mono text-sm"
+            />
+          </div>
+
+          {#if error}
+            <div class="bg-red-50 dark:bg-red-900/20 p-3 rounded-lg border border-red-200 dark:border-red-800">
+              <p class="text-sm text-red-600 dark:text-red-400">{error}</p>
+            </div>
+          {/if}
+
+          <div class="flex gap-2">
+            <Button onclick={handleImportToken} fullWidth disabled={importing || !refreshToken.trim()}>
+              {importing ? "Importing..." : "Import Token"}
+            </Button>
+            <Button onclick={handleBack} variant="ghost" fullWidth>
+              Back
+            </Button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Import CLIProxyAPI JSON -->
+    {#if selectedMethod === "import-cli-proxy"}
+      <div class="space-y-4">
+        <div class="bg-blue-50 dark:bg-blue-900/20 p-3 rounded-lg border border-blue-200 dark:border-blue-800">
+          <div class="flex gap-2">
+            <span class="material-symbols-outlined text-blue-600 dark:text-blue-400">info</span>
+            <p class="text-sm text-blue-800 dark:text-blue-200">
+              Paste the Kiro CLIProxyAPI auth JSON containing auth_method=external_idp. Only Microsoft login token endpoints are accepted.
+            </p>
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-sm font-medium mb-2">
+            CLIProxyAPI Auth JSON <span class="text-red-500">*</span>
+          </label>
+          <textarea
+            value={cliProxyJson}
+            oninput={(e) => (cliProxyJson = e.target.value)}
+            placeholder={'{"auth_method":"external_idp","access_token":"...","refresh_token":"...","client_id":"...","token_endpoint":"https://login.microsoftonline.com/.../oauth2/v2.0/token","profile_arn":"...","scopes":"..."}'}
+            class="min-h-40 w-full rounded-md border border-border bg-background p-3 font-mono text-sm outline-none focus:border-primary"
+          ></textarea>
+        </div>
+
+        {#if error}
+          <div class="bg-red-50 dark:bg-red-900/20 p-3 rounded-lg border border-red-200 dark:border-red-800">
+            <p class="text-sm text-red-600 dark:text-red-400">{error}</p>
+          </div>
+        {/if}
+
+        <div class="flex gap-2">
+          <Button onclick={handleImportCliProxyJson} fullWidth disabled={importing || !cliProxyJson.trim()}>
+            {importing ? "Importing..." : "Import CLIProxyAPI JSON"}
+          </Button>
+          <Button onclick={handleBack} variant="ghost" fullWidth>
+            Back
+          </Button>
+        </div>
+      </div>
+    {/if}
+  </div>
+</Modal>

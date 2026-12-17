@@ -1,16 +1,24 @@
-//! Host CLI tool configuration readers/writers, profiles, Cowork MCP registry,
-//! and Antigravity MITM alias management
+//! Host CLI tool configuration readers/writers, profiles, Cowork MCP registry/tools,
+//! and Antigravity MITM manager/aliases
 //! (reference: `src/app/api/cli-tools/**/route.js`).
 
+pub mod claude;
+pub mod codex;
+pub mod common;
+pub mod cowork;
+pub mod grok_build;
+pub mod hermes;
+pub mod mitm;
+pub mod opencode;
+pub mod toml_codec;
+pub mod tools_misc;
+
 use crate::error::json_response;
-use crate::state::AppState;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
-use std::path::PathBuf;
 
+/// All 19 CLI tools tracked by `GET /api/cli-tools/all-statuses` and `9router show`.
 pub const ALL_CLI_TOOLS: &[&str] = &[
     "claude",
     "codex",
@@ -33,394 +41,270 @@ pub const ALL_CLI_TOOLS: &[&str] = &[
     "codewhale",
 ];
 
-/// Resolve the standard local configuration file path for each supported CLI tool.
-pub fn cli_tool_config_path(tool: &str) -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
-    let rel = match tool {
-        "claude" => ".claude/settings.json",
-        "codex" => ".codex/config.toml",
-        "opencode" => ".config/opencode/opencode.json",
-        "droid" => ".factory/settings.json",
-        "openclaw" => ".openclaw/config.json",
-        "hermes" => ".hermes/config.json",
-        "cowork" => ".cowork/settings.json",
-        "cline" => ".cline/settings.json",
-        "kilo" => ".kilocode/settings.json",
-        "deepseek-tui" => ".deepseek-tui/config.json",
-        "jcode" => ".jcode/config.json",
-        "grok-build" => ".grok-build/config.json",
-        "devin" => ".devin/config.json",
-        "pi" => ".pi/config.json",
-        "omp" => ".omp/config.json",
-        "crush" => ".crush/config.json",
-        "forge" => ".forge/config.json",
-        "smelt" => ".smelt/config.json",
-        "codewhale" => ".codewhale/config.json",
-        _ => return None,
+/// Inspect a single CLI tool's local configuration (used by `9router show`).
+pub async fn inspect_cli_tool(tool: &str) -> Value {
+    let raw = match tool {
+        "claude" => claude::get_status_value().await,
+        "codex" => codex::get_status_value().await,
+        "opencode" => opencode::opencode_status_value().await,
+        "droid" => opencode::droid_status_value().await,
+        "openclaw" => opencode::openclaw_status_value().await,
+        "hermes" => hermes::get_status_value(None).await.map(|(_, v)| v),
+        "cowork" => cowork::get_status_value().await,
+        "cline" => tools_misc::cline_status_value().await,
+        "kilo" => tools_misc::kilo_status_value().await,
+        "deepseek-tui" => tools_misc::deepseek_tui_status_value().await,
+        "jcode" => tools_misc::jcode_status_value().await,
+        "grok-build" => grok_build::get_status_value().await,
+        "devin" => tools_misc::devin_status_value().await,
+        "pi" => tools_misc::pi_status_value().await,
+        "omp" => tools_misc::omp_status_value().await,
+        "crush" => tools_misc::crush_status_value().await,
+        "forge" => tools_misc::forge_status_value().await,
+        "smelt" => tools_misc::smelt_status_value().await,
+        "codewhale" => tools_misc::codewhale_status_value().await,
+        other => Err(format!("Unsupported CLI tool: {other}")),
     };
-    Some(home.join(rel))
+    match raw {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.entry("tool".to_string()).or_insert_with(|| json!(tool));
+                let has_9r = obj
+                    .get("has9Router")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                obj.entry("configured".to_string())
+                    .or_insert_with(|| json!(has_9r));
+            }
+            val
+        }
+        Err(err) => json!({
+            "tool": tool,
+            "installed": false,
+            "configured": false,
+            "error": err,
+        }),
+    }
 }
 
-/// Inspect a single CLI tool's local configuration status.
-pub fn inspect_cli_tool(tool: &str) -> Value {
-    let Some(path) = cli_tool_config_path(tool) else {
-        return json!({ "tool": tool, "installed": false, "configured": false });
-    };
-    let exists = path.exists();
-    let content = if exists {
-        std::fs::read_to_string(&path).ok()
-    } else {
-        None
-    };
-    let parsed = content
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let points_to_9router = content
-        .as_deref()
-        .is_some_and(|s| s.contains("20128") || s.contains("9router") || s.contains("ninerouter"));
-    json!({
-        "tool": tool,
-        "installed": exists || path.parent().is_some_and(|p| p.exists()),
-        "configured": points_to_9router,
-        "hasConfigFile": exists,
-        "configPath": path.to_string_lossy(),
-        "settings": parsed,
-    })
-}
-
-/// Write/merge 9Router endpoint settings into a local CLI tool's config file.
-pub fn apply_cli_tool_config(
+/// Apply 9Router endpoint/API-key/model configuration to a local CLI tool
+/// (used by `9router connect`).
+pub async fn apply_cli_tool_config(
     tool: &str,
     base_url: &str,
     api_key: Option<&str>,
     model: Option<&str>,
-    extra: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
-    let path = cli_tool_config_path(tool).ok_or_else(|| format!("Unknown CLI tool: {tool}"))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-
-    if tool == "codex" {
-        let mut lines = vec![
-            format!("model_provider = \"9router\""),
-            format!("model = \"{}\"", model.unwrap_or("codex/gpt-5.3-codex")),
-            String::new(),
-            "[model_providers.9router]".to_string(),
-            "name = \"9Router\"".to_string(),
-            format!("base_url = \"{}\"", base_url.trim_end_matches('/')),
-            "wire_api = \"responses\"".to_string(),
-        ];
-        if let Some(key) = api_key.filter(|s| !s.is_empty()) {
-            lines.push(format!(
-                "env_key = \"OPENAI_API_KEY\" # key={}",
-                &key[..key.len().min(6)]
-            ));
-        }
-        std::fs::write(&path, lines.join("\n")).map_err(|e| e.to_string())?;
-        return Ok(inspect_cli_tool(tool));
-    }
-
-    let mut existing = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-
-    if tool == "claude" {
-        let env = existing
-            .entry("env".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(env_obj) = env.as_object_mut() {
-            env_obj.insert("ANTHROPIC_BASE_URL".into(), json!(base_url));
-            if let Some(k) = api_key.filter(|s| !s.is_empty()) {
-                env_obj.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(k));
+    let key = api_key.unwrap_or_default();
+    let effective_model = model.unwrap_or("default");
+    match tool {
+        "claude" => {
+            let mut env = Map::new();
+            env.insert("ANTHROPIC_BASE_URL".into(), json!(base_url));
+            if !key.is_empty() {
+                env.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(key));
             }
             if let Some(m) = model.filter(|s| !s.is_empty()) {
-                env_obj.insert("ANTHROPIC_MODEL".into(), json!(m));
+                env.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), json!(m));
             }
+            let body = serde_json::to_vec(&json!({ "env": env })).map_err(|e| e.to_string())?;
+            let resp = claude::post(Bytes::from(body)).await;
+            extract_cli_apply_response(tool, resp).await
         }
+        "codex" => {
+            let body = serde_json::to_vec(&json!({
+                "baseUrl": base_url,
+                "apiKey": if key.is_empty() { "sk_9router" } else { key },
+                "model": effective_model,
+            }))
+            .map_err(|e| e.to_string())?;
+            let resp = codex::settings_post(Bytes::from(body)).await;
+            extract_cli_apply_response(tool, resp).await
+        }
+        "opencode" => {
+            let models = vec![Value::String(effective_model.to_string())];
+            opencode::opencode_apply_with_key(base_url, key, &models, Some(effective_model), None)
+                .await
+        }
+        "cline" => {
+            let body = serde_json::to_vec(&json!({
+                "baseUrl": base_url,
+                "apiKey": key,
+                "model": effective_model,
+            }))
+            .map_err(|e| e.to_string())?;
+            let resp = tools_misc::cline_post(Bytes::from(body)).await;
+            extract_cli_apply_response(tool, resp).await
+        }
+        "kilo" => {
+            let body = serde_json::to_vec(&json!({
+                "baseUrl": base_url,
+                "apiKey": key,
+                "model": effective_model,
+            }))
+            .map_err(|e| e.to_string())?;
+            let resp = tools_misc::kilo_post(Bytes::from(body)).await;
+            extract_cli_apply_response(tool, resp).await
+        }
+        "jcode" => {
+            let body = serde_json::to_vec(&json!({
+                "baseUrl": base_url,
+                "apiKey": key,
+                "model": effective_model,
+            }))
+            .map_err(|e| e.to_string())?;
+            let resp = tools_misc::jcode_post(Bytes::from(body)).await;
+            extract_cli_apply_response(tool, resp).await
+        }
+        other => Err(format!(
+            "Offline CLI connect is not supported for '{other}'; configure it from the dashboard"
+        )),
+    }
+}
+
+async fn extract_cli_apply_response(tool: &str, resp: Response) -> Result<Value, String> {
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .map_err(|e| e.to_string())?;
+    let val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "tool": tool }));
+    if status.is_success() {
+        Ok(val)
     } else {
-        existing.insert("baseUrl".into(), json!(base_url));
-        if let Some(k) = api_key.filter(|s| !s.is_empty()) {
-            existing.insert("apiKey".into(), json!(k));
-        }
-        if let Some(m) = model.filter(|s| !s.is_empty()) {
-            existing.insert("model".into(), json!(m));
-        }
+        let msg = val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Failed to apply settings");
+        Err(msg.to_string())
     }
-    if let Some(extra_map) = extra {
-        for (k, v) in extra_map {
-            if !matches!(k.as_str(), "baseUrl" | "apiKey" | "model") {
-                existing.insert(k.clone(), v.clone());
-            }
-        }
-    }
-
-    let serialized =
-        serde_json::to_string_pretty(&Value::Object(existing)).map_err(|e| e.to_string())?;
-    std::fs::write(&path, serialized).map_err(|e| e.to_string())?;
-    Ok(inspect_cli_tool(tool))
 }
 
-fn remove_cli_tool_config(tool: &str) -> Result<(), String> {
-    let path = cli_tool_config_path(tool).ok_or_else(|| format!("Unknown CLI tool: {tool}"))?;
-    if !path.exists() {
-        return Ok(());
-    }
-    if tool == "claude" {
-        if let Ok(txt) = std::fs::read_to_string(&path) {
-            if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&txt) {
-                if let Some(env) = obj.get_mut("env").and_then(Value::as_object_mut) {
-                    env.remove("ANTHROPIC_BASE_URL");
-                    env.remove("ANTHROPIC_AUTH_TOKEN");
-                    env.remove("ANTHROPIC_MODEL");
-                }
-                if let Ok(s) = serde_json::to_string_pretty(&Value::Object(obj)) {
-                    std::fs::write(&path, s).map_err(|e| e.to_string())?;
-                }
-                return Ok(());
-            }
-        }
-    }
-    let _ = std::fs::remove_file(&path);
-    Ok(())
-}
+// ── Explicit per-route handler re-exports (all 27 reference routes) ──────────
 
-/// `GET /api/cli-tools/all-statuses` — inspect all 19 CLI tools in one call.
+pub use claude::{
+    delete as claude_settings_delete, get as claude_settings_get, post as claude_settings_post,
+};
+pub use codex::{
+    profiles_delete as codex_profiles_delete, profiles_get as codex_profiles_get,
+    profiles_post as codex_profiles_post, settings_delete as codex_settings_delete,
+    settings_get as codex_settings_get, settings_post as codex_settings_post,
+};
+pub use cowork::{
+    mcp_registry_get as cowork_mcp_registry, mcp_tools_post as cowork_mcp_tools,
+    settings_delete as cowork_settings_delete, settings_get as cowork_settings_get,
+    settings_post as cowork_settings_post,
+};
+pub use grok_build::{
+    delete as grok_build_settings_delete, get as grok_build_settings_get,
+    post as grok_build_settings_post,
+};
+pub use hermes::{
+    profiles_get as hermes_profiles_get, settings_delete as hermes_settings_delete,
+    settings_get as hermes_settings_get, settings_post as hermes_settings_post,
+};
+pub use mitm::{
+    alias_get as antigravity_mitm_alias_get, alias_put as antigravity_mitm_alias_put,
+    mitm_delete as antigravity_mitm_delete, mitm_get as antigravity_mitm_get,
+    mitm_patch as antigravity_mitm_patch, mitm_post as antigravity_mitm_post,
+};
+pub use opencode::{
+    droid_delete as droid_settings_delete, droid_get as droid_settings_get,
+    droid_post as droid_settings_post, openclaw_delete as openclaw_settings_delete,
+    openclaw_get as openclaw_settings_get, openclaw_post as openclaw_settings_post,
+    opencode_delete as opencode_settings_delete, opencode_get as opencode_settings_get,
+    opencode_patch as opencode_settings_patch, opencode_post as opencode_settings_post,
+};
+pub use tools_misc::{
+    cline_delete as cline_settings_delete, cline_get as cline_settings_get,
+    cline_post as cline_settings_post, codewhale_delete as codewhale_settings_delete,
+    codewhale_get as codewhale_settings_get, codewhale_post as codewhale_settings_post,
+    copilot_delete as copilot_settings_delete, copilot_get as copilot_settings_get,
+    copilot_post as copilot_settings_post, crush_delete as crush_settings_delete,
+    crush_get as crush_settings_get, crush_post as crush_settings_post,
+    deepseek_tui_delete as deepseek_tui_settings_delete,
+    deepseek_tui_get as deepseek_tui_settings_get, deepseek_tui_post as deepseek_tui_settings_post,
+    devin_get as devin_settings_get, forge_delete as forge_settings_delete,
+    forge_get as forge_settings_get, forge_post as forge_settings_post,
+    jcode_delete as jcode_settings_delete, jcode_get as jcode_settings_get,
+    jcode_post as jcode_settings_post, kilo_delete as kilo_settings_delete,
+    kilo_get as kilo_settings_get, kilo_post as kilo_settings_post,
+    omp_delete as omp_settings_delete, omp_get as omp_settings_get, omp_post as omp_settings_post,
+    pi_delete as pi_settings_delete, pi_get as pi_settings_get, pi_post as pi_settings_post,
+    smelt_delete as smelt_settings_delete, smelt_get as smelt_settings_get,
+    smelt_post as smelt_settings_post,
+};
+
+/// `GET /api/cli-tools/all-statuses` — gather all 19 CLI tool statuses in one round-trip
+/// (reference: `src/app/api/cli-tools/all-statuses/route.js`, exact key order).
 pub async fn all_statuses() -> Response {
+    let (
+        claude_res,
+        codex_res,
+        opencode_res,
+        droid_res,
+        openclaw_res,
+        hermes_res,
+        cowork_res,
+        cline_res,
+        kilo_res,
+        deepseek_tui_res,
+        jcode_res,
+        grok_build_res,
+        devin_res,
+        pi_res,
+        omp_res,
+        crush_res,
+        forge_res,
+        smelt_res,
+        codewhale_res,
+    ) = tokio::join!(
+        claude::get_status_value(),
+        codex::get_status_value(),
+        opencode::opencode_status_value(),
+        opencode::droid_status_value(),
+        opencode::openclaw_status_value(),
+        hermes::get_status_value(None),
+        cowork::get_status_value(),
+        tools_misc::cline_status_value(),
+        tools_misc::kilo_status_value(),
+        tools_misc::deepseek_tui_status_value(),
+        tools_misc::jcode_status_value(),
+        grok_build::get_status_value(),
+        tools_misc::devin_status_value(),
+        tools_misc::pi_status_value(),
+        tools_misc::omp_status_value(),
+        tools_misc::crush_status_value(),
+        tools_misc::forge_status_value(),
+        tools_misc::smelt_status_value(),
+        tools_misc::codewhale_status_value(),
+    );
+
     let mut out = Map::new();
-    for &tool in ALL_CLI_TOOLS {
-        out.insert(tool.to_string(), inspect_cli_tool(tool));
-    }
+    out.insert("claude".into(), claude_res.unwrap_or(Value::Null));
+    out.insert("codex".into(), codex_res.unwrap_or(Value::Null));
+    out.insert("opencode".into(), opencode_res.unwrap_or(Value::Null));
+    out.insert("droid".into(), droid_res.unwrap_or(Value::Null));
+    out.insert("openclaw".into(), openclaw_res.unwrap_or(Value::Null));
+    out.insert(
+        "hermes".into(),
+        hermes_res.map(|(_, v)| v).unwrap_or(Value::Null),
+    );
+    out.insert("cowork".into(), cowork_res.unwrap_or(Value::Null));
+    out.insert("cline".into(), cline_res.unwrap_or(Value::Null));
+    out.insert("kilo".into(), kilo_res.unwrap_or(Value::Null));
+    out.insert(
+        "deepseek-tui".into(),
+        deepseek_tui_res.unwrap_or(Value::Null),
+    );
+    out.insert("jcode".into(), jcode_res.unwrap_or(Value::Null));
+    out.insert("grok-build".into(), grok_build_res.unwrap_or(Value::Null));
+    out.insert("devin".into(), devin_res.unwrap_or(Value::Null));
+    out.insert("pi".into(), pi_res.unwrap_or(Value::Null));
+    out.insert("omp".into(), omp_res.unwrap_or(Value::Null));
+    out.insert("crush".into(), crush_res.unwrap_or(Value::Null));
+    out.insert("forge".into(), forge_res.unwrap_or(Value::Null));
+    out.insert("smelt".into(), smelt_res.unwrap_or(Value::Null));
+    out.insert("codewhale".into(), codewhale_res.unwrap_or(Value::Null));
+
     json_response(200, &Value::Object(out), &[])
-}
-
-fn parse_tool_slug(slug: &str) -> Option<&'static str> {
-    let base = slug.strip_suffix("-settings")?;
-    ALL_CLI_TOOLS.iter().copied().find(|t| *t == base)
-}
-
-/// `GET /api/cli-tools/{slug}` (handles all 19 `*-settings` routes).
-pub async fn cli_tool_settings_get(Path(slug): Path<String>) -> Response {
-    let Some(tool) = parse_tool_slug(&slug) else {
-        return json_response(
-            404,
-            &json!({ "error": format!("Unknown CLI tool route: {slug}") }),
-            &[],
-        );
-    };
-    json_response(200, &inspect_cli_tool(tool), &[])
-}
-
-/// `POST` / `PATCH /api/cli-tools/{slug}` (handles all 19 `*-settings` routes + `opencode-settings` PATCH).
-pub async fn cli_tool_settings_post(
-    State(state): State<AppState>,
-    Path(slug): Path<String>,
-    body_bytes: Bytes,
-) -> Response {
-    let Some(tool) = parse_tool_slug(&slug) else {
-        return json_response(
-            404,
-            &json!({ "error": format!("Unknown CLI tool route: {slug}") }),
-            &[],
-        );
-    };
-    let body = serde_json::from_slice::<Value>(&body_bytes).unwrap_or_else(|_| json!({}));
-    let base_url = body
-        .get("baseUrl")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{}/v1", state.config.base_url.trim_end_matches('/')));
-    let api_key = body.get("apiKey").and_then(Value::as_str);
-    let model = body.get("model").and_then(Value::as_str);
-    match apply_cli_tool_config(tool, &base_url, api_key, model, body.as_object()) {
-        Ok(status) => json_response(200, &json!({ "success": true, "status": status }), &[]),
-        Err(e) => json_response(500, &json!({ "error": e }), &[]),
-    }
-}
-
-/// `DELETE /api/cli-tools/{slug}` (reverts 9Router config from the local CLI tool).
-pub async fn cli_tool_settings_delete(Path(slug): Path<String>) -> Response {
-    let Some(tool) = parse_tool_slug(&slug) else {
-        return json_response(
-            404,
-            &json!({ "error": format!("Unknown CLI tool route: {slug}") }),
-            &[],
-        );
-    };
-    match remove_cli_tool_config(tool) {
-        Ok(()) => json_response(200, &json!({ "success": true, "tool": tool }), &[]),
-        Err(e) => json_response(500, &json!({ "error": e }), &[]),
-    }
-}
-
-/// `GET /api/cli-tools/codex-profiles` & `GET /api/cli-tools/hermes-profiles`
-pub async fn codex_profiles_get(State(state): State<AppState>) -> Response {
-    let profiles = state
-        .db
-        .kv_get(crate::db::kv::scope::SETTINGS_META, "codexProfiles")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| json!([]));
-    json_response(200, &json!({ "profiles": profiles }), &[])
-}
-
-pub async fn codex_profiles_post(State(state): State<AppState>, body_bytes: Bytes) -> Response {
-    let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
-        return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
-    };
-    let mut profiles = state
-        .db
-        .kv_get(crate::db::kv::scope::SETTINGS_META, "codexProfiles")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
-    let name = body
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("default")
-        .to_string();
-    profiles.retain(|p| p.get("name").and_then(Value::as_str) != Some(name.as_str()));
-    profiles.push(body);
-    let _ = state
-        .db
-        .kv_set(
-            crate::db::kv::scope::SETTINGS_META,
-            "codexProfiles",
-            Value::Array(profiles.clone()),
-        )
-        .await;
-    json_response(200, &json!({ "success": true, "profiles": profiles }), &[])
-}
-
-pub async fn codex_profiles_delete(
-    State(state): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let name = q.get("name").cloned().unwrap_or_default();
-    let mut profiles = state
-        .db
-        .kv_get(crate::db::kv::scope::SETTINGS_META, "codexProfiles")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
-    profiles.retain(|p| p.get("name").and_then(Value::as_str) != Some(name.as_str()));
-    let _ = state
-        .db
-        .kv_set(
-            crate::db::kv::scope::SETTINGS_META,
-            "codexProfiles",
-            Value::Array(profiles),
-        )
-        .await;
-    json_response(200, &json!({ "success": true }), &[])
-}
-
-pub async fn hermes_profiles_get() -> Response {
-    let status = inspect_cli_tool("hermes");
-    json_response(200, &json!({ "profiles": [], "hermes": status }), &[])
-}
-
-/// `GET /api/cli-tools/cowork-mcp-registry` & `POST /api/cli-tools/cowork-mcp-tools`
-pub async fn cowork_mcp_registry(State(state): State<AppState>) -> Response {
-    let reg = state
-        .db
-        .kv_get(crate::db::kv::scope::SETTINGS_META, "coworkMcpRegistry")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| json!({ "servers": [] }));
-    json_response(200, &reg, &[])
-}
-
-pub async fn cowork_mcp_tools(body_bytes: Bytes) -> Response {
-    let body = serde_json::from_slice::<Value>(&body_bytes).unwrap_or_else(|_| json!({}));
-    json_response(
-        200,
-        &json!({
-            "server": body.get("server").cloned().unwrap_or(Value::Null),
-            "tools": [],
-        }),
-        &[],
-    )
-}
-
-/// `GET / POST / DELETE /api/cli-tools/antigravity-mitm` — local MITM status & alias endpoints.
-pub async fn antigravity_mitm_get(State(state): State<AppState>) -> Response {
-    let aliases = state.db.get_mitm_aliases().await.unwrap_or_default();
-    json_response(
-        200,
-        &json!({
-            "running": false,
-            "certInstalled": false,
-            "hostsConfigured": false,
-            "aliases": aliases,
-            "note": "Privileged port-443 MITM requires OS administrator privileges; alias mapping is persisted in SQLite."
-        }),
-        &[],
-    )
-}
-
-pub async fn antigravity_mitm_post() -> Response {
-    json_response(
-        200,
-        &json!({
-            "running": false,
-            "requiresElevation": true,
-            "message": "Antigravity MITM port-443 listener requires elevated host privileges."
-        }),
-        &[],
-    )
-}
-
-pub async fn antigravity_mitm_delete() -> Response {
-    json_response(200, &json!({ "success": true, "running": false }), &[])
-}
-
-/// `GET / PUT / DELETE /api/cli-tools/antigravity-mitm/alias`
-pub async fn antigravity_mitm_alias_get(State(state): State<AppState>) -> Response {
-    let aliases = state.db.get_mitm_aliases().await.unwrap_or_default();
-    json_response(200, &json!({ "aliases": aliases }), &[])
-}
-
-pub async fn antigravity_mitm_alias_put(
-    State(state): State<AppState>,
-    body_bytes: Bytes,
-) -> Response {
-    let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
-        return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
-    };
-    let tool = body
-        .get("tool")
-        .and_then(Value::as_str)
-        .unwrap_or("antigravity")
-        .to_string();
-    let aliases = body.get("aliases").cloned().unwrap_or(body);
-    match state.db.set_mitm_alias(&tool, aliases.clone()).await {
-        Ok(()) => json_response(
-            200,
-            &json!({ "success": true, "tool": tool, "aliases": aliases }),
-            &[],
-        ),
-        Err(e) => json_response(500, &json!({ "error": e.to_string() }), &[]),
-    }
-}
-
-pub async fn antigravity_mitm_alias_delete(
-    State(state): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let tool = q.get("tool").map(String::as_str).unwrap_or("antigravity");
-    let _ = state
-        .db
-        .kv_remove(crate::db::kv::scope::MITM_ALIAS, tool)
-        .await;
-    json_response(200, &json!({ "success": true }), &[])
 }

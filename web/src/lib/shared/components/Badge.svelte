@@ -1,0 +1,58 @@
+<script>
+  import { cn } from "$lib/shared/utils/cn";
+
+  const variants = {
+    default: "bg-surface-2 text-text-muted",
+    neutral: "bg-surface-2 text-text-muted",
+    primary: "bg-brand-500/10 text-brand-700 dark:text-brand-300",
+    success: "bg-green-500/10 text-green-700 dark:text-green-400",
+    warning: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
+    error: "bg-red-500/10 text-red-700 dark:text-red-400",
+    info: "bg-blue-500/10 text-blue-700 dark:text-blue-400",
+  };
+
+  const sizes = {
+    sm: "px-2 py-0.5 text-[10px]",
+    md: "px-2.5 py-1 text-xs",
+    lg: "px-3 py-1.5 text-sm",
+  };
+
+  let {
+    children,
+    variant = "default",
+    size = "md",
+    dot = false,
+    icon = undefined,
+    class: className = undefined,
+    className: classNameProp = undefined,
+  } = $props();
+</script>
+
+<span
+  class={cn(
+    "inline-flex items-center gap-1.5 rounded-full font-semibold",
+    "border border-black/[0.06] dark:border-white/10",
+    variants[variant],
+    sizes[size],
+    className,
+    classNameProp
+  )}
+>
+  {#if dot}
+    <span
+      class={cn(
+        "size-1.5 rounded-full",
+        variant === "success" && "bg-green-500",
+        variant === "warning" && "bg-yellow-500",
+        variant === "error" && "bg-red-500",
+        variant === "info" && "bg-blue-500",
+        variant === "primary" && "bg-brand-500",
+        variant === "default" && "bg-gray-500"
+      )}
+    ></span>
+  {/if}
+  {#if icon}
+    <span class="material-symbols-outlined text-[14px]">{icon}</span>
+  {/if}
+  {@render children?.()}
+</span>

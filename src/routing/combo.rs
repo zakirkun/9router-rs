@@ -6,6 +6,7 @@ use crate::error::{format_retry_after, json_response, unavailable_response};
 use crate::routing::capacity_adapter::{detect_required_capabilities, reorder_by_capabilities};
 use crate::routing::fallback::check_fallback_error;
 use crate::routing::model::parse_model;
+use crate::stream::sse::{parse_sse_line, ParsedLine};
 use crate::translator::formats::claude::classify_claude_error;
 use crate::util::parse_iso_ms;
 use axum::body::{Body, Bytes};
@@ -291,7 +292,12 @@ pub fn parse_smart_route_answer(json: &Value, candidates: &[String]) -> Option<S
     // Try parsing JSON block inside text
     let json_slice = trimmed
         .find('{')
-        .and_then(|start| trimmed.rfind('}').map(|end| &trimmed[start..=end]))
+        .and_then(|start| {
+            trimmed
+                .rfind('}')
+                .filter(|&end| end >= start)
+                .and_then(|end| trimmed.get(start..=end))
+        })
         .unwrap_or(trimmed);
     if let Ok(inner) = serde_json::from_str::<Value>(json_slice) {
         if let Some(c) = inner
@@ -451,129 +457,299 @@ where
     .await
 }
 
-fn sse_chunk_has_usable_content(text: &str) -> bool {
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        let Some(rest) = trimmed.strip_prefix("data:") else {
-            continue;
-        };
-        let payload = rest.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(payload) else {
-            continue;
-        };
-        // OpenAI chat delta
-        if let Some(delta) = v
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("delta"))
-        {
-            if delta
-                .get("content")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-                || delta
-                    .get("reasoning_content")
-                    .or_else(|| delta.get("reasoning"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-                || delta
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty())
-            {
-                return true;
-            }
-        }
-        // Claude SSE delta
-        if let Some(delta) = v.get("delta") {
-            if delta
-                .get("text")
-                .or_else(|| delta.get("thinking"))
-                .or_else(|| delta.get("partial_json"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-            {
-                return true;
-            }
-        }
-        if v.get("type").and_then(Value::as_str) == Some("content_block_start")
-            && v.get("content_block")
-                .and_then(|b| b.get("type"))
-                .and_then(Value::as_str)
-                == Some("tool_use")
-        {
-            return true;
-        }
-        // OpenAI Responses API deltas
-        if matches!(
-            v.get("type").and_then(Value::as_str),
-            Some(
-                "response.output_text.delta"
-                    | "response.function_call_arguments.delta"
-                    | "response.reasoning_summary_text.delta"
-                    | "response.content_part.added"
-            )
-        ) {
-            return true;
-        }
-        // Gemini candidates
-        if v.get("candidates")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("content"))
-            .and_then(|c| c.get("parts"))
-            .and_then(Value::as_array)
-            .is_some_and(|parts| !parts.is_empty())
+const DEFAULT_EMPTY_PEEK_DEADLINE: Duration = Duration::from_secs(45);
+
+fn non_empty_str(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+}
+
+/// `deltaHasClientContent(delta)` (`open-sse/services/emptyFailover.js:36-45`):
+/// Answer text and tool calls count as content; `role` and `reasoning`/`reasoning_content` do NOT.
+fn delta_has_client_content(delta: &Value) -> bool {
+    let Some(obj) = delta.as_object() else {
+        return false;
+    };
+    if let Some(c) = obj.get("content") {
+        if c.as_str().is_some_and(|s| !s.is_empty()) || c.as_array().is_some_and(|a| !a.is_empty())
         {
             return true;
         }
     }
+    if obj
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return true;
+    }
+    if non_empty_str(obj.get("output_text")) {
+        return true;
+    }
     false
 }
 
+fn inspect_claude_sse_event(v: &Value) -> (bool, Option<String>) {
+    let mut content = false;
+    let mut finish_reason = None;
+    match v.get("type").and_then(Value::as_str) {
+        Some("content_block_delta") => {
+            if let Some(d) = v.get("delta") {
+                match d.get("type").and_then(Value::as_str) {
+                    Some("text_delta") if non_empty_str(d.get("text")) => content = true,
+                    Some("input_json_delta") if non_empty_str(d.get("partial_json")) => {
+                        content = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some("content_block_start") => {
+            if let Some(b) = v.get("content_block") {
+                match b.get("type").and_then(Value::as_str) {
+                    Some("tool_use") => content = true,
+                    Some("text") if non_empty_str(b.get("text")) => content = true,
+                    _ => {}
+                }
+            }
+        }
+        Some("message_delta") => {
+            if let Some(sr) = v
+                .get("delta")
+                .and_then(|d| d.get("stop_reason"))
+                .and_then(Value::as_str)
+            {
+                let mapped = match sr {
+                    "refusal" => "content_filter",
+                    "end_turn" | "stop_sequence" => "stop",
+                    "max_tokens" => "length",
+                    "tool_use" => "tool_calls",
+                    other => other,
+                };
+                finish_reason = Some(mapped.to_string());
+            }
+        }
+        _ => {}
+    }
+    (content, finish_reason)
+}
+
+fn inspect_responses_sse_event(v: &Value) -> (bool, Option<String>) {
+    let mut content = false;
+    let mut finish_reason = None;
+    match v.get("type").and_then(Value::as_str) {
+        Some(
+            "response.output_text.delta"
+            | "response.function_call_arguments.delta"
+            | "response.custom_tool_call_input.delta",
+        ) => {
+            content = non_empty_str(v.get("delta"));
+        }
+        Some("response.output_text.done") => {
+            content = non_empty_str(v.get("text"));
+        }
+        Some("response.output_item.added" | "response.output_item.done") => {
+            content = matches!(
+                v.get("item")
+                    .and_then(|i| i.get("type"))
+                    .and_then(Value::as_str),
+                Some("function_call" | "custom_tool_call")
+            );
+        }
+        Some("response.completed") => finish_reason = Some("stop".to_string()),
+        Some("response.incomplete") => {
+            let reason = v
+                .get("response")
+                .and_then(|r| r.get("incomplete_details"))
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str);
+            finish_reason = Some(match reason {
+                Some("content_filter") => "content_filter".to_string(),
+                Some("max_output_tokens") => "length".to_string(),
+                _ => "incomplete".to_string(),
+            });
+        }
+        Some("response.failed") => finish_reason = Some("failed".to_string()),
+        _ => {}
+    }
+    (content, finish_reason)
+}
+
+/// Inspect one complete SSE line (`inspectSSELine` in `open-sse/services/emptyFailover.js:111-123`).
+fn inspect_sse_line(line: &str) -> (bool, Option<String>) {
+    let Some(ParsedLine::Json(parsed)) = parse_sse_line(line.trim_start(), None) else {
+        return (false, None);
+    };
+    if let Some(ev_type) = parsed.get("type").and_then(Value::as_str) {
+        if !parsed.get("choices").is_some_and(Value::is_array) {
+            return if ev_type.starts_with("response.") {
+                inspect_responses_sse_event(&parsed)
+            } else {
+                inspect_claude_sse_event(&parsed)
+            };
+        }
+    }
+    if let Some(choices) = parsed.get("choices").and_then(Value::as_array) {
+        let mut content = false;
+        let mut finish_reason = None;
+        for choice in choices {
+            if let Some(holder) = choice.get("delta").or_else(|| choice.get("message")) {
+                if delta_has_client_content(holder) {
+                    content = true;
+                }
+            }
+            if let Some(fr) = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                finish_reason = Some(fr.to_string());
+            }
+        }
+        return (content, finish_reason);
+    }
+    if let Some(candidates) = parsed.get("candidates").and_then(Value::as_array) {
+        let mut content = false;
+        let mut finish_reason = None;
+        for cand in candidates {
+            if let Some(parts) = cand
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+            {
+                for part in parts {
+                    let is_thought = part.get("thought") == Some(&Value::Bool(true));
+                    if !is_thought && non_empty_str(part.get("text"))
+                        || part.get("functionCall").is_some()
+                    {
+                        content = true;
+                    }
+                }
+            }
+            if let Some(fr) = cand
+                .get("finishReason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let mapped = match fr {
+                    "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" => {
+                        "content_filter".to_string()
+                    }
+                    other => other.to_ascii_lowercase(),
+                };
+                finish_reason = Some(mapped);
+            }
+        }
+        return (content, finish_reason);
+    }
+    (false, None)
+}
+
+/// True when an empty stream's finish reason is legitimately empty (`content_filter`) and must not fail over.
+fn is_no_retry_finish(finish_reason: Option<&str>) -> bool {
+    finish_reason.is_some_and(|r| r.eq_ignore_ascii_case("content_filter"))
+}
+
+enum PeekOutcome {
+    Commit(Response),
+    RetryableEmpty { finish_reason: Option<String> },
+}
+
+fn decode_utf8_step(raw_buf: &mut Vec<u8>, chunk: &[u8]) -> String {
+    raw_buf.extend_from_slice(chunk);
+    match std::str::from_utf8(raw_buf) {
+        Ok(s) => {
+            let out = s.to_string();
+            raw_buf.clear();
+            out
+        }
+        Err(e) => {
+            let valid_len = e.valid_up_to();
+            let mut out = String::from_utf8_lossy(&raw_buf[..valid_len]).into_owned();
+            if let Some(err_len) = e.error_len() {
+                out.push('\u{FFFD}');
+                raw_buf.drain(..valid_len + err_len);
+                let rest = std::mem::take(raw_buf);
+                if !rest.is_empty() {
+                    out.push_str(&decode_utf8_step(raw_buf, &rest));
+                }
+            } else {
+                raw_buf.drain(..valid_len);
+            }
+            out
+        }
+    }
+}
+
 /// Peek an SSE stream up to `deadline` for usable content (`peekStreamForContent` / `reconstructStream`).
-/// Returns `Ok(Response)` seamlessly replaying peeked bytes followed by remaining stream,
-/// or `Err(())` when the stream terminated with zero usable content.
-async fn peek_sse_stream_for_content(resp: Response, deadline: Duration) -> Result<Response, ()> {
+/// Commits immediately on first content frame, on deadline expiry (fail-open), or when an empty stream
+/// ended with a no-retry finish reason (`content_filter`). Otherwise signals retryable empty failover.
+async fn peek_sse_stream_for_content(resp: Response, deadline: Duration) -> PeekOutcome {
+    let valid_deadline = if deadline.is_zero() {
+        DEFAULT_EMPTY_PEEK_DEADLINE
+    } else {
+        deadline
+    };
     let (parts, body) = resp.into_parts();
     let mut stream = body.into_data_stream();
     let mut buffered: Vec<Bytes> = Vec::new();
-    let mut text_acc = String::new();
-    let mut found_content = false;
-    let deadline_at = tokio::time::Instant::now() + deadline;
+    let mut raw_utf8: Vec<u8> = Vec::new();
+    let mut pending_line = String::new();
+    let mut saw_content = false;
+    let mut finish_reason: Option<String> = None;
+    let deadline_at = tokio::time::Instant::now() + valid_deadline;
 
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline_at {
-            // Deadline elapsed without termination — forward live stream rather than falsely dropping
-            found_content = true;
+            saw_content = true;
             break;
         }
         match tokio::time::timeout(deadline_at - now, stream.next()).await {
             Ok(Some(Ok(chunk))) => {
-                text_acc.push_str(&String::from_utf8_lossy(&chunk));
+                let decoded = decode_utf8_step(&mut raw_utf8, &chunk);
                 buffered.push(chunk);
-                if sse_chunk_has_usable_content(&text_acc) {
-                    found_content = true;
-                    break;
+                pending_line.push_str(&decoded);
+                while let Some(nl) = pending_line.find('\n') {
+                    let line = pending_line[..nl].to_string();
+                    pending_line.drain(..=nl);
+                    let (has_c, fr) = inspect_sse_line(&line);
+                    if has_c {
+                        saw_content = true;
+                    }
+                    if fr.is_some() {
+                        finish_reason = fr;
+                    }
                 }
-                if text_acc.contains("data: [DONE]") {
+                if saw_content {
                     break;
                 }
             }
             Ok(Some(Err(_))) => break,
-            Ok(None) => break,
+            Ok(None) => {
+                if !raw_utf8.is_empty() {
+                    pending_line.push_str(&String::from_utf8_lossy(&raw_utf8));
+                    raw_utf8.clear();
+                }
+                if !pending_line.is_empty() {
+                    let (has_c, fr) = inspect_sse_line(&pending_line);
+                    if has_c {
+                        saw_content = true;
+                    }
+                    if fr.is_some() {
+                        finish_reason = fr;
+                    }
+                }
+                break;
+            }
             Err(_) => {
-                found_content = true;
+                saw_content = true;
                 break;
             }
         }
     }
 
-    if !found_content {
-        return Err(());
+    if !saw_content && !is_no_retry_finish(finish_reason.as_deref()) {
+        return PeekOutcome::RetryableEmpty { finish_reason };
     }
 
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(32);
@@ -593,7 +769,7 @@ async fn peek_sse_stream_for_content(resp: Response, deadline: Duration) -> Resu
             }
         }
     });
-    Ok(Response::from_parts(
+    PeekOutcome::Commit(Response::from_parts(
         parts,
         Body::from_stream(ReceiverStream::new(rx)),
     ))
@@ -672,17 +848,25 @@ where
             // Streaming SSE empty-content failover on non-final seat (`emptyFailover.js`)
             if !is_last && ct.contains("text/event-stream") {
                 match peek_sse_stream_for_content(resp, opts.empty_peek_deadline).await {
-                    Ok(replayed) => return replayed,
-                    Err(()) => {
-                        tracing::warn!(combo = %opts.combo_name, model = %model_str, "200 empty SSE stream; advancing to next combo seat");
+                    PeekOutcome::Commit(replayed) => return replayed,
+                    PeekOutcome::RetryableEmpty { finish_reason } => {
+                        let reason_label = finish_reason.as_deref().unwrap_or("no-content");
+                        tracing::warn!(
+                            combo = %opts.combo_name,
+                            model = %model_str,
+                            reason = %reason_label,
+                            "200 empty SSE stream; advancing to next combo seat"
+                        );
                         if opts.strategy == "smart"
                             && opts.active_sticky_model == Some(model_str.as_str())
                         {
                             rotation
                                 .clear_sticky_session(Some(opts.combo_name), opts.smart_session_id);
                         }
-                        last_error = Some("Empty SSE stream".into());
-                        last_status = Some(200);
+                        last_error = Some(format!("empty generation ({reason_label})"));
+                        if last_status.is_none() {
+                            last_status = Some(502);
+                        }
                         continue;
                     }
                 }
@@ -1085,7 +1269,7 @@ where
     let panel_body = Value::Object(panel_obj);
 
     let hard_timeout = Duration::from_millis(tuning.panel_hard_timeout_ms.max(1_000));
-    let min_panel = tuning.min_panel.max(1).min(panel.len());
+    let min_panel = tuning.min_panel.max(2).min(panel.len());
     let grace = Duration::from_millis(tuning.straggler_grace_ms);
     tracing::info!(
         combo = %combo_name,
@@ -1097,7 +1281,7 @@ where
     );
 
     let mut futs = FuturesUnordered::new();
-    for m in &panel {
+    for (idx, m) in panel.iter().enumerate() {
         let b = panel_body.clone();
         let model_name = m.clone();
         let fut = call_model(b, model_name.clone());
@@ -1117,14 +1301,14 @@ where
             if text.trim().is_empty() {
                 None
             } else {
-                Some((model_name, text))
+                Some((idx, model_name, text))
             }
         });
     }
 
     let hard_deadline = tokio::time::Instant::now() + hard_timeout;
     let mut grace_deadline: Option<tokio::time::Instant> = None;
-    let mut answers: Vec<(String, String)> = Vec::new();
+    let mut answers: Vec<(usize, String, String)> = Vec::new();
 
     loop {
         let active_deadline = match grace_deadline {
@@ -1148,6 +1332,8 @@ where
         }
     }
 
+    answers.sort_by_key(|(idx, _, _)| *idx);
+
     if answers.is_empty() {
         return json_response(
             503,
@@ -1156,11 +1342,17 @@ where
         );
     }
     if answers.len() == 1 {
-        let winner = answers[0].0.clone();
+        let Some((_, winner, _)) = answers.into_iter().next() else {
+            return json_response(
+                503,
+                &json!({ "error": { "message": "All fusion panel models failed" } }),
+                &[],
+            );
+        };
         return call_model(body.clone(), winner).await;
     }
 
-    let texts: Vec<String> = answers.into_iter().map(|(_, t)| t).collect();
+    let texts: Vec<String> = answers.into_iter().map(|(_, _, t)| t).collect();
     let judge_body = append_user_turn(body, build_judge_prompt(&texts));
     call_model(judge_body, judge).await
 }
@@ -1290,5 +1482,77 @@ mod tests {
             parsed["choices"][0]["message"]["content"],
             json!("Synthesized: 4")
         );
+    }
+
+    #[test]
+    fn parse_smart_route_answer_handles_inverted_braces_without_panicking() {
+        let models = vec!["openai/a".into(), "openai/b".into()];
+        let bad = json!({"choices":[{"message":{"content":"} {"}}]});
+        assert!(parse_smart_route_answer(&bad, &models).is_none());
+        let good = json!({"choices":[{"message":{"content":"```json\n{\"choice\":\"openai/b\",\"confidence\":0.9}\n```"}}]});
+        let ok = parse_smart_route_answer(&good, &models);
+        assert_eq!(ok.map(|c| c.choice).as_deref(), Some("openai/b"));
+    }
+
+    #[tokio::test]
+    async fn sse_empty_peek_fails_over_on_reasoning_only_and_commits_on_content_filter() {
+        let rot = ComboRotationState::new();
+        let models = vec!["openai/a".into(), "openai/b".into()];
+        let resp = handle_combo_chat(&rot, "c-sse", &models, "fallback", 1, |m| async move {
+            let sse = if m == "openai/a" {
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking...\"}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            } else {
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"real answer\"}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            };
+            let mut r = Response::new(Body::from(sse));
+            r.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            r
+        })
+        .await;
+        assert_eq!(resp.status(), 200);
+        let text = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(text.contains("real answer"), "{text}");
+
+        // content_filter empty stream is legitimately empty — must commit without failing over.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let resp2 = handle_combo_chat(&rot, "c-cf", &models, "fallback", 1, move |_| {
+            let calls_inner = calls_ref.clone();
+            async move {
+                calls_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let sse = concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let mut r = Response::new(Body::from(sse));
+                r.headers_mut().insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/event-stream"),
+                );
+                r
+            }
+        })
+        .await;
+        assert_eq!(resp2.status(), 200);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

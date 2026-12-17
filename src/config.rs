@@ -133,10 +133,16 @@ impl RuntimeConfig {
             observability_max_records: env_with_dotenv("OBSERVABILITY_MAX_RECORDS", &dotenv)
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|&n| n > 0)
-                .unwrap_or(500),
+                .unwrap_or(200),
             observability_max_json_size: env_with_dotenv("OBSERVABILITY_MAX_JSON_SIZE", &dotenv)
-                .and_then(|s| parse_byte_size(&s))
-                .unwrap_or(1024 * 1024),
+                .and_then(|s| {
+                    if let Ok(kb) = s.trim().parse::<usize>() {
+                        kb.checked_mul(1024).filter(|&v| v > 0)
+                    } else {
+                        parse_byte_size(&s)
+                    }
+                })
+                .unwrap_or(5 * 1024),
             searxng_url: env_with_dotenv("SEARXNG_URL", &dotenv),
             disable_background_token_refresh: env_bool_with_dotenv(
                 "DISABLE_BACKGROUND_TOKEN_REFRESH",
@@ -333,7 +339,9 @@ pub fn load_dotenv_file(path: &Path) -> HashMap<String, String> {
         if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
             || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
         {
-            val = &val[1..val.len() - 1];
+            if let Some(inner) = val.get(1..val.len() - 1) {
+                val = inner;
+            }
         } else if let Some((before_comment, _)) = val.split_once(" #") {
             val = before_comment.trim();
         }

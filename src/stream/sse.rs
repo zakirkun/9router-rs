@@ -28,10 +28,8 @@ pub fn parse_sse_line(line: &str, format: Option<Format>) -> Option<ParsedLine> 
         }
         return None;
     }
-    if !line.starts_with("data:") {
-        return None;
-    }
-    let data = line[5..].trim();
+    let rest = line.strip_prefix("data:")?;
+    let data = rest.trim();
     if data == "[DONE]" {
         return Some(ParsedLine::Done);
     }
@@ -45,10 +43,10 @@ pub fn has_valuable_content(chunk: &Value, format: Format) -> bool {
     if format == Format::OpenAi {
         if let Some(choice) = chunk.get("choices").and_then(|c| c.get(0)) {
             if let Some(delta) = choice.get("delta") {
-                let has_content = delta
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty());
+                let has_content = delta.get("content").is_some_and(|c| {
+                    c.as_str().is_some_and(|s| !s.is_empty())
+                        || c.as_array().is_some_and(|a| !a.is_empty())
+                });
                 let has_reasoning = delta
                     .get("reasoning_content")
                     .and_then(Value::as_str)

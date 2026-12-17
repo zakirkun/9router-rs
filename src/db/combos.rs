@@ -1,6 +1,6 @@
 //! Model combos (reference: `src/lib/db/repos/combosRepo.js`).
 
-use crate::db::{now_iso, parse_json, Db, DbError};
+use crate::db::{now_iso, parse_json, strip_nul, Db, DbError};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -78,8 +78,8 @@ impl Db {
         let now = now_iso();
         let combo = Combo {
             id: uuid::Uuid::new_v4().to_string(),
-            name: name.to_string(),
-            kind,
+            name: strip_nul(name),
+            kind: kind.filter(|s| !s.is_empty()).map(|s| strip_nul(&s)),
             models,
             created_at: now.clone(),
             updated_at: now,
@@ -109,10 +109,10 @@ impl Db {
                 return Ok(None);
             };
             if let Some(Value::String(n)) = patch.get("name") {
-                combo.name = n.clone();
+                combo.name = strip_nul(n);
             }
             if let Some(k) = patch.get("kind") {
-                combo.kind = k.as_str().map(str::to_string);
+                combo.kind = k.as_str().filter(|s| !s.is_empty()).map(strip_nul);
             }
             if let Some(m) = patch.get("models") {
                 combo.models = m

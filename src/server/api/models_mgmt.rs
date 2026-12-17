@@ -202,101 +202,165 @@ pub async fn enable_models(
     }
 }
 
-/// `GET /api/models` — full enriched built-in + custom model catalog with aliases,
-/// thinking levels, capabilities, and disabled flags.
+/// `GET /api/models` — matches `src/app/api/models/route.js`.
 pub async fn list_all_models_catalog(State(state): State<AppState>) -> Response {
     let aliases = state.db.get_model_aliases().await.unwrap_or_default();
     let custom = state.db.get_custom_models().await.unwrap_or_default();
     let disabled = state.db.get_disabled_models().await.unwrap_or_default();
-    let mut catalog = Vec::new();
+    let mut models: Vec<Value> = Vec::new();
+    let mut seen_full = std::collections::HashSet::new();
+    let mut seen_routed = std::collections::HashSet::new();
+
     for prov_id in crate::registry::provider_ids() {
         let alias = crate::registry::provider_alias(prov_id);
-        let disabled_set: std::collections::HashSet<String> = disabled
-            .get(&alias)
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let is_disabled = |mid: &str| {
+            let in_alias = disabled
+                .get(&alias)
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(mid)));
+            let in_prov = disabled
+                .get(prov_id)
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(mid)));
+            in_alias || in_prov
+        };
         for m in crate::registry::models::models_for_provider(&alias) {
+            if m.kind_or_default() != "llm" || is_disabled(&m.id) {
+                continue;
+            }
+            let full_model = format!("{prov_id}/{}", m.id);
+            let routed_model = format!("{alias}/{}", m.id);
+            seen_full.insert(full_model.clone());
+            seen_routed.insert(routed_model.clone());
+
             let caps = crate::registry::capabilities::get_capabilities_for_model(prov_id, &m.id);
             let thinking = crate::registry::capabilities::get_thinking_levels(Some(prov_id), &m.id);
-            catalog.push(json!({
-                "id": m.id,
-                "name": m.name.as_deref().unwrap_or(&m.id),
-                "provider": prov_id,
-                "providerAlias": alias,
-                "type": m.model_type.as_deref().unwrap_or("llm"),
-                "disabled": disabled_set.contains(&m.id),
-                "thinkingLevels": thinking,
-                "capabilities": {
+            let alias_val = aliases
+                .get(&full_model)
+                .and_then(Value::as_str)
+                .unwrap_or(&m.id);
+            let mut obj = Map::new();
+            obj.insert("provider".into(), json!(prov_id));
+            obj.insert("model".into(), json!(m.id));
+            obj.insert("name".into(), json!(m.name.as_deref().unwrap_or(&m.id)));
+            obj.insert("fullModel".into(), json!(full_model));
+            obj.insert("routedModel".into(), json!(routed_model));
+            obj.insert("alias".into(), json!(alias_val));
+            if let Some(levels) = thinking.filter(|v| !v.is_empty()) {
+                obj.insert("thinking_levels".into(), json!(levels));
+            }
+            obj.insert(
+                "caps".into(),
+                json!({
                     "vision": caps.vision,
-                    "pdf": caps.pdf,
-                    "audioInput": caps.audio_input,
-                    "videoInput": caps.video_input,
-                    "tools": caps.tools,
+                    "search": caps.search,
                     "reasoning": caps.reasoning,
-                    "contextLength": caps.context_length,
-                    "maxOutputTokens": caps.max_output_tokens,
-                },
-            }));
+                    "contextWindow": caps.context_length,
+                    "maxOutput": caps.max_output_tokens,
+                }),
+            );
+            models.push(Value::Object(obj));
         }
     }
-    json_response(
-        200,
-        &json!({
-            "models": catalog,
-            "customModels": custom,
-            "aliases": aliases,
-            "disabled": disabled,
-        }),
-        &[],
-    )
+
+    for cm in custom {
+        let Some(id) = cm
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let kind = cm
+            .get("kind")
+            .or_else(|| cm.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("llm");
+        if kind != "llm" {
+            continue;
+        }
+        let Some(pa) = cm
+            .get("providerAlias")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let full_model = format!("{pa}/{id}");
+        if seen_routed.contains(&full_model) || seen_full.contains(&full_model) {
+            continue;
+        }
+        let provider_id = crate::registry::resolve_provider_alias(pa);
+        let caps = crate::registry::capabilities::get_capabilities_for_model(&provider_id, id);
+        let thinking = crate::registry::capabilities::get_thinking_levels(Some(&provider_id), id);
+        let alias_val = aliases
+            .get(&full_model)
+            .and_then(Value::as_str)
+            .unwrap_or(id);
+        let mut caps_obj = Map::new();
+        caps_obj.insert("vision".into(), json!(caps.vision));
+        caps_obj.insert("search".into(), json!(caps.search));
+        caps_obj.insert("reasoning".into(), json!(caps.reasoning));
+        caps_obj.insert("contextWindow".into(), json!(caps.context_length));
+        caps_obj.insert("maxOutput".into(), json!(caps.max_output_tokens));
+        if let Some(custom_caps) = cm.get("caps").and_then(Value::as_object) {
+            for (k, v) in custom_caps {
+                caps_obj.insert(k.clone(), v.clone());
+            }
+        }
+        let mut obj = Map::new();
+        obj.insert("provider".into(), json!(pa));
+        obj.insert("model".into(), json!(id));
+        obj.insert(
+            "name".into(),
+            json!(cm.get("name").and_then(Value::as_str).unwrap_or(id)),
+        );
+        obj.insert("fullModel".into(), json!(full_model));
+        obj.insert("routedModel".into(), json!(full_model));
+        obj.insert("alias".into(), json!(alias_val));
+        if let Some(levels) = thinking.filter(|v| !v.is_empty()) {
+            obj.insert("thinking_levels".into(), json!(levels));
+        }
+        obj.insert("caps".into(), Value::Object(caps_obj));
+        models.push(Value::Object(obj));
+    }
+
+    json_response(200, &json!({ "models": models }), &[])
 }
 
-/// `PUT /api/models` — set model alias with conflict detection against combos and existing aliases.
+/// `PUT /api/models` — matches `src/app/api/models/route.js`.
 pub async fn put_models_alias(State(state): State<AppState>, body_bytes: Bytes) -> Response {
     let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
-        return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
+        return json_response(400, &json!({ "error": "Model and alias required" }), &[]);
     };
-    let (Some(alias), Some(model)) = (
-        body.get("alias")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
+    let (Some(model), Some(alias)) = (
         body.get("model")
             .and_then(Value::as_str)
-            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        body.get("alias")
+            .and_then(Value::as_str)
             .filter(|s| !s.is_empty()),
     ) else {
-        return json_response(
-            400,
-            &json!({ "error": "alias and model are required" }),
-            &[],
-        );
+        return json_response(400, &json!({ "error": "Model and alias required" }), &[]);
     };
-    if let Ok(combos) = state.db.get_combos().await {
-        if combos.iter().any(|c| c.name == alias) {
-            return json_response(
-                409,
-                &json!({ "error": format!("Alias '{alias}' conflicts with an existing combo") }),
-                &[],
-            );
-        }
+    let existing = state.db.get_model_aliases().await.unwrap_or_default();
+    if existing
+        .iter()
+        .any(|(k, v)| v.as_str() == Some(alias) && k != model)
+    {
+        return json_response(400, &json!({ "error": "Alias already in use" }), &[]);
     }
     match state
         .db
-        .kv_set(crate::db::kv::scope::MODEL_ALIASES, alias, json!(model))
+        .kv_set(crate::db::kv::scope::MODEL_ALIASES, model, json!(alias))
         .await
     {
         Ok(()) => json_response(
             200,
-            &json!({ "success": true, "alias": alias, "model": model }),
+            &json!({ "success": true, "model": model, "alias": alias }),
             &[],
         ),
-        Err(e) => json_response(500, &json!({ "error": e.to_string() }), &[]),
+        Err(_) => json_response(500, &json!({ "error": "Failed to update alias" }), &[]),
     }
 }
 

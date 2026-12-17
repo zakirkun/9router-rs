@@ -55,6 +55,40 @@ fn key_limit_response(
     )
 }
 
+/// `formatLimitAmount(type, n)` (`src/shared/utils/keyLimits.js:54-61`):
+/// `"$3.20"` for USD cost limits, `"1.2M tokens"` for token limits.
+fn format_limit_amount(limit_type: &str, value: f64) -> String {
+    let v = if value.is_finite() { value } else { 0.0 };
+    if limit_type == "tokens" {
+        let abs = v.abs();
+        let compact = if abs >= 1_000_000_000.0 {
+            format_compact(v / 1_000_000_000.0, "B")
+        } else if abs >= 1_000_000.0 {
+            format_compact(v / 1_000_000.0, "M")
+        } else if abs >= 1_000.0 {
+            format_compact(v / 1_000.0, "K")
+        } else {
+            format!("{}", v.round() as i64)
+        };
+        return format!("{compact} tokens");
+    }
+    let rounded = (v * 100.0).round() / 100.0;
+    if rounded < 0.0 {
+        format!("-${:.2}", rounded.abs())
+    } else {
+        format!("${rounded:.2}")
+    }
+}
+
+fn format_compact(scaled: f64, suffix: &str) -> String {
+    let one_dec = (scaled * 10.0).round() / 10.0;
+    if (one_dec.fract()).abs() < 1e-9 {
+        format!("{}{suffix}", one_dec as i64)
+    } else {
+        format!("{one_dec:.1}{suffix}")
+    }
+}
+
 async fn check_key_limits(db: &Db, record: &ApiKey) -> Result<Option<Response>, DbError> {
     let name = record.name.as_deref().unwrap_or(&record.id);
     if is_expired(record.expires_at.as_deref()) {
@@ -96,9 +130,10 @@ async fn check_key_limits(db: &Db, record: &ApiKey) -> Result<Option<Response>, 
             let now_ms = chrono::Utc::now().timestamp_millis();
             ((end_ms - now_ms) as f64 / 1000.0).ceil().max(1.0) as i64
         });
+    let limit_fmt = format_limit_amount(&limit.limit_type, limit.value);
+    let used_fmt = format_limit_amount(&limit.limit_type, used);
     let msg = format!(
-        "API key \"{name}\" reached its {period} limit of {} ({} used).{tail}",
-        limit.value, used
+        "API key \"{name}\" reached its {period} limit of {limit_fmt} ({used_fmt} used).{tail}"
     );
     Ok(Some(key_limit_response(
         429,
@@ -220,13 +255,27 @@ impl KeyAccessContext {
         if !self.restricted {
             return Ok(None);
         }
+        let label = if !requested.is_empty() {
+            requested.to_string()
+        } else if !provider.is_empty() {
+            format!("{provider}/{model}")
+        } else {
+            String::new()
+        };
+        if provider.is_empty() || model.is_empty() {
+            return Ok(Some(error_response(
+                403,
+                &key_access_denied_message(&label),
+                &[],
+            )));
+        }
         let sets = self.allow_sets(db).await?;
         if sets.models.contains(&canonical_model(provider, model)) {
             Ok(None)
         } else {
             Ok(Some(error_response(
                 403,
-                &key_access_denied_message(requested),
+                &key_access_denied_message(&label),
                 &[],
             )))
         }
@@ -244,13 +293,25 @@ impl KeyAccessContext {
         if !self.restricted {
             return Ok(None);
         }
+        if provider.is_empty() {
+            return Ok(Some(error_response(
+                403,
+                &key_access_denied_message(provider),
+                &[],
+            )));
+        }
+        let is_combo = get_combo_models(db, provider).await?.is_some();
         let canonical = registry::resolve_provider_alias(provider).to_ascii_lowercase();
         let sets = self.allow_sets(db).await?;
-        let allowed = sets.providers.contains(&canonical)
-            || sets
-                .models
-                .iter()
-                .any(|m| m.starts_with(&format!("{canonical}/")));
+        let allowed = if is_combo {
+            sets.combos.contains(&provider.to_ascii_lowercase())
+        } else {
+            sets.providers.contains(&canonical)
+                || sets
+                    .models
+                    .iter()
+                    .any(|m| m.starts_with(&format!("{canonical}/")))
+        };
         if allowed {
             Ok(None)
         } else {
@@ -263,7 +324,7 @@ impl KeyAccessContext {
     }
 
     /// `filterAdapterModels(ctx, models)` so restricted API keys never silently route
-    /// to disallowed capacity-adapter fallback models.
+    /// to disallowed capacity-adapter fallback models (matches `isModelStringAllowed`).
     pub async fn filter_adapter_models(
         &mut self,
         db: &Db,
@@ -278,10 +339,7 @@ impl KeyAccessContext {
             let info = get_model_info(db, &m).await?;
             let ok = match info.provider {
                 None => sets.combos.contains(&m.to_ascii_lowercase()),
-                Some(p) => {
-                    sets.models.contains(&canonical_model(&p, &info.model))
-                        || sets.providers.contains(&p.to_ascii_lowercase())
-                }
+                Some(p) => sets.models.contains(&canonical_model(&p, &info.model)),
             };
             if ok {
                 out.push(m);

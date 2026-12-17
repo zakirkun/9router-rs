@@ -2,7 +2,7 @@
 //! (reference: `src/lib/db/repos/pricingRepo.js`).
 
 use crate::db::kv::scope;
-use crate::db::{parse_json, Db, DbError};
+use crate::db::{parse_json, strip_nul, Db, DbError};
 use crate::pricing::{
     calculate_cost_from_tokens, default_provider_pricing, resolve_default_pricing, ModelPricing,
 };
@@ -141,7 +141,7 @@ impl Db {
                 }
                 tx.execute(
                     "INSERT INTO kv(scope, key, value) VALUES('pricing', ?1, ?2) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
-                    params![provider, serde_json::to_string(&Value::Object(current))?],
+                    params![strip_nul(&provider), serde_json::to_string(&Value::Object(current))?],
                 )?;
             }
             tx.commit()?;

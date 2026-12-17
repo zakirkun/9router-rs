@@ -249,7 +249,7 @@ pub async fn test_proxy_pool(State(state): State<AppState>, Path(id): Path<Strin
     let pool_type = pool.get("type").and_then(Value::as_str).unwrap_or("http");
     let timeout = Duration::from_secs(10);
 
-    let (ok, status, err_msg, elapsed_ms) =
+    let (ok, status, status_text, err_msg, elapsed_ms) =
         if matches!(pool_type, "vercel" | "cloudflare" | "deno" | "netlify") {
             let started = Instant::now();
             match tokio::time::timeout(
@@ -264,21 +264,27 @@ pub async fn test_proxy_pool(State(state): State<AppState>, Path(id): Path<Strin
             )
             .await
             {
-                Ok(Ok(r)) => (
-                    r.status().is_success(),
-                    r.status().as_u16(),
-                    None,
-                    started.elapsed().as_millis() as u64,
-                ),
+                Ok(Ok(r)) => {
+                    let st = r.status();
+                    (
+                        st.is_success(),
+                        st.as_u16(),
+                        st.canonical_reason().map(str::to_string),
+                        None,
+                        started.elapsed().as_millis() as u64,
+                    )
+                }
                 Ok(Err(e)) => (
                     false,
                     500,
+                    None,
                     Some(e.to_string()),
                     started.elapsed().as_millis() as u64,
                 ),
                 Err(_) => (
                     false,
                     504,
+                    None,
                     Some("Relay test timed out".to_string()),
                     started.elapsed().as_millis() as u64,
                 ),
@@ -289,8 +295,14 @@ pub async fn test_proxy_pool(State(state): State<AppState>, Path(id): Path<Strin
                 .test_proxy(proxy_url, DEFAULT_PROXY_TEST_URL, timeout)
                 .await
             {
-                Ok((st, ms)) => ((200..400).contains(&st), st, None, ms),
-                Err(e) => (false, 500, Some(e), 0),
+                Ok((st, ms)) => {
+                    let reason = axum::http::StatusCode::from_u16(st)
+                        .ok()
+                        .and_then(|code| code.canonical_reason())
+                        .map(str::to_string);
+                    ((200..400).contains(&st), st, reason, None, ms)
+                }
+                Err(e) => (false, 500, None, Some(e), 0),
             }
         };
 
@@ -319,6 +331,7 @@ pub async fn test_proxy_pool(State(state): State<AppState>, Path(id): Path<Strin
         &json!({
             "ok": ok,
             "status": status,
+            "statusText": status_text,
             "error": err_msg,
             "elapsedMs": elapsed_ms,
             "testedAt": now,

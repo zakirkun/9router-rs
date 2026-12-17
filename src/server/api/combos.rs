@@ -163,12 +163,14 @@ fn build_preset_items(source: &str, existing_names: &HashSet<String>) -> Vec<Val
         }
     }
     if source == "claude" {
+        // Matches `_reference_9router/src/lib/comboPresets.js` + `CLI_TOOLS.claude`.
         for (name, target) in [
-            ("default", "cc/claude-sonnet-4-6"),
-            ("opusplan", "cc/claude-opus-4-6"),
-            ("sonnet", "cc/claude-sonnet-4-6"),
-            ("opus", "cc/claude-opus-4-6"),
+            ("fable", "cc/claude-fable-5"),
+            ("opus", "cc/claude-opus-5"),
+            ("sonnet", "cc/claude-sonnet-5"),
             ("haiku", "cc/claude-haiku-4-5-20251001"),
+            ("default", "cc/claude-sonnet-5"),
+            ("opusplan", "cc/claude-opus-5"),
         ] {
             if seen.insert(name.to_string()) {
                 out.push(json!({

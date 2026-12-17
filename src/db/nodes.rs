@@ -1,7 +1,7 @@
 //! Provider nodes (custom OpenAI/Anthropic-compatible endpoints)
 //! (reference: `src/lib/db/repos/nodesRepo.js`).
 
-use crate::db::{now_iso, parse_json, Db, DbError};
+use crate::db::{now_iso, parse_json, strip_nul, Db, DbError};
 use rusqlite::{params, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
 
@@ -32,7 +32,12 @@ fn row_to_node(row: &Row<'_>) -> rusqlite::Result<Map<String, Value>> {
 }
 
 fn upsert(conn: &rusqlite::Connection, n: &Map<String, Value>) -> Result<(), DbError> {
-    let s = |k: &str| n.get(k).and_then(Value::as_str).map(str::to_string);
+    let s = |k: &str| {
+        n.get(k)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(strip_nul)
+    };
     let rest: Map<String, Value> = n
         .iter()
         .filter(|(k, _)| !FIXED.contains(&k.as_str()))
@@ -136,6 +141,7 @@ impl Db {
             for (k, v) in data {
                 merged.insert(k, v);
             }
+            merged.insert("id".into(), json!(id));
             merged.insert("updatedAt".into(), json!(now_iso()));
             upsert(&tx, &merged)?;
             tx.commit()?;

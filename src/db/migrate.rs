@@ -4,13 +4,14 @@
 
 use crate::auth::api_key::{validate_key_access_input, validate_key_limit_input};
 use crate::db::api_keys::{key_access_from_columns, key_access_to_columns, KeyAccess};
-use crate::db::{now_iso, parse_json, Db, DbError, SCHEMA_VERSION};
+use crate::db::{now_iso, parse_json, strip_nul, Db, DbError, SCHEMA_VERSION};
 use rusqlite::{params, Connection as SqlConnection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
 const MIGRATION_TARGET_VERSION: i64 = 1;
-const MAX_BACKUPS_TO_KEEP: usize = 5;
+const MAX_BACKUPS_TO_KEEP: usize = 3;
+const BACKUP_EXCLUDE_TABLES: &[&str] = &["requestDetails"];
 
 /// Complete column list per table for additive `syncSchemaFromTables`
 /// (matches `TABLES` in `src/lib/db/schema.js`).
@@ -171,10 +172,63 @@ fn table_columns(conn: &SqlConnection, table: &str) -> Result<Vec<String>, DbErr
 }
 
 fn make_backup_dir(backups_root: &Path, label: &str) -> Result<PathBuf, std::io::Error> {
+    let ver = env!("CARGO_PKG_VERSION");
     let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f");
-    let dir = backups_root.join(format!("{label}-{ts}"));
+    let dir = backups_root.join(format!("{label}-{ver}-{ts}"));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// Lightweight WAL-safe DB backup via `ATTACH DATABASE` excluding `requestDetails`
+/// (reference: `backupDbLite` in `src/lib/db/backup.js`).
+pub(crate) fn backup_db_lite_sync(conn: &mut SqlConnection, dest: &Path) -> Result<(), DbError> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _ = std::fs::remove_file(dest);
+    let escaped = dest.to_string_lossy().replace('\'', "''");
+    conn.execute_batch(&format!("ATTACH DATABASE '{escaped}' AS bak"))?;
+
+    let copy_result: Result<(), DbError> = (|| {
+        let tables: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT name, sql FROM main.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (name, sql) = r?;
+                if !BACKUP_EXCLUDE_TABLES.contains(&name.as_str()) {
+                    out.push((name, sql));
+                }
+            }
+            out
+        };
+
+        let tx = conn.transaction()?;
+        for (name, sql) in tables {
+            let trimmed = sql.trim_start();
+            let create_sql = if trimmed
+                .get(..12)
+                .is_some_and(|p| p.eq_ignore_ascii_case("CREATE TABLE"))
+            {
+                let rest = trimmed.get(12..).unwrap_or("").trim_start();
+                format!("CREATE TABLE bak.{rest}")
+            } else {
+                continue;
+            };
+            tx.execute_batch(&create_sql)?;
+            tx.execute_batch(&format!(
+                "INSERT INTO bak.\"{name}\" SELECT * FROM main.\"{name}\""
+            ))?;
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+
+    let _ = conn.execute_batch("DETACH DATABASE bak");
+    copy_result
 }
 
 fn prune_old_backups(backups_root: &Path) {
@@ -225,6 +279,11 @@ pub(crate) fn run_migrations(
 ) -> Result<(), DbError> {
     let fresh = is_fresh_db(conn);
 
+    // Prune stale backups on every boot (`pruneOldBackups()` in `migrate.js`).
+    if let Some(backups_root) = db_file.and_then(Path::parent).map(|p| p.join("backups")) {
+        prune_old_backups(&backups_root);
+    }
+
     // Bootstrap _meta so we can inspect stored versions before mutating.
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -243,7 +302,10 @@ pub(crate) fn run_migrations(
                     &backups_root,
                     &format!("schema-{stored_backup_ver}-to-{SCHEMA_VERSION}"),
                 ) {
-                    copy_file_if_exists(file, &bdir);
+                    if let Err(err) = backup_db_lite_sync(conn, &bdir.join("data.sqlite")) {
+                        tracing::warn!(error = %err, "lightweight pre-schema backup failed; falling back to file copy");
+                        copy_file_if_exists(file, &bdir);
+                    }
                     prune_old_backups(&backups_root);
                     tracing::info!(
                         from = stored_backup_ver,
@@ -256,12 +318,18 @@ pub(crate) fn run_migrations(
         }
     }
 
-    // 1. Create all tables & indexes idempotently.
-    for sql in schema_sql {
+    // 1. Create all tables idempotently first (before indexes so missing columns on older DBs can be added first).
+    let (index_sqls, table_sqls): (Vec<&str>, Vec<&str>) =
+        schema_sql.iter().copied().partition(|s| {
+            s.trim_start()
+                .get(..12)
+                .is_some_and(|p| p.eq_ignore_ascii_case("CREATE INDEX"))
+        });
+    for sql in table_sqls {
         conn.execute_batch(sql)?;
     }
 
-    // 2. Additive column sync across all 10 tables (upgrade older v0/v1 DBs safely).
+    // 2. Additive column sync across all 11 tables (upgrade older v0/v1 DBs safely).
     for (table, cols) in ALL_TABLE_COLUMNS {
         let existing = table_columns(conn, table)?;
         for (name, def) in *cols {
@@ -276,6 +344,13 @@ pub(crate) fn run_migrations(
         }
     }
 
+    // 3. Create indexes idempotently AFTER missing columns exist (`syncSchemaFromTables`).
+    for sql in index_sqls {
+        if let Err(e) = conn.execute_batch(sql) {
+            tracing::warn!(sql, error = %e, "skipping index creation");
+        }
+    }
+
     // Stamp reference-compatible _meta keys (keep existing schemaVersion >= 1).
     let cur_schema_ver: i64 = get_meta_sync(conn, "schemaVersion")
         .and_then(|s| s.parse().ok())
@@ -284,7 +359,9 @@ pub(crate) fn run_migrations(
         set_meta_sync(conn, "schemaVersion", &MIGRATION_TARGET_VERSION.to_string())?;
     }
     set_meta_sync(conn, "backupSchemaVersion", &SCHEMA_VERSION.to_string())?;
-    set_meta_sync(conn, "appVersion", env!("CARGO_PKG_VERSION"))?;
+    if get_meta_sync(conn, "appVersion").as_deref() != Some(env!("CARGO_PKG_VERSION")) {
+        set_meta_sync(conn, "appVersion", env!("CARGO_PKG_VERSION"))?;
+    }
 
     // 3. One-time legacy JSON import (db.json, usage.json, disabledModels.json, request-details.json)
     //    Only when DB was truly fresh on entry and `.migrated-from-json` marker does not exist.
@@ -364,9 +441,20 @@ fn import_legacy_main(tx: &SqlConnection, data: &Value) -> Result<(), DbError> {
                 .get("authType")
                 .and_then(Value::as_str)
                 .unwrap_or("oauth");
-            let name = cobj.get("name").and_then(Value::as_str);
-            let email = cobj.get("email").and_then(Value::as_str);
-            let priority = cobj.get("priority").and_then(Value::as_i64);
+            let name = cobj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(strip_nul);
+            let email = cobj
+                .get("email")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(strip_nul);
+            let priority = cobj
+                .get("priority")
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                .filter(|&p| p != 0);
             let is_active = if cobj.get("isActive") == Some(&Value::Bool(false)) {
                 0i64
             } else {
@@ -375,10 +463,12 @@ fn import_legacy_main(tx: &SqlConnection, data: &Value) -> Result<(), DbError> {
             let created_at = cobj
                 .get("createdAt")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .unwrap_or(&now);
             let updated_at = cobj
                 .get("updatedAt")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .unwrap_or(&now);
             let mut rest = Map::new();
             for (k, v) in cobj {
@@ -400,9 +490,9 @@ fn import_legacy_main(tx: &SqlConnection, data: &Value) -> Result<(), DbError> {
                 "INSERT OR REPLACE INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
-                    id,
-                    provider,
-                    auth_type,
+                    strip_nul(id),
+                    strip_nul(provider),
+                    strip_nul(auth_type),
                     name,
                     email,
                     priority,
@@ -511,9 +601,21 @@ fn import_legacy_main(tx: &SqlConnection, data: &Value) -> Result<(), DbError> {
             ) else {
                 continue;
             };
-            let name = kobj.get("name").and_then(Value::as_str);
-            let note = kobj.get("note").and_then(Value::as_str);
-            let machine_id = kobj.get("machineId").and_then(Value::as_str);
+            let name = kobj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(strip_nul);
+            let note = kobj
+                .get("note")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(strip_nul);
+            let machine_id = kobj
+                .get("machineId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(strip_nul);
             let is_active = if kobj.get("isActive") == Some(&Value::Bool(false)) {
                 0i64
             } else {
@@ -522,6 +624,7 @@ fn import_legacy_main(tx: &SqlConnection, data: &Value) -> Result<(), DbError> {
             let created_at = kobj
                 .get("createdAt")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .unwrap_or(&now);
             let access = kobj
                 .get("access")
@@ -535,8 +638,8 @@ fn import_legacy_main(tx: &SqlConnection, data: &Value) -> Result<(), DbError> {
                 "INSERT OR REPLACE INTO apiKeys(id, key, name, note, machineId, isActive, createdAt, accessRestricted, accessAllow, limitType, limitValue, limitReset, expiresAt)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
-                    id,
-                    key,
+                    strip_nul(id),
+                    strip_nul(key),
                     name,
                     note,
                     machine_id,
@@ -562,22 +665,28 @@ fn import_legacy_main(tx: &SqlConnection, data: &Value) -> Result<(), DbError> {
             ) else {
                 continue;
             };
-            let kind = cobj.get("kind").and_then(Value::as_str);
+            let kind = cobj
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(strip_nul);
             let models = cobj.get("models").cloned().unwrap_or_else(|| json!([]));
             let created_at = cobj
                 .get("createdAt")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .unwrap_or(&now);
             let updated_at = cobj
                 .get("updatedAt")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .unwrap_or(&now);
             tx.execute(
                 "INSERT OR REPLACE INTO combos(id, name, kind, models, createdAt, updatedAt)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
-                    id,
-                    name,
+                    strip_nul(id),
+                    strip_nul(name),
                     kind,
                     serde_json::to_string(&models)?,
                     created_at,
@@ -612,18 +721,28 @@ fn import_legacy_main(tx: &SqlConnection, data: &Value) -> Result<(), DbError> {
 
     if let Some(mitm) = obj.get("mitmAlias").and_then(Value::as_object) {
         for (tool, mappings) in mitm {
+            let val = if mappings.is_null() {
+                json!({})
+            } else {
+                mappings.clone()
+            };
             tx.execute(
                 "INSERT OR REPLACE INTO kv(scope, key, value) VALUES('mitmAlias', ?1, ?2)",
-                params![tool, serde_json::to_string(mappings)?],
+                params![strip_nul(tool), serde_json::to_string(&val)?],
             )?;
         }
     }
 
     if let Some(pricing) = obj.get("pricing").and_then(Value::as_object) {
         for (provider, models) in pricing {
+            let val = if models.is_null() {
+                json!({})
+            } else {
+                models.clone()
+            };
             tx.execute(
                 "INSERT OR REPLACE INTO kv(scope, key, value) VALUES('pricing', ?1, ?2)",
-                params![provider, serde_json::to_string(models)?],
+                params![strip_nul(provider), serde_json::to_string(&val)?],
             )?;
         }
     }
@@ -835,8 +954,11 @@ impl Db {
                         r.get::<_, Option<f64>>("limitValue").ok().flatten(),
                         r.get::<_, Option<String>>("limitReset").ok().flatten(),
                     ) {
-                        (Some(t), Some(v), Some(reset)) => {
-                            json!({ "type": t, "value": v, "reset": reset })
+                        (Some(t), Some(v), reset) if !t.is_empty() && v > 0.0 => {
+                            let reset_str = reset
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "never".to_string());
+                            json!({ "type": t, "value": v, "reset": reset_str })
                         }
                         _ => Value::Null,
                     };
@@ -956,5 +1078,97 @@ impl Db {
         })
         .await?;
         self.export_db().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upgrades_older_db_missing_indexed_column_and_backups_exclude_request_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("data.sqlite");
+
+        // Create an older DB where `usageHistory` is missing `apiKey` (which has an index)
+        // and `requestDetails` contains a row that should be excluded from lite backups.
+        {
+            let raw = SqlConnection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE _meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO _meta(key, value) VALUES('schemaVersion', '1');
+                 INSERT INTO _meta(key, value) VALUES('appVersion', '0.1.0');
+                 CREATE TABLE usageHistory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    provider TEXT,
+                    model TEXT,
+                    connectionId TEXT,
+                    endpoint TEXT,
+                    promptTokens INTEGER DEFAULT 0,
+                    completionTokens INTEGER DEFAULT 0,
+                    cost REAL DEFAULT 0,
+                    status TEXT,
+                    tokens TEXT DEFAULT '{}',
+                    meta TEXT DEFAULT '{}'
+                 );
+                 CREATE TABLE requestDetails (
+                    id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    provider TEXT,
+                    model TEXT,
+                    connectionId TEXT,
+                    status TEXT,
+                    data TEXT NOT NULL DEFAULT '{}'
+                 );
+                 INSERT INTO requestDetails(id, timestamp, data) VALUES('req-1', '2026-01-01T00:00:00Z', '{}');",
+            )
+            .unwrap();
+        }
+
+        // Opening through Db must sync missing columns BEFORE creating indexes without failing.
+        let db = Db::open(dir.path()).unwrap();
+        let bak_path = dir.path().join("lite-backup.sqlite");
+        db.backup_db_lite(&bak_path).await.unwrap();
+        assert!(bak_path.exists());
+
+        // Verify the lite backup excluded `requestDetails`.
+        let bak = SqlConnection::open(&bak_path).unwrap();
+        let rd_table: Option<String> = bak
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='requestDetails'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(
+            rd_table.is_none(),
+            "requestDetails must be excluded from lite backup"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_db_defaults_null_limit_reset_to_never() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|c| {
+            c.execute(
+                "INSERT INTO apiKeys(id, key, name, isActive, createdAt, limitType, limitValue, limitReset)
+                 VALUES('k1', 'sk-test', 'test', 1, '2026-01-01T00:00:00Z', 'cost', 10.0, NULL)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let exported = db.export_db().await.unwrap();
+        let key = &exported["apiKeys"][0];
+        assert_eq!(
+            key["limit"],
+            json!({ "type": "cost", "value": 10.0, "reset": "never" })
+        );
     }
 }

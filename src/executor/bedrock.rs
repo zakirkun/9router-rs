@@ -394,6 +394,27 @@ pub fn sign_aws_request(
     Ok(out)
 }
 
+/// Copy of signed headers safe to write to request logs (`redactSignedHeaders` in `bedrock.js`).
+/// Redacts the SigV4 signature and temporary AWS session token while retaining key id / signed headers.
+pub fn redact_signed_headers(headers: &IndexMap<String, String>) -> IndexMap<String, String> {
+    let mut redacted = headers.clone();
+    if let Some(auth) = redacted.get_mut("Authorization") {
+        if let Some(idx) = auth.find("Signature=") {
+            let prefix = &auth[..idx + "Signature=".len()];
+            let rest = &auth[idx + "Signature=".len()..];
+            let hex_len = rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+            if hex_len > 0 {
+                let tail = &rest[hex_len..];
+                *auth = format!("{prefix}<redacted>{tail}");
+            }
+        }
+    }
+    if let Some(token) = redacted.get_mut(AWS_SECURITY_TOKEN_HEADER) {
+        *token = "<redacted>".to_string();
+    }
+    redacted
+}
+
 /// Probe Bedrock credentials using `GET https://bedrock.{region}.amazonaws.com/foundation-models`.
 pub async fn probe_bedrock_credentials(
     clients: &HttpClients,
@@ -417,10 +438,12 @@ pub async fn probe_bedrock_credentials(
         format!("https://bedrock.{region}.amazonaws.com/foundation-models")
     };
 
+    let mut base_headers = IndexMap::new();
+    base_headers.insert("Accept".to_string(), "application/json".to_string());
     let signed = match sign_aws_request(
         "GET",
         &url,
-        &IndexMap::new(),
+        &base_headers,
         b"",
         &region,
         BEDROCK_SERVICE,
@@ -432,7 +455,7 @@ pub async fn probe_bedrock_credentials(
         Err(e) => return (false, Some(e.to_string())),
     };
 
-    let client = match clients.client_for(&url, Some(creds)) {
+    let client = match clients.no_redirect_client_for(&url, Some(creds)) {
         Ok(c) => c,
         Err(e) => return (false, Some(e)),
     };
@@ -447,21 +470,39 @@ pub async fn probe_bedrock_credentials(
             if resp.status().is_success() {
                 return (true, None);
             }
+            let status = resp.status().as_u16();
             let err_type = resp
                 .headers()
                 .get(BEDROCK_ERROR_TYPE_HEADER)
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if err_type.starts_with(BEDROCK_ACCESS_DENIED_ERROR) {
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if err_type == BEDROCK_ACCESS_DENIED_ERROR {
                 return (true, None);
             }
+            let body_msg = resp
+                .text()
+                .await
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| {
+                    v.get("message")
+                        .or_else(|| v.get("Message"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+            let detail = match (err_type.is_empty(), body_msg) {
+                (false, Some(msg)) => format!("{err_type}: {msg}"),
+                (false, None) => err_type,
+                (true, Some(msg)) => msg,
+                (true, None) => format!("HTTP {status}"),
+            };
             (
                 false,
-                Some(format!(
-                    "AWS Bedrock probe failed (HTTP {} {})",
-                    resp.status().as_u16(),
-                    err_type
-                )),
+                Some(format!("AWS Bedrock probe failed (HTTP {status} {detail})")),
             )
         }
         Ok(Err(e)) => (false, Some(e.to_string())),
@@ -685,6 +726,7 @@ pub fn encode_event_frame(headers: &IndexMap<String, String>, payload: Option<&V
 pub struct EventStreamToSseDecoder {
     buf: Vec<u8>,
     wire_format: Format,
+    saw_terminal_event: bool,
 }
 
 impl EventStreamToSseDecoder {
@@ -692,6 +734,7 @@ impl EventStreamToSseDecoder {
         Self {
             buf: Vec::new(),
             wire_format,
+            saw_terminal_event: false,
         }
     }
 
@@ -719,8 +762,14 @@ impl EventStreamToSseDecoder {
                 let err_msg = frame
                     .payload
                     .as_ref()
-                    .and_then(|p| p.get("message").and_then(Value::as_str))
+                    .and_then(|p| {
+                        p.get("message")
+                            .or_else(|| p.get("Message"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| frame.headers.get(":error-message").map(String::as_str))
                     .or_else(|| frame.headers.get(":exception-type").map(String::as_str))
+                    .or_else(|| frame.headers.get(":error-code").map(String::as_str))
                     .unwrap_or("Bedrock stream error");
                 return Err(err_msg.to_string());
             }
@@ -749,6 +798,18 @@ impl EventStreamToSseDecoder {
                 continue;
             }
 
+            // Bedrock InvokeModelWithResponseStream only defines `chunk` events; skip unknown types
+            // rather than crashing or silently misinterpreting metadata frames (`bedrock.js` L296).
+            if let Some(ev_type) = frame.headers.get(":event-type").map(String::as_str) {
+                if ev_type != "chunk" {
+                    tracing::warn!(
+                        event_type = ev_type,
+                        "BEDROCK skipped unrecognised EventStream event type"
+                    );
+                    continue;
+                }
+            }
+
             if let Some(b64) = frame
                 .payload
                 .as_ref()
@@ -767,6 +828,9 @@ impl EventStreamToSseDecoder {
                         .ok()
                         .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string));
                     if let Some(t) = ev_type {
+                        if t == "message_stop" {
+                            self.saw_terminal_event = true;
+                        }
                         out.extend_from_slice(
                             format!("event: {t}\ndata: {trimmed}\n\n").as_bytes(),
                         );
@@ -774,6 +838,20 @@ impl EventStreamToSseDecoder {
                         out.extend_from_slice(format!("data: {trimmed}\n\n").as_bytes());
                     }
                 } else {
+                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                        if v.get("choices")
+                            .and_then(Value::as_array)
+                            .is_some_and(|cs| {
+                                cs.iter().any(|c| {
+                                    c.get("finish_reason")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|r| !r.is_empty())
+                                })
+                            })
+                        {
+                            self.saw_terminal_event = true;
+                        }
+                    }
                     out.extend_from_slice(format!("data: {trimmed}\n\n").as_bytes());
                 }
             }
@@ -781,7 +859,8 @@ impl EventStreamToSseDecoder {
         Ok(out)
     }
 
-    /// Emit terminal marker if OpenAI wire format and trailing buffer is clean.
+    /// Emit terminal marker (or an in-band SSE error event if Bedrock closed before
+    /// its terminal event, matching `bedrock.js` L383-395).
     pub fn finish(&mut self) -> Result<Vec<u8>, String> {
         if !self.buf.is_empty() {
             return Err(format!(
@@ -790,10 +869,30 @@ impl EventStreamToSseDecoder {
             ));
         }
         if self.wire_format == Format::OpenAi {
+            if !self.saw_terminal_event {
+                let err_frame = json!({
+                    "error": {
+                        "type": "api_error",
+                        "message": "Bedrock stream ended before any choice reported a finish_reason",
+                        "code": "api_error"
+                    }
+                });
+                return Ok(format!("data: {err_frame}\n\n").into_bytes());
+            }
             Ok(b"data: [DONE]\n\n".to_vec())
         } else if self.wire_format == Format::Kiro {
             Ok(b"data: {\"_eventType\":\"messageStopEvent\"}\n\ndata: [DONE]\n\n".to_vec())
         } else {
+            if !self.saw_terminal_event {
+                let err_frame = json!({
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "message": "Bedrock stream ended before message_stop"
+                    }
+                });
+                return Ok(format!("event: error\ndata: {err_frame}\n\n").into_bytes());
+            }
             Ok(Vec::new())
         }
     }
@@ -888,5 +987,24 @@ mod tests {
         let text = String::from_utf8(sse).unwrap();
         assert!(text.contains("event: content_block_delta\n"));
         assert!(text.contains(r#""text":"hi""#));
+        // Without message_stop, finish() emits an in-band truncation error event
+        assert!(text.contains("Bedrock stream ended before message_stop"));
+    }
+
+    #[test]
+    fn redact_signed_headers_masks_signature_and_session_token() {
+        let mut h = IndexMap::new();
+        h.insert(
+            "Authorization".into(),
+            "AWS4-HMAC-SHA256 Credential=AKIA/20250115/us-east-1/bedrock/aws4_request, SignedHeaders=host, Signature=deadbeef1234".into(),
+        );
+        h.insert(
+            AWS_SECURITY_TOKEN_HEADER.into(),
+            "secret-session-tok".into(),
+        );
+        let r = redact_signed_headers(&h);
+        assert!(r["Authorization"].contains("Signature=<redacted>"));
+        assert!(!r["Authorization"].contains("deadbeef1234"));
+        assert_eq!(r[AWS_SECURITY_TOKEN_HEADER], "<redacted>");
     }
 }

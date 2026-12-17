@@ -392,16 +392,25 @@ fn wave2_kiro_cursor_commandcode_translators_roundtrip() {
 async fn wave3_wave4_wave5_endpoints_and_db_lite_backup() {
     let h = Harness::new();
 
-    // Wave 3: Voices & TTS providers APIs
-    let (st, voices) = h.cli_json(Method::GET, "/v1/audio/voices", None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(!voices["voices"].as_array().unwrap().is_empty());
-
-    let (st, tts_provs) = h
-        .cli_json(Method::GET, "/api/media-providers/tts/providers", None)
+    // Wave 3: Voices & TTS providers APIs (reference requires `?provider=...`)
+    let (st_missing, _) = h.cli_json(Method::GET, "/v1/audio/voices", None).await;
+    assert_eq!(st_missing, StatusCode::BAD_REQUEST);
+    let (st, voices) = h
+        .cli_json(Method::GET, "/v1/audio/voices?provider=local-device", None)
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(tts_provs["providers"].as_array().unwrap().len() >= 10);
+    assert_eq!(voices["object"], json!("list"));
+    assert!(voices["data"].is_array());
+
+    let (st, tts_voices) = h
+        .cli_json(
+            Method::GET,
+            "/api/media-providers/tts/voices?provider=local-device",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(tts_voices.get("byLang").is_some() || tts_voices.get("languages").is_some());
 
     // Wave 3: System One enforces API key by default (401), and validates payload when open
     let (st_unauth, _) = h
@@ -471,13 +480,16 @@ async fn wave3_wave4_wave5_endpoints_and_db_lite_backup() {
 
     let (st, logs) = h.cli_json(Method::GET, "/api/usage/logs", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(logs["logs"].is_array());
+    assert!(
+        logs.is_array(),
+        "expected string[] from /api/usage/logs: {logs}"
+    );
 
     let (st, chart) = h
         .cli_json(Method::GET, "/api/usage/chart?period=7d", None)
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(chart["days"], json!(7));
+    assert_eq!(chart.as_array().unwrap().len(), 7);
 
     let (st, _) = h
         .cli_json(
@@ -525,14 +537,22 @@ async fn wave3_wave4_wave5_endpoints_and_db_lite_backup() {
     assert!(cli_all.get("claude").is_some());
     assert!(cli_all.get("codex").is_some());
 
-    let (st, _) = h
+    // MITM alias PUT enforces DNS-enabled gate (403 when host DNS isn't configured),
+    // while GET reads stored MITM alias mappings cleanly.
+    let (st, mitm_err) = h
         .cli_json(
             Method::PUT,
             "/api/cli-tools/antigravity-mitm/alias",
-            Some(json!({ "tool": "antigravity", "aliases": { "gemini-pro": "claude/claude-sonnet-4-5" } })),
+            Some(json!({ "tool": "antigravity", "mappings": { "gemini-pro": "claude/claude-sonnet-4-5" } })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::FORBIDDEN, "{mitm_err}");
+    h.db.set_mitm_alias(
+        "antigravity",
+        json!({ "gemini-pro": "claude/claude-sonnet-4-5" }),
+    )
+    .await
+    .unwrap();
     let (st, mitm) = h
         .cli_json(Method::GET, "/api/cli-tools/antigravity-mitm/alias", None)
         .await;
@@ -544,9 +564,11 @@ async fn wave3_wave4_wave5_endpoints_and_db_lite_backup() {
 
     let (st, px) = h.cli_json(Method::GET, "/api/pxpipe/status", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(px["mode"], json!("native-rust-http"));
+    assert_eq!(px["mode"], json!("library"));
+    assert!(px.get("installed").is_some());
 
     let (st, tun) = h.cli_json(Method::GET, "/api/tunnel/status", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(tun["enabled"], json!(false));
+    assert_eq!(tun["tunnel"]["enabled"], json!(false));
+    assert_eq!(tun["tailscale"]["enabled"], json!(false));
 }

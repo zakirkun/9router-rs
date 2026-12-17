@@ -20,6 +20,14 @@ pub struct ParsedModel {
 /// Built-in model aliases (`BUILTIN_MODEL_ALIASES`).
 const BUILTIN_MODEL_ALIASES: &[(&str, &str)] = &[("grok-build", "gcli/grok-build")];
 
+fn resolve_provider_with_local(alias_or_id: &str) -> String {
+    LOCAL_PROVIDER_ALIASES
+        .iter()
+        .find(|(a, _)| *a == alias_or_id)
+        .map(|(_, id)| (*id).to_string())
+        .unwrap_or_else(|| registry::resolve_provider_alias(alias_or_id))
+}
+
 /// `parseModel(modelStr)` combining core + `LOCAL_PROVIDER_ALIASES`.
 pub fn parse_model(model_str: &str) -> ParsedModel {
     if model_str.is_empty() {
@@ -30,14 +38,8 @@ pub fn parse_model(model_str: &str) -> ParsedModel {
             provider_alias: None,
         };
     }
-    if let Some(slash) = model_str.find('/') {
-        let provider_or_alias = &model_str[..slash];
-        let model = &model_str[slash + 1..];
-        let provider = LOCAL_PROVIDER_ALIASES
-            .iter()
-            .find(|(a, _)| *a == provider_or_alias)
-            .map(|(_, id)| (*id).to_string())
-            .unwrap_or_else(|| registry::resolve_provider_alias(provider_or_alias));
+    if let Some((provider_or_alias, model)) = model_str.split_once('/') {
+        let provider = resolve_provider_with_local(provider_or_alias);
         return ParsedModel {
             provider: Some(provider),
             model: Some(model.to_string()),
@@ -60,11 +62,11 @@ pub fn resolve_model_alias_from_map(
 ) -> Option<ModelInfo> {
     let resolved = aliases.get(alias)?;
     if let Some(s) = resolved.as_str() {
-        if let Some(slash) = s.find('/') {
-            let p = registry::resolve_provider_alias(&s[..slash]);
+        if let Some((prov, model)) = s.split_once('/') {
+            let p = resolve_provider_with_local(prov);
             return Some(ModelInfo {
                 provider: Some(p),
-                model: s[slash + 1..].to_string(),
+                model: model.to_string(),
             });
         }
     }
@@ -78,7 +80,7 @@ pub fn resolve_model_alias_from_map(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())?;
         return Some(ModelInfo {
-            provider: Some(registry::resolve_provider_alias(p)),
+            provider: Some(resolve_provider_with_local(p)),
             model: m.to_string(),
         });
     }

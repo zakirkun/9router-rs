@@ -663,13 +663,14 @@ async fn openai_chat_nonstream_and_stream_with_rewrites_and_usage() {
     );
     assert!(sse_out.contains("data: [DONE]"), "{sse_out}");
 
-    // 3. Usage persisted in SQLite
+    // 3. Usage persisted in SQLite (`GET /api/usage/history` returns `getUsageStats("all")`)
     tokio::time::sleep(Duration::from_millis(80)).await;
     let (st, hist) = h.cli_json(Method::GET, "/api/usage/history", None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(
-        !hist["history"].as_array().unwrap().is_empty(),
-        "expected usage rows: {hist}"
+        hist["totalRequests"].as_u64().unwrap_or(0) >= 1
+            && !hist["recentRequests"].as_array().unwrap().is_empty(),
+        "expected usage stats with recentRequests: {hist}"
     );
 }
 

@@ -5,7 +5,10 @@
 use crate::auth::api_key::extract_client_api_key;
 use crate::db::usage::UsageEntry;
 use crate::error::{error_response, format_provider_error, json_response, unavailable_response};
-use crate::executor::{parse_upstream_error, refresh_with_retry, DefaultExecutor};
+use crate::executor::{
+    check_and_refresh_token, parse_upstream_error_for_provider,
+    persist_refreshed_credentials_to_db, refresh_with_retry, DefaultExecutor,
+};
 use crate::registry;
 use crate::routing::credentials::{
     clear_account_error, mark_account_unavailable, CredentialLookup,
@@ -165,11 +168,33 @@ fn build_request(
             if let Some(t) = tok {
                 headers.insert("Authorization".to_string(), format!("Bearer {t}"));
             }
+            let copilot_cfg = registry::transport("github")
+                .and_then(|t| t.extra.get("copilot"))
+                .and_then(Value::as_object);
+            let vscode_ver = copilot_cfg
+                .and_then(|c| c.get("vscodeVersion"))
+                .and_then(Value::as_str)
+                .unwrap_or("1.110.0");
+            let chat_ver = copilot_cfg
+                .and_then(|c| c.get("chatVersion"))
+                .and_then(Value::as_str)
+                .unwrap_or("0.38.0");
+            let ua = copilot_cfg
+                .and_then(|c| c.get("userAgent"))
+                .and_then(Value::as_str)
+                .unwrap_or("GitHubCopilotChat/0.38.0");
+            let api_ver = copilot_cfg
+                .and_then(|c| c.get("apiVersion"))
+                .and_then(Value::as_str)
+                .unwrap_or("2025-04-01");
             headers.insert("copilot-integration-id".into(), "vscode-chat".into());
-            headers.insert("editor-version".into(), "vscode/1.99.0".into());
-            headers.insert("editor-plugin-version".into(), "copilot-chat/0.26.7".into());
-            headers.insert("user-agent".into(), "GitHubCopilotChat/0.26.7".into());
-            headers.insert("x-github-api-version".into(), "2025-04-01".into());
+            headers.insert("editor-version".into(), format!("vscode/{vscode_ver}"));
+            headers.insert(
+                "editor-plugin-version".into(),
+                format!("copilot-chat/{chat_ver}"),
+            );
+            headers.insert("user-agent".into(), ua.into());
+            headers.insert("x-github-api-version".into(), api_ver.into());
             let payload = build_openai_embed_body(model, input, encoding_format, dimensions, body);
             Ok((url, headers, payload))
         }
@@ -373,7 +398,11 @@ pub async fn handle_embeddings(
     };
     let api_key = extract_client_api_key(&headers, uri.query());
     let settings = state.db.get_settings().await.unwrap_or_default();
-    if settings.require_api_key() {
+    let require_key = state
+        .config
+        .require_api_key_env
+        .unwrap_or_else(|| settings.require_api_key());
+    if require_key {
         let Some(ref key) = api_key else {
             return error_response(401, "Missing API key", &[]);
         };
@@ -480,6 +509,8 @@ pub async fn handle_embeddings(
         };
 
         let conn_id = creds.connection_id.clone().unwrap_or_default();
+        // Proactively refresh expiring OAuth / GitHub Copilot tokens before building request
+        check_and_refresh_token(&state.db, &state.http, &provider, &mut creds).await;
         let (url, req_headers, payload) = match build_request(&adapter, &model, &body, &creds) {
             Ok(v) => v,
             Err(e) => return error_response(400, &format!("[{provider}/{model}] {e}"), &[]),
@@ -511,15 +542,17 @@ pub async fn handle_embeddings(
             }
         };
 
-        // 401/403 refresh once
+        // 401/403 refresh once (supports OAuth access_token, GitHub copilot_token, and api_key)
         let executor = DefaultExecutor::new(&provider);
         if !executor.no_auth && (resp.status().as_u16() == 401 || resp.status().as_u16() == 403) {
             if let Some(refreshed) = refresh_with_retry(&executor, &state.http, &mut creds, 3).await
             {
-                if refreshed.access_token.is_some() {
+                if refreshed.has_credential_update() {
                     apply_refreshed(&mut creds, &refreshed);
                     if !conn_id.is_empty() {
-                        let _ = persist_refreshed(&state.db, &conn_id, &refreshed).await;
+                        let _ =
+                            persist_refreshed_credentials_to_db(&state.db, &conn_id, &refreshed)
+                                .await;
                     }
                     if let Ok((rurl, rheaders, _)) = build_request(&adapter, &model, &body, &creds)
                     {
@@ -533,7 +566,7 @@ pub async fn handle_embeddings(
         }
 
         if !resp.status().is_success() {
-            let parsed = parse_upstream_error(resp).await;
+            let parsed = parse_upstream_error_for_provider(Some(&provider), resp).await;
             let msg = format_provider_error(&parsed.message, &parsed.status_code.to_string(), None);
             let fb = mark_account_unavailable(
                 &state.db,
@@ -629,32 +662,25 @@ fn apply_refreshed(creds: &mut Credentials, r: &crate::executor::RefreshedCreden
     if let Some(t) = &r.refresh_token {
         creds.refresh_token = Some(t.clone());
     }
+    if let Some(ct) = &r.copilot_token {
+        creds.copilot_token = Some(ct.clone());
+        creds
+            .provider_specific_data
+            .insert("copilotToken".into(), json!(ct.expose()));
+    }
+    if let Some(exp) = &r.copilot_token_expires_at {
+        creds
+            .provider_specific_data
+            .insert("copilotTokenExpiresAt".into(), json!(exp));
+    }
+    if let Some(ak) = &r.api_key {
+        creds.api_key = Some(ak.clone());
+    }
+    for (k, v) in &r.psd_updates {
+        creds.provider_specific_data.insert(k.clone(), v.clone());
+    }
     if let Some(secs) = r.expires_in {
         let exp = chrono::Utc::now() + chrono::Duration::seconds(secs);
         creds.expires_at = Some(exp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
     }
-}
-
-async fn persist_refreshed(
-    db: &crate::db::Db,
-    conn_id: &str,
-    r: &crate::executor::RefreshedCredentials,
-) -> Result<(), crate::db::DbError> {
-    let mut patch = Map::new();
-    if let Some(t) = &r.access_token {
-        patch.insert("accessToken".into(), json!(t.expose()));
-    }
-    if let Some(t) = &r.refresh_token {
-        patch.insert("refreshToken".into(), json!(t.expose()));
-    }
-    if let Some(secs) = r.expires_in {
-        let exp = chrono::Utc::now() + chrono::Duration::seconds(secs);
-        patch.insert(
-            "expiresAt".into(),
-            json!(exp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()),
-        );
-    }
-    patch.insert("testStatus".into(), json!("active"));
-    db.update_provider_connection(conn_id, patch).await?;
-    Ok(())
 }

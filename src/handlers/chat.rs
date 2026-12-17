@@ -82,39 +82,15 @@ pub async fn handle_chat_body(
         }
     }
 
-    // Claude Code compaction routing override (`x-9router-compact-model` or `settings.compactModel`)
-    let is_compaction = headers
-        .get("x-claude-code-compaction")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-    if is_compaction {
-        let compact_override = headers
-            .get("x-9router-compact-model")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                settings
-                    .str_key("compactModel")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
-        if let Some(cm) = compact_override {
-            tracing::info!(from = %original_model, to = %cm, "compaction routing override");
-            original_model = cm;
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert("model".into(), json!(original_model));
-            }
-        }
-    }
+    // Resolve raw headers early & ALWAYS strip internal compaction override header so it never leaks upstream
+    let mut raw_headers = header_map_to_raw(headers);
+    let compact_header_raw = raw_headers.remove("x-9router-compact-model");
 
     if original_model.is_empty() {
         return error_response(400, "Missing model", &[]);
     }
 
-    // Per-key access control before bypass/combo/credential lookup
+    // Per-key access control on the requested model FIRST (`chat.js` L103-114)
     let mut key_ctx = match get_key_access_context(&state.db, headers, query).await {
         Ok(c) => c,
         Err(e) => return error_response(500, &e.to_string(), &[]),
@@ -124,6 +100,32 @@ pub async fn handle_chat_body(
             Ok(Some(denied)) => return denied,
             Ok(None) => {}
             Err(e) => return error_response(500, &e.to_string(), &[]),
+        }
+    }
+
+    // Claude Code compaction routing override (`getClaudeCompactModel` in `chat.js` L35-44, L121-128)
+    let compact_model_candidate = resolve_claude_compact_model(
+        headers,
+        endpoint,
+        &body,
+        compact_header_raw.as_deref(),
+        &settings,
+    );
+    if let Some(cm_raw) = compact_model_candidate {
+        let (cm, _) = strip_model_context_marker(&cm_raw);
+        if !cm.is_empty() && cm != original_model {
+            if let Some(ctx) = key_ctx.as_mut() {
+                match ctx.enforce(&state.db, &cm).await {
+                    Ok(Some(denied)) => return denied,
+                    Ok(None) => {}
+                    Err(e) => return error_response(500, &e.to_string(), &[]),
+                }
+            }
+            tracing::info!(from = %original_model, to = %cm, "compaction routing override");
+            original_model = cm;
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("model".into(), json!(original_model));
+            }
         }
     }
 
@@ -141,34 +143,31 @@ pub async fn handle_chat_body(
         return bypass;
     }
 
-    // Apply global custom prompt from SQLite settings when enabled
-    if settings.get("customPromptEnabled") == Some(&Value::Bool(true)) {
-        if let Some(prompt) = settings
-            .str_key("customPrompt")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            apply_global_custom_prompt(&mut body, prompt);
-        }
+    // Apply global custom prompt (active preset in `customPromptConfig` or legacy `settings.customPrompt`)
+    if let Some(prompt) = resolve_active_custom_prompt(&settings) {
+        apply_global_custom_prompt(&mut body, &prompt);
     }
 
     // Apply RTK tool-result compression, Caveman/Ponytail/CustomPromptPairs & REA Allow
     crate::rtk::apply_request_modifiers(&mut body, &settings, headers);
 
-    let raw_headers = header_map_to_raw(headers);
-    let session_id = raw_headers
-        .get("x-session-id")
-        .or_else(|| raw_headers.get("x-claude-code-session-id"))
-        .or_else(|| raw_headers.get("x-conversation-id"))
-        .cloned()
-        .or_else(|| {
-            body.get("metadata")
-                .and_then(|m| m.get("user_id"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
+    let session_identity = crate::translator::formats::session::resolve_session_identity(
+        crate::translator::formats::session::SessionOpts {
+            headers: Some(&raw_headers),
+            body: Some(&body),
+            connection_id: None,
+            workspace_id: None,
+            scope: "smart",
+        },
+    );
+    let session_id = if session_identity.ephemeral {
+        None
+    } else {
+        Some(session_identity.session_id)
+    };
     let req_ctx = ChatRequestMeta {
         endpoint: endpoint.to_string(),
+        query: query.map(str::to_string),
         user_agent,
         api_key,
         raw_headers,
@@ -213,7 +212,7 @@ pub async fn handle_chat_body(
             handle_combo_chat_with_options(
                 &state.combo_rotation,
                 ComboOptions {
-                    combo_name: "__capacity_adapter__",
+                    combo_name: &original_model,
                     models: &augmented,
                     strategy: if aug.use_round_robin {
                         "round-robin"
@@ -254,6 +253,7 @@ pub async fn handle_chat_body(
 
 struct ChatRequestMeta {
     endpoint: String,
+    query: Option<String>,
     user_agent: String,
     api_key: Option<String>,
     raw_headers: RawHeaders,
@@ -595,7 +595,20 @@ fn handle_single_model_chat<'a>(
 
         let Some(provider) = model_info.provider else {
             if let Ok(Some(nested_models)) = get_combo_models(&state.db, &model_str).await {
-                let mut nested_key = None;
+                let mut hmap = HeaderMap::new();
+                for (k, v) in &meta.raw_headers {
+                    if let (Ok(hn), Ok(hv)) = (
+                        axum::http::header::HeaderName::from_bytes(k.as_bytes()),
+                        axum::http::header::HeaderValue::from_str(v),
+                    ) {
+                        hmap.insert(hn, hv);
+                    }
+                }
+                let mut nested_key =
+                    get_key_access_context(&state.db, &hmap, meta.query.as_deref())
+                        .await
+                        .ok()
+                        .flatten();
                 return run_combo(
                     state,
                     &body,
@@ -626,7 +639,7 @@ fn handle_single_model_chat<'a>(
                 Err(e) => return error_response(500, &e.to_string(), &[]),
             };
 
-            let creds = match lookup {
+            let mut creds = match lookup {
                 CredentialLookup::Found(c) => *c,
                 CredentialLookup::AllRateLimited {
                     retry_after_ms,
@@ -660,6 +673,17 @@ fn handle_single_model_chat<'a>(
                     );
                 }
             };
+
+            // Proactive OAuth / Copilot refresh & cold-miss Google Cloud Code projectId discovery (`chat.js` L327-337)
+            crate::executor::check_and_refresh_token(&state.db, &state.http, &provider, &mut creds)
+                .await;
+            crate::executor::ensure_google_project_id(
+                &state.db,
+                &state.http,
+                &provider,
+                &mut creds,
+            )
+            .await;
 
             let conn_id = creds.connection_id.clone().unwrap_or_default();
             let settings = state.db.get_settings().await.unwrap_or_default();
@@ -756,6 +780,128 @@ fn handle_single_model_chat<'a>(
     })
 }
 
+fn is_valid_claude_compact_model(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains(',') {
+        return false;
+    }
+    if !trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return false;
+    }
+    let (clean, _) = strip_model_context_marker(trimmed);
+    !clean.trim().is_empty()
+}
+
+fn is_claude_messages_endpoint(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim_end_matches('/');
+    matches!(
+        trimmed,
+        "/v1/messages" | "/api/v1/messages" | "/v1/v1/messages" | "/api/v1/v1/messages"
+    )
+}
+
+fn is_claude_code_client(headers: &HeaderMap, body: &Value) -> bool {
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ua.contains("claude-cli") || ua.contains("claude-code") {
+        return true;
+    }
+    if headers.contains_key("x-claude-code-session-id") || headers.contains_key("anthropic-version")
+    {
+        return true;
+    }
+    body.get("metadata")
+        .and_then(|m| m.get("user_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|u| u.contains("_session_"))
+}
+
+/// Resolve Claude Code compaction override model (`getClaudeCompactModel` in `chat.js` L35-44).
+fn resolve_claude_compact_model(
+    headers: &HeaderMap,
+    endpoint: &str,
+    body: &Value,
+    compact_header: Option<&str>,
+    settings: &crate::db::Settings,
+) -> Option<String> {
+    let trigger = headers
+        .get("x-claude-code-compaction")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())?;
+    if let Some(req_class) = headers
+        .get("x-claude-code-request-class")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !req_class.eq_ignore_ascii_case("compaction") {
+            return None;
+        }
+    }
+    let is_cc_trigger = matches!(trigger.as_str(), "auto" | "manual" | "reactive");
+    let is_compat_trigger = matches!(trigger.as_str(), "true" | "1");
+    if !is_cc_trigger && !is_compat_trigger {
+        return None;
+    }
+    if is_cc_trigger
+        && (!is_claude_messages_endpoint(endpoint) || !is_claude_code_client(headers, body))
+    {
+        return None;
+    }
+    if let Some(hdr) = compact_header.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_valid_claude_compact_model(hdr) {
+            return Some(hdr.to_string());
+        }
+        return None;
+    }
+    settings
+        .str_key("compactModel")
+        .map(str::trim)
+        .filter(|s| is_valid_claude_compact_model(s))
+        .map(str::to_string)
+}
+
+/// Resolve active global custom prompt from `customPromptConfig` presets or legacy `customPrompt`.
+fn resolve_active_custom_prompt(settings: &crate::db::Settings) -> Option<String> {
+    if let Some(cfg) = settings
+        .get("customPromptConfig")
+        .and_then(Value::as_object)
+    {
+        let active_id = cfg
+            .get("active")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(id), Some(presets)) = (active_id, cfg.get("presets").and_then(Value::as_array))
+        {
+            if let Some(preset) = presets
+                .iter()
+                .find(|p| p.get("id").and_then(Value::as_str) == Some(id))
+            {
+                if let Some(sys) = preset
+                    .get("system")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(sys.to_string());
+                }
+            }
+        }
+    }
+    if settings.get("customPromptEnabled") == Some(&Value::Bool(true)) {
+        return settings
+            .str_key("customPrompt")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    None
+}
+
 fn header_map_to_raw(headers: &HeaderMap) -> RawHeaders {
     let mut out = RawHeaders::new();
     for (k, v) in headers {
@@ -820,5 +966,50 @@ fn apply_global_custom_prompt(body: &mut Value, prompt: &str) {
     }
     if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
         msgs.insert(0, json!({ "role": "system", "content": prompt }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_compact_model_validation_and_triggers() {
+        let settings = crate::db::Settings::default();
+        let mut h = HeaderMap::new();
+        h.insert("x-claude-code-compaction", "auto".parse().unwrap());
+        h.insert("user-agent", "claude-cli/2.1.0".parse().unwrap());
+        let body = json!({ "model": "claude-opus-4-6" });
+
+        assert_eq!(
+            resolve_claude_compact_model(
+                &h,
+                "/v1/messages",
+                &body,
+                Some("cx/gpt-5[1m]"),
+                &settings
+            ),
+            Some("cx/gpt-5[1m]".to_string())
+        );
+        // Reject comma / non-ASCII / wrong request class / wrong endpoint on CC trigger
+        assert_eq!(
+            resolve_claude_compact_model(&h, "/v1/messages", &body, Some("a,b"), &settings),
+            None
+        );
+        assert_eq!(
+            resolve_claude_compact_model(
+                &h,
+                "/v1/chat/completions",
+                &body,
+                Some("cx/gpt-5"),
+                &settings
+            ),
+            None
+        );
+        h.insert("x-claude-code-request-class", "other".parse().unwrap());
+        assert_eq!(
+            resolve_claude_compact_model(&h, "/v1/messages", &body, Some("cx/gpt-5"), &settings),
+            None
+        );
     }
 }

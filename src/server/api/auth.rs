@@ -92,9 +92,6 @@ pub async fn login(
     let saml_configured = settings
         .str_key("samlEntryPoint")
         .is_some_and(|s| !s.is_empty())
-        && settings
-            .str_key("samlIssuer")
-            .is_some_and(|s| !s.is_empty())
         && settings.str_key("samlCert").is_some_and(|s| !s.is_empty());
     if matches!(auth_mode, "sso" | "saml" | "oidc") {
         let use_saml = auth_mode == "saml" || (auth_mode == "sso" && sso_type == "saml");

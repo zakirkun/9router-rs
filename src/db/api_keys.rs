@@ -1,6 +1,6 @@
 //! API keys (reference: `src/lib/db/repos/apiKeysRepo.js`, `src/shared/utils/keyAccess.js`).
 
-use crate::db::{now_iso, Db, DbError};
+use crate::db::{now_iso, strip_nul, Db, DbError};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -85,12 +85,20 @@ pub fn key_access_to_columns(access: &KeyAccess) -> (i64, String) {
 
 /// `isKeyExpired(key)`.
 pub fn is_expired(expires_at: Option<&str>) -> bool {
-    match expires_at.filter(|s| !s.is_empty()) {
-        Some(ts) => chrono::DateTime::parse_from_rfc3339(ts)
-            .map(|d| d.timestamp_millis() <= chrono::Utc::now().timestamp_millis())
-            .unwrap_or(false),
-        None => false,
+    let Some(ts) = expires_at.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
+        return dt.timestamp_millis() <= now_ms;
     }
+    if let Ok(nd) = chrono::NaiveDate::parse_from_str(ts, "%Y-%m-%d") {
+        if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
+            return chrono::TimeZone::from_utc_datetime(&chrono::Utc, &ndt).timestamp_millis()
+                <= now_ms;
+        }
+    }
+    false
 }
 
 fn row_to_key(row: &Row<'_>) -> rusqlite::Result<ApiKey> {
@@ -175,10 +183,10 @@ impl Db {
     ) -> Result<ApiKey, DbError> {
         let api_key = ApiKey {
             id: uuid::Uuid::new_v4().to_string(),
-            key: key.to_string(),
-            name: Some(name.to_string()),
+            key: strip_nul(key),
+            name: Some(strip_nul(name)),
             note: None,
-            machine_id: Some(machine_id.to_string()),
+            machine_id: Some(strip_nul(machine_id)),
             is_active: true,
             created_at: now_iso(),
             access: KeyAccess::default(),
@@ -217,13 +225,17 @@ impl Db {
             tx.execute(
                 "UPDATE apiKeys SET key = ?1, name = ?2, machineId = ?3, isActive = ?4, accessRestricted = ?5, accessAllow = ?6, note = ?7, limitType = ?8, limitValue = ?9, limitReset = ?10, expiresAt = ?11 WHERE id = ?12",
                 params![
-                    updated.key,
-                    updated.name,
-                    updated.machine_id,
+                    strip_nul(&updated.key),
+                    updated.name.as_deref().map(strip_nul),
+                    updated.machine_id.as_deref().map(strip_nul),
                     if updated.is_active { 1 } else { 0 },
                     restricted,
                     allow,
-                    updated.note.clone().filter(|s| !s.is_empty()),
+                    updated
+                        .note
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(strip_nul),
                     lt,
                     lv,
                     lr,

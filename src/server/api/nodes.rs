@@ -255,63 +255,227 @@ pub async fn delete_node(State(state): State<AppState>, Path(id): Path<String>) 
     }
 }
 
-/// `POST /api/provider-nodes/validate` — validate a custom OpenAI/Anthropic-compatible base URL & API key.
-pub async fn validate_node(State(state): State<AppState>, body_bytes: Bytes) -> Response {
+fn models_error_message(status: u16) -> String {
+    match status {
+        401 | 403 => "API key unauthorized".to_string(),
+        404 => "/models endpoint not found - try chat validation with model ID".to_string(),
+        500..=599 => "Server error - try again later".to_string(),
+        _ => format!("Unexpected response ({status})"),
+    }
+}
+
+fn chat_error_message(status: u16) -> String {
+    match status {
+        401 | 403 => "API key unauthorized".to_string(),
+        400 => "Invalid model or bad request".to_string(),
+        404 => "Chat endpoint not found".to_string(),
+        500..=599 => "Server error - try again later".to_string(),
+        _ => format!("Chat request failed ({status})"),
+    }
+}
+
+/// `POST /api/provider-nodes/validate` — matches `src/app/api/provider-nodes/validate/route.js`.
+pub async fn validate_node(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::Extension(peer): axum::Extension<crate::server::peer::PeerInfo>,
+    body_bytes: Bytes,
+) -> Response {
     let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
-        return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
+        return json_response(
+            400,
+            &json!({ "error": "Base URL and API key required" }),
+            &[],
+        );
     };
-    let Some(base_url) = body
+    let base_url = body
         .get("baseUrl")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return json_response(400, &json!({ "error": "baseUrl is required" }), &[]);
-    };
+        .filter(|s| !s.is_empty());
     let api_key = body
         .get("apiKey")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+        .filter(|s| !s.is_empty());
+    let (Some(base_url), Some(api_key)) = (base_url, api_key) else {
+        return json_response(
+            400,
+            &json!({ "error": "Base URL and API key required" }),
+            &[],
+        );
+    };
+    let Ok(parsed_url) = url::Url::parse(base_url) else {
+        return json_response(400, &json!({ "error": "Invalid URL format" }), &[]);
+    };
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        return json_response(400, &json!({ "error": "Invalid URL format" }), &[]);
+    }
+    if !peer.is_local_request(&headers)
+        && parsed_url
+            .host_str()
+            .is_none_or(crate::util::is_loopback_hostname)
+    {
+        return json_response(400, &json!({ "error": "URL not allowed" }), &[]);
+    }
+
     let node_type = body
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("openai-compatible");
-    let root = base_url.trim_end_matches('/');
-    let probe_url = format!("{root}/models");
-    let client = match state.http.client_for(&probe_url, None) {
+    let model_id = body
+        .get("modelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let timeout = std::time::Duration::from_secs(10);
+
+    // Custom Embedding Validation — POST /embeddings directly
+    if node_type == "custom-embedding" {
+        let Some(mid) = model_id else {
+            return json_response(
+                200,
+                &json!({ "valid": false, "error": "Model ID required for embedding validation" }),
+                &[],
+            );
+        };
+        let normalized_base = base_url.trim_end_matches('/');
+        let embed_url = format!("{normalized_base}/embeddings");
+        let client = match state.http.client_for(&embed_url, None) {
+            Ok(c) => c,
+            Err(e) => return json_response(500, &json!({ "valid": false, "error": e }), &[]),
+        };
+        return match tokio::time::timeout(
+            timeout,
+            client
+                .post(&embed_url)
+                .header("Authorization", format!("Bearer {api_key}"))
+                .json(&json!({ "model": mid, "input": "ping" }))
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                let status = resp.status().as_u16();
+                if resp.status().is_success() {
+                    let data: Value = resp.json().await.unwrap_or(Value::Null);
+                    let dims = data
+                        .pointer("/data/0/embedding")
+                        .and_then(Value::as_array)
+                        .map(Vec::len);
+                    json_response(
+                        200,
+                        &json!({ "valid": true, "method": "embeddings", "dimensions": dims }),
+                        &[],
+                    )
+                } else if status == 401 || status == 403 {
+                    json_response(
+                        200,
+                        &json!({ "valid": false, "error": "API key unauthorized" }),
+                        &[],
+                    )
+                } else {
+                    let err_body = resp.text().await.unwrap_or_default();
+                    let snippet: String = err_body.chars().take(200).collect();
+                    let msg = if snippet.is_empty() {
+                        format!("Embeddings request failed ({status})")
+                    } else {
+                        format!("Embeddings request failed ({status}): {snippet}")
+                    };
+                    json_response(
+                        200,
+                        &json!({ "valid": false, "error": msg, "method": "embeddings" }),
+                        &[],
+                    )
+                }
+            }
+            Ok(Err(e)) => {
+                json_response(500, &json!({ "valid": false, "error": e.to_string() }), &[])
+            }
+            Err(_) => json_response(
+                500,
+                &json!({ "valid": false, "error": "Request timeout (>10s) - provider node not responding" }),
+                &[],
+            ),
+        };
+    }
+
+    // Anthropic-compatible & OpenAI-compatible validation
+    let mut normalized_base = base_url.trim_end_matches('/').to_string();
+    if node_type == "anthropic-compatible" && normalized_base.ends_with("/messages") {
+        normalized_base.truncate(normalized_base.len() - "/messages".len());
+    }
+    let models_url = format!("{normalized_base}/models");
+    let client = match state.http.client_for(&models_url, None) {
         Ok(c) => c,
-        Err(e) => return json_response(200, &json!({ "valid": false, "error": e }), &[]),
+        Err(e) => return json_response(500, &json!({ "valid": false, "error": e }), &[]),
     };
-    let mut req = client.get(&probe_url).header("User-Agent", "9Router");
+    let mut req = client.get(&models_url);
     if node_type == "anthropic-compatible" {
-        if !api_key.is_empty() {
-            req = req
-                .header("x-api-key", api_key)
-                .header("Authorization", format!("Bearer {api_key}"));
-        }
-        req = req.header("anthropic-version", "2023-06-01");
-    } else if !api_key.is_empty() {
+        req = req
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("Authorization", format!("Bearer {api_key}"));
+    } else {
         req = req.header("Authorization", format!("Bearer {api_key}"));
     }
-    match tokio::time::timeout(std::time::Duration::from_secs(10), req.send()).await {
+
+    match tokio::time::timeout(timeout, req.send()).await {
         Ok(Ok(resp)) => {
+            if resp.status().is_success() {
+                return json_response(200, &json!({ "valid": true }), &[]);
+            }
             let status = resp.status().as_u16();
-            let valid = status != 401 && status != 403 && status < 500;
+            if status == 401 || status == 403 {
+                return json_response(
+                    200,
+                    &json!({ "valid": false, "error": "API key unauthorized" }),
+                    &[],
+                );
+            }
+            if let Some(mid) = model_id {
+                let chat_url = format!("{normalized_base}/chat/completions");
+                let mut chat_req = client
+                    .post(&chat_url)
+                    .header("Authorization", format!("Bearer {api_key}"))
+                    .json(&json!({
+                        "model": mid,
+                        "messages": [{ "role": "user", "content": "ping" }],
+                        "max_tokens": 1
+                    }));
+                if node_type == "anthropic-compatible" {
+                    chat_req = chat_req
+                        .header("x-api-key", api_key)
+                        .header("anthropic-version", "2023-06-01");
+                }
+                if let Ok(Ok(chat_resp)) = tokio::time::timeout(timeout, chat_req.send()).await {
+                    if chat_resp.status().is_success() {
+                        return json_response(
+                            200,
+                            &json!({ "valid": true, "method": "chat" }),
+                            &[],
+                        );
+                    }
+                    return json_response(
+                        200,
+                        &json!({
+                            "valid": false,
+                            "error": chat_error_message(chat_resp.status().as_u16()),
+                            "method": "chat",
+                        }),
+                        &[],
+                    );
+                }
+            }
             json_response(
                 200,
-                &json!({
-                    "valid": valid,
-                    "status": status,
-                    "error": if valid { Value::Null } else { json!(format!("Upstream returned HTTP {status}")) },
-                }),
+                &json!({ "valid": false, "error": models_error_message(status) }),
                 &[],
             )
         }
-        Ok(Err(e)) => json_response(200, &json!({ "valid": false, "error": e.to_string() }), &[]),
+        Ok(Err(e)) => json_response(500, &json!({ "valid": false, "error": e.to_string() }), &[]),
         Err(_) => json_response(
-            200,
-            &json!({ "valid": false, "error": "Node validation timed out" }),
+            500,
+            &json!({ "valid": false, "error": "Request timeout (>10s) - provider node not responding" }),
             &[],
         ),
     }

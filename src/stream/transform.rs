@@ -56,6 +56,7 @@ pub struct SseTransformer {
     provider: String,
     body: Value,
     lift_aliases: bool,
+    passthrough_tool_name_map: Option<IndexMap<String, String>>,
 
     raw_bytes_buf: Vec<u8>,
     line_buf: String,
@@ -87,7 +88,7 @@ impl SseTransformer {
         let lift_aliases = cfg.mode == StreamMode::Passthrough
             && registry::transport(&cfg.provider).is_some_and(|t| t.quirk("reasoningAliasFields"));
         let model_name = cfg.model.clone();
-        let state = if cfg.mode == StreamMode::Translate {
+        let (passthrough_tool_name_map, state) = if cfg.mode == StreamMode::Translate {
             let mut s = StreamState::new(cfg.source_format);
             s.provider = Some(cfg.provider.clone());
             s.tool_name_map = cfg.tool_name_map;
@@ -95,9 +96,9 @@ impl SseTransformer {
             s.model = Some(cfg.model);
             s.session_id = cfg.session_id;
             s.target_format = Some(cfg.target_format);
-            Some(s)
+            (None, Some(s))
         } else {
-            None
+            (cfg.tool_name_map, None)
         };
         Self {
             mode: cfg.mode,
@@ -106,6 +107,7 @@ impl SseTransformer {
             provider: cfg.provider,
             body: cfg.body,
             lift_aliases,
+            passthrough_tool_name_map,
             raw_bytes_buf: Vec::new(),
             line_buf: String::new(),
             usage: None,
@@ -157,10 +159,16 @@ impl SseTransformer {
         if self.mode == StreamMode::Passthrough {
             let buf = std::mem::take(&mut self.line_buf);
             let trimmed = buf.trim();
-            let tail_is_done = trimmed.starts_with("data:") && trimmed[5..].trim() == "[DONE]";
+            let tail_is_done = trimmed
+                .strip_prefix("data:")
+                .is_some_and(|rest| rest.trim() == "[DONE]");
             if !tail_is_done && !buf.is_empty() {
-                let output = if buf.starts_with("data:") && !buf.starts_with("data: ") {
-                    format!("data: {}", &buf[5..])
+                let output = if let Some(rest) = buf.strip_prefix("data:") {
+                    if rest.starts_with(' ') {
+                        buf
+                    } else {
+                        format!("data: {rest}")
+                    }
                 } else {
                     buf
                 };
@@ -236,6 +244,43 @@ impl SseTransformer {
         out
     }
 
+    /// True when a direct Chat→Responses translation is deferring `response.completed`
+    /// waiting for a usage trailer (`state.completionPending && !state.completedSent`).
+    pub fn has_pending_completion(&self) -> bool {
+        self.mode == StreamMode::Translate
+            && self.target_format == Format::OpenAi
+            && self.source_format == Format::OpenAiResponses
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.responses.completion_pending && !s.responses.completed_sent)
+    }
+
+    /// Emit deferred `response.completed` on `[DONE]` or when `PENDING_COMPLETION_FLUSH_MS` expires
+    /// (`flushPendingCompletion` in `open-sse/utils/stream.js:142-152`).
+    pub fn flush_pending_completion(&mut self) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        if !self.has_pending_completion() {
+            return out;
+        }
+        if let Some(st) = self.state.as_mut() {
+            for item in
+                translator::translate_response(self.target_format, self.source_format, None, st)
+            {
+                if !item.is_null() {
+                    out.push(Bytes::from(format_sse(item, self.source_format)));
+                }
+            }
+        }
+        self.finalize_usage();
+        out
+    }
+
+    /// Ensure usage estimation & Claude thinking-signature persistence ran before taking [`summary`].
+    pub fn ensure_finalized(&mut self) {
+        self.finalize_usage();
+    }
+
     /// Snapshot of accumulated usage & content for persistence.
     pub fn summary(&self) -> StreamSummary {
         let usage = match self.mode {
@@ -286,11 +331,10 @@ impl SseTransformer {
     fn process_line(&mut self, line: &str, out: &mut Vec<Bytes>) {
         let trimmed = line.trim();
 
-        if self.mode == StreamMode::Translate
-            && self.target_format == Format::OpenAiResponses
-            && trimmed.starts_with("event:")
-        {
-            self.current_responses_event = Some(trimmed[6..].trim().to_string());
+        if self.mode == StreamMode::Translate && self.target_format == Format::OpenAiResponses {
+            if let Some(evt) = trimmed.strip_prefix("event:") {
+                self.current_responses_event = Some(evt.trim().to_string());
+            }
         }
 
         if self.mode == StreamMode::Passthrough {
@@ -309,21 +353,9 @@ impl SseTransformer {
         let keeps_responses = is_responses_stream && self.source_format == Format::OpenAiResponses;
 
         if parsed_line == ParsedLine::Done && self.target_format != Format::Ollama {
-            // Flush deferred Responses completion on [DONE].
-            if self.target_format == Format::OpenAi && self.source_format == Format::OpenAiResponses
-            {
-                if let Some(st) = self.state.as_mut() {
-                    for item in translator::translate_response(
-                        self.target_format,
-                        self.source_format,
-                        None,
-                        st,
-                    ) {
-                        if !item.is_null() {
-                            out.push(Bytes::from(format_sse(item, self.source_format)));
-                        }
-                    }
-                }
+            // Flush deferred Responses completion on [DONE] (`stream.js:353-356`).
+            if self.has_pending_completion() {
+                out.extend(self.flush_pending_completion());
             }
             if keeps_responses && !self.responses_terminal_seen {
                 out.push(Bytes::from(format_incomplete_responses_failure()));
@@ -442,6 +474,10 @@ impl SseTransformer {
                 self.tee_claude_thinking_event(&parsed);
                 let tc_id_fixed =
                     ensure_stream_tool_call_ids(&mut parsed, &mut self.seen_tool_call_ids);
+                let tool_name_restored = self
+                    .passthrough_tool_name_map
+                    .as_ref()
+                    .is_some_and(|map| restore_tool_names(&mut parsed, map));
                 let mut fields_modified = false;
 
                 if let Some(obj) = parsed.as_object_mut() {
@@ -538,15 +574,19 @@ impl SseTransformer {
                         }
                         custom_output = Some(format!("data: {parsed}\n"));
                     }
-                } else if id_fixed || fields_modified || tc_id_fixed {
+                } else if id_fixed || fields_modified || tc_id_fixed || tool_name_restored {
                     custom_output = Some(format!("data: {parsed}\n"));
                 }
             }
         }
 
         let output = custom_output.unwrap_or_else(|| {
-            if line.starts_with("data:") && !line.starts_with("data: ") {
-                format!("data: {}\n", &line[5..])
+            if let Some(rest) = line.strip_prefix("data:") {
+                if rest.starts_with(' ') {
+                    format!("{line}\n")
+                } else {
+                    format!("data: {rest}\n")
+                }
             } else {
                 format!("{line}\n")
             }
@@ -711,6 +751,122 @@ impl SseTransformer {
     }
 }
 
+/// Restore caller tool spellings in supported response/event shapes
+/// (`restoreToolNames` in `open-sse/utils/opencodeFingerprint.js:447-511`).
+fn restore_tool_names(payload: &mut Value, map: &IndexMap<String, String>) -> bool {
+    if map.is_empty() {
+        return false;
+    }
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+
+    // Claude streaming content_block_start event.
+    if obj.get("type").and_then(Value::as_str) == Some("content_block_start") {
+        if let Some(block) = obj.get_mut("content_block").and_then(Value::as_object_mut) {
+            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                if let Some(orig) = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|n| map.get(n))
+                    .cloned()
+                {
+                    block.insert("name".into(), Value::String(orig));
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Claude non-streaming message body.
+    if let Some(Value::Array(blocks)) = obj.get_mut("content") {
+        for b in blocks.iter_mut() {
+            if let Some(bo) = b.as_object_mut() {
+                if bo.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    if let Some(orig) = bo
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .and_then(|n| map.get(n))
+                        .cloned()
+                    {
+                        bo.insert("name".into(), Value::String(orig));
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // OpenAI Chat Completions, both streaming delta and JSON message shapes.
+    if let Some(Value::Array(choices)) = obj.get_mut("choices") {
+        for choice in choices.iter_mut() {
+            let Some(co) = choice.as_object_mut() else {
+                continue;
+            };
+            for holder in ["delta", "message"] {
+                if let Some(calls) = co
+                    .get_mut(holder)
+                    .and_then(Value::as_object_mut)
+                    .and_then(|h| h.get_mut("tool_calls"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for call in calls.iter_mut() {
+                        if let Some(func) = call.get_mut("function").and_then(Value::as_object_mut)
+                        {
+                            if let Some(orig) = func
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .and_then(|n| map.get(n))
+                                .cloned()
+                            {
+                                func.insert("name".into(), Value::String(orig));
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // OpenAI Responses final JSON body.
+    if let Some(Value::Array(output)) = obj.get_mut("output") {
+        for item in output.iter_mut() {
+            if let Some(io) = item.as_object_mut() {
+                if io.get("type").and_then(Value::as_str) == Some("function_call") {
+                    if let Some(orig) = io
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .and_then(|n| map.get(n))
+                        .cloned()
+                    {
+                        io.insert("name".into(), Value::String(orig));
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // OpenAI Responses SSE events (response.output_item.added/done).
+    if let Some(item) = obj.get_mut("item").and_then(Value::as_object_mut) {
+        if item.get("type").and_then(Value::as_str) == Some("function_call") {
+            if let Some(orig) = item
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(|n| map.get(n))
+                .cloned()
+            {
+                item.insert("name".into(), Value::String(orig));
+                changed = true;
+            }
+        }
+    }
+
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,5 +902,32 @@ mod tests {
         assert!(!out.contains("\"tool_calls\":[]"), "{out}");
         assert!(out.ends_with(SSE_DONE), "{out}");
         assert_eq!(t.summary().content, "Hello");
+    }
+
+    #[test]
+    fn passthrough_restores_renamed_tool_names() {
+        let mut map = IndexMap::new();
+        map.insert("oc_read_file".to_string(), "ReadFile".to_string());
+        let mut t = SseTransformer::new(StreamTransformConfig {
+            mode: StreamMode::Passthrough,
+            target_format: Format::OpenAi,
+            source_format: Format::OpenAi,
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            body: json!({"messages":[{"role":"user","content":"hi"}]}),
+            tool_name_map: Some(map),
+            custom_tool_names: IndexSet::new(),
+            session_id: None,
+        });
+        let chunk = concat!(
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"oc_read_file\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut out = String::new();
+        for b in t.push_bytes(chunk.as_bytes()) {
+            out.push_str(std::str::from_utf8(&b).unwrap());
+        }
+        assert!(out.contains("\"name\":\"ReadFile\""), "{out}");
+        assert!(!out.contains("oc_read_file"), "{out}");
     }
 }

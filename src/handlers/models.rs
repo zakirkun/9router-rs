@@ -1,10 +1,9 @@
 //! `GET /v1/models` handler
 //! (reference: `src/app/api/v1/models/route.js`).
 
-use crate::error::{error_response, json_response};
+use crate::error::json_response;
 use crate::registry;
 use crate::routing::key_access::get_key_access_context;
-use crate::routing::model::get_model_info;
 use crate::state::AppState;
 use axum::extract::{OriginalUri, Path, Query, State};
 use axum::http::HeaderMap;
@@ -389,122 +388,231 @@ pub struct ModelInfoQuery {
     pub kind: Option<String>,
 }
 
-async fn build_single_model_info(state: &AppState, raw_id: &str, kind_hint: Option<&str>) -> Value {
-    let info = get_model_info(&state.db, raw_id).await.ok();
-    let provider = info
-        .as_ref()
-        .and_then(|i| i.provider.clone())
-        .unwrap_or_else(|| "combo".to_string());
-    let model = info.map(|i| i.model).unwrap_or_else(|| raw_id.to_string());
-    let alias = registry::provider_alias(&provider);
-    let model_entry = registry::find_model(&alias, &model);
-    let kind = kind_hint
-        .map(str::to_string)
-        .or_else(|| {
-            model_entry
-                .and_then(|m| m.model_type.as_deref())
-                .map(|t| map_model_type_to_kind(Some(t)).to_string())
-        })
-        .unwrap_or_else(|| infer_kind_from_unknown_model_id(&model).to_string());
+const TTS_VOICES_API: &[&str] = &[
+    "elevenlabs",
+    "edge-tts",
+    "deepgram",
+    "inworld",
+    "local-device",
+];
 
-    let caps = registry::capabilities::get_capabilities_for_model(&provider, &model);
-    let pricing = state
-        .db
-        .get_pricing_for_model(Some(&provider), &model)
-        .await
-        .ok()
-        .flatten();
-    let endpoint = match kind.as_str() {
-        "embedding" => "/v1/embeddings",
-        "image" => "/v1/images/generations",
-        "tts" => "/v1/audio/speech",
-        "stt" => "/v1/audio/transcriptions",
-        _ => "/v1/chat/completions",
-    };
+fn kind_endpoint(kind: &str) -> Option<&'static str> {
+    match kind {
+        "llm" | "imageToText" => Some("/v1/chat/completions"),
+        "image" => Some("/v1/images/generations"),
+        "tts" => Some("/v1/audio/speech"),
+        "stt" => Some("/v1/audio/transcriptions"),
+        "embedding" => Some("/v1/embeddings"),
+        "webSearch" => Some("/v1/search"),
+        "webFetch" => Some("/v1/fetch"),
+        _ => None,
+    }
+}
 
+fn build_model_info_entry(
+    alias: &str,
+    provider_id: &str,
+    model_id: &str,
+    model_name: &str,
+    kind: &str,
+    model_entry: Option<&registry::ModelEntry>,
+    extra_params: Option<&[&str]>,
+) -> Value {
     let mut out = Map::new();
-    out.insert("id".into(), json!(raw_id));
-    out.insert("object".into(), json!("model"));
-    out.insert(
-        "name".into(),
-        json!(model_entry
-            .and_then(|m| m.name.as_deref())
-            .unwrap_or(&model)),
-    );
-    out.insert("provider".into(), json!(provider));
-    out.insert("owned_by".into(), json!(alias));
+    out.insert("id".into(), json!(format!("{alias}/{model_id}")));
+    out.insert("name".into(), json!(model_name));
     out.insert("kind".into(), json!(kind));
-    out.insert("endpoint".into(), json!(endpoint));
-    out.insert("capabilities".into(), caps_to_json(&caps));
-    if let Some(ctx) = caps.context_length {
-        out.insert("context_length".into(), json!(ctx));
-        out.insert("contextWindow".into(), json!(ctx));
+    out.insert("owned_by".into(), json!(alias));
+    out.insert(
+        "endpoint".into(),
+        match kind_endpoint(kind) {
+            Some(ep) => json!(ep),
+            None => Value::Null,
+        },
+    );
+    if let Some(m) = model_entry {
+        if let Some(ref p) = m.params {
+            out.insert("params".into(), json!(p));
+        }
+        for key in ["capabilities", "options", "dimensions", "contextWindow"] {
+            if let Some(v) = m.extra.get(key) {
+                out.insert(key.into(), v.clone());
+            }
+        }
+    } else if let Some(p) = extra_params {
+        out.insert("params".into(), json!(p));
     }
-    if let Some(max_out) = caps.max_output_tokens {
-        out.insert("max_completion_tokens".into(), json!(max_out));
-        out.insert("maxOutput".into(), json!(max_out));
+    if kind == "tts" && TTS_VOICES_API.contains(&provider_id) {
+        out.insert(
+            "voicesUrl".into(),
+            json!(format!("/v1/audio/voices?provider={provider_id}")),
+        );
     }
-    if let Some(rate) = pricing {
-        out.insert("pricing".into(), json!(rate));
+    if kind == "webSearch" {
+        if let Some(cfg) = registry::entry(provider_id)
+            .and_then(|e| e.extra.get("searchConfig"))
+            .and_then(Value::as_object)
+        {
+            if let Some(v) = cfg.get("searchTypes") {
+                out.insert("searchTypes".into(), v.clone());
+            }
+            if let Some(v) = cfg.get("maxMaxResults") {
+                out.insert("maxResults".into(), v.clone());
+            }
+            if let Some(v) = cfg.get("requiredOptions") {
+                out.insert("required".into(), v.clone());
+            }
+        }
     }
     Value::Object(out)
 }
 
-/// `GET /v1/models/info?id={alias}/{modelId}[&kind=...]`.
-pub async fn handle_model_info(
-    State(state): State<AppState>,
-    Query(q): Query<ModelInfoQuery>,
-) -> Response {
-    let Some(id) = q.id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
-        return error_response(400, "Missing required query parameter 'id'", &[]);
+fn lookup_model_info(full_id: &str, requested_kind: Option<&str>) -> Option<Value> {
+    let (alias, model_id) = full_id.split_once('/')?;
+    if alias.is_empty() || model_id.is_empty() {
+        return None;
+    }
+    let provider_id = registry::resolve_provider_alias(alias);
+    let provider_info = registry::entry(&provider_id);
+    let list = registry::registry()
+        .provider_models
+        .get(alias)
+        .or_else(|| registry::registry().provider_models.get(&provider_id))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let matched = if let Some(rk) = requested_kind {
+        list.iter()
+            .find(|x| x.id == model_id && x.kind_or_default() == rk)
+    } else {
+        list.iter().find(|x| x.id == model_id)
     };
-    let info = build_single_model_info(&state, &id, q.kind.as_deref()).await;
-    json_response(
-        200,
-        &info,
-        &[("access-control-allow-origin".to_string(), "*".to_string())],
-    )
+    if let Some(m) = matched {
+        let kind = m.kind_or_default();
+        let name = m.name.as_deref().unwrap_or(&m.id);
+        return Some(build_model_info_entry(
+            alias,
+            &provider_id,
+            &m.id,
+            name,
+            kind,
+            Some(m),
+            None,
+        ));
+    }
+    if model_id == "search" {
+        if let Some(entry) = provider_info.filter(|e| e.extra.contains_key("searchConfig")) {
+            let pname = entry
+                .display
+                .as_ref()
+                .and_then(|d| d.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(&provider_id);
+            return Some(build_model_info_entry(
+                alias,
+                &provider_id,
+                "search",
+                &format!("{pname} Search"),
+                "webSearch",
+                None,
+                Some(&[
+                    "query",
+                    "max_results",
+                    "country",
+                    "language",
+                    "time_range",
+                    "domain_filter",
+                    "search_type",
+                ]),
+            ));
+        }
+    }
+    if model_id == "fetch" {
+        if let Some(entry) = provider_info.filter(|e| e.extra.contains_key("fetchConfig")) {
+            let pname = entry
+                .display
+                .as_ref()
+                .and_then(|d| d.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(&provider_id);
+            return Some(build_model_info_entry(
+                alias,
+                &provider_id,
+                "fetch",
+                &format!("{pname} Fetch"),
+                "webFetch",
+                None,
+                Some(&["url", "format", "max_characters"]),
+            ));
+        }
+    }
+    None
 }
 
-/// `GET /v1beta/models` — Gemini-native models list schema
-/// (reference: `src/app/api/v1beta/models/route.js`).
-pub async fn handle_gemini_models(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
-) -> Response {
-    let query = uri.query();
-    let list = build_models_list(&state, &[LLM_KIND]).await;
-    let filtered = match get_key_access_context(&state.db, &headers, query).await {
-        Ok(Some(mut ctx)) => ctx
-            .filter_models(&state.db, list.clone())
-            .await
-            .unwrap_or(list),
-        _ => list,
+/// `GET /v1/models/info?id={alias}/{modelId}[&kind=...]` — matches `src/app/api/v1/models/info/route.js`.
+pub async fn handle_model_info(Query(q): Query<ModelInfoQuery>) -> Response {
+    let cors = [("access-control-allow-origin".to_string(), "*".to_string())];
+    let Some(id) = q.id.filter(|s| !s.is_empty()) else {
+        return json_response(
+            400,
+            &json!({
+                "error": {
+                    "message": "Missing required query param: id (e.g. ?id=openai/dall-e-3)",
+                    "type": "invalid_request_error"
+                }
+            }),
+            &cors,
+        );
     };
-    let models: Vec<Value> = filtered
-        .into_iter()
-        .filter_map(|m| {
-            let id = m.get("id").and_then(Value::as_str)?;
-            let ctx = m
-                .get("context_length")
-                .and_then(Value::as_i64)
-                .unwrap_or(1_048_576);
-            let max_out = m
-                .get("max_completion_tokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(65_536);
-            Some(json!({
-                "name": format!("models/{id}"),
-                "baseModelId": id,
-                "displayName": id,
-                "description": format!("9Router model {id}"),
-                "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
-                "inputTokenLimit": ctx,
-                "outputTokenLimit": max_out,
-            }))
-        })
-        .collect();
+    let Some(info) = lookup_model_info(&id, q.kind.as_deref()) else {
+        return json_response(
+            404,
+            &json!({
+                "error": {
+                    "message": format!("Model not found: {id}"),
+                    "type": "not_found"
+                }
+            }),
+            &cors,
+        );
+    };
+    json_response(200, &info, &cors)
+}
+
+/// `GET /v1beta/models` — matches `src/app/api/v1beta/models/route.js`.
+pub async fn handle_gemini_models() -> Response {
+    let mut models: Vec<Value> = Vec::new();
+    let mut seen: IndexSet<String> = IndexSet::new();
+
+    for (provider, provider_models) in &registry::registry().provider_models {
+        for m in provider_models {
+            let display_name = m.name.as_deref().unwrap_or(&m.id);
+            let full_name = format!("models/{provider}/{}", m.id);
+            if seen.insert(full_name.clone()) {
+                models.push(json!({
+                    "name": full_name,
+                    "displayName": display_name,
+                    "description": format!("{provider} model: {display_name}"),
+                    "supportedGenerationMethods": ["generateContent"],
+                    "inputTokenLimit": 128000,
+                    "outputTokenLimit": 8192,
+                }));
+            }
+            if provider == "gemini" {
+                let bare_name = format!("models/{}", m.id);
+                if seen.insert(bare_name.clone()) {
+                    models.push(json!({
+                        "name": bare_name,
+                        "displayName": display_name,
+                        "description": format!("Gemini model: {display_name}"),
+                        "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+                        "inputTokenLimit": 128000,
+                        "outputTokenLimit": 8192,
+                    }));
+                }
+            }
+        }
+    }
+
     json_response(
         200,
         &json!({ "models": models }),
@@ -512,89 +620,76 @@ pub async fn handle_gemini_models(
     )
 }
 
-/// `GET /v1/models/{*model}` — kind slug list (`/v1/models/{image|tts|stt|embedding|image-to-text|web}`)
-/// OR OpenAI single-model retrieval (404 when unknown).
+/// `GET /v1/models/{*model}` — matches `src/app/api/v1/models/[...model]/route.js`.
 pub async fn handle_model_by_id(
     State(state): State<AppState>,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
     Path(model_id): Path<String>,
 ) -> Response {
-    let trimmed = model_id.trim().trim_start_matches('/');
-    if trimmed.is_empty() {
-        return error_response(400, "Model ID is required", &[]);
-    }
-
-    // Kind-filtered list slugs matching `src/app/api/v1/models/[...model]/route.js`
-    let kind_filter: Option<&[&str]> = match trimmed {
-        "image" | "images" => Some(&["image"]),
-        "tts" | "speech" => Some(&["tts"]),
-        "stt" | "transcriptions" => Some(&["stt"]),
-        "embedding" | "embeddings" => Some(&["embedding"]),
-        "image-to-text" | "imageToText" => Some(&["imageToText"]),
-        "web" | "search" => Some(&["webSearch", "webFetch"]),
-        "video" | "videos" => Some(&["video"]),
-        "systemone" => Some(&["systemone"]),
-        _ => None,
+    let cors = [("access-control-allow-origin".to_string(), "*".to_string())];
+    let identifier = model_id
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    let segments: Vec<&str> = model_id.split('/').filter(|s| !s.is_empty()).collect();
+    let kind_filter: Option<&[&str]> = if segments.len() == 1 {
+        match identifier.as_str() {
+            "image" => Some(&["image"]),
+            "tts" => Some(&["tts"]),
+            "stt" => Some(&["stt"]),
+            "embedding" => Some(&["embedding"]),
+            "image-to-text" => Some(&["imageToText"]),
+            "web" => Some(&["webSearch", "webFetch"]),
+            _ => None,
+        }
+    } else {
+        None
     };
+
+    let query = uri.query();
+    let mut key_ctx = get_key_access_context(&state.db, &headers, query)
+        .await
+        .ok()
+        .flatten();
+
     if let Some(kinds) = kind_filter {
-        let query = uri.query();
         let list = build_models_list(&state, kinds).await;
-        let filtered = match get_key_access_context(&state.db, &headers, query).await {
-            Ok(Some(mut ctx)) => ctx
+        let data = match key_ctx.as_mut() {
+            Some(ctx) => ctx
                 .filter_models(&state.db, list.clone())
                 .await
                 .unwrap_or(list),
-            _ => list,
+            None => list,
         };
-        return json_response(
-            200,
-            &json!({ "object": "list", "data": filtered }),
-            &[("access-control-allow-origin".to_string(), "*".to_string())],
-        );
+        return json_response(200, &json!({ "object": "list", "data": data }), &cors);
     }
 
-    // Verify model exists in catalog, combos, aliases, or custom models before returning 200
-    let known_combo = state
-        .db
-        .get_combo_by_name(trimmed)
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-    let known_alias = state
-        .db
-        .get_model_aliases()
-        .await
-        .ok()
-        .is_some_and(|a| a.contains_key(trimmed));
-    let info = get_model_info(&state.db, trimmed).await.ok();
-    let known_provider = info
-        .as_ref()
-        .and_then(|i| i.provider.as_deref())
-        .is_some_and(|p| {
-            registry::entry(p).is_some()
-                || registry::is_openai_compatible(p)
-                || registry::is_anthropic_compatible(p)
-        });
-    if !known_combo && !known_alias && !known_provider {
-        return json_response(
-            404,
-            &json!({
-                "error": {
-                    "message": format!("Model '{trimmed}' not found"),
-                    "type": "invalid_request_error",
-                    "code": "model_not_found"
-                }
-            }),
-            &[("access-control-allow-origin".to_string(), "*".to_string())],
-        );
+    let list = build_models_list(&state, &[LLM_KIND]).await;
+    let models = match key_ctx.as_mut() {
+        Some(ctx) => ctx
+            .filter_models(&state.db, list.clone())
+            .await
+            .unwrap_or(list),
+        None => list,
+    };
+    if let Some(matched) = models
+        .into_iter()
+        .find(|c| c.get("id").and_then(Value::as_str) == Some(identifier.as_str()))
+    {
+        return json_response(200, &matched, &cors);
     }
 
-    let detail = build_single_model_info(&state, trimmed, None).await;
     json_response(
-        200,
-        &detail,
-        &[("access-control-allow-origin".to_string(), "*".to_string())],
+        404,
+        &json!({
+            "error": {
+                "message": format!("The model '{identifier}' does not exist or you do not have access to it."),
+                "type": "invalid_request_error",
+                "code": "model_not_found"
+            }
+        }),
+        &cors,
     )
 }

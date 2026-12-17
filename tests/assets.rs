@@ -149,8 +149,8 @@ async fn brand_assets_have_correct_types_cache_and_404s() {
     // Missing asset paths are real 404s (no SPA HTML masquerading as an image)
     let (st, _, _, _) = get(&router, "/providers/definitely-missing.png").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    // SPA routes still fall back to index.html
-    let (st, ct, _, _) = get(&router, "/dashboard/providers").await;
+    // SPA routes (unguarded) still fall back to index.html
+    let (st, ct, _, _) = get(&router, "/login").await;
     assert_eq!(st, StatusCode::OK);
     assert!(ct.unwrap_or_default().starts_with("text/html"));
 }

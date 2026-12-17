@@ -4,7 +4,6 @@
 
 use crate::auth::api_key::extract_client_api_key;
 use crate::error::error_response;
-use crate::handlers::models::build_models_list;
 use crate::registry;
 use crate::routing::credentials::CredentialLookup;
 use crate::routing::key_access::get_key_access_context;
@@ -75,17 +74,19 @@ pub async fn handle_audio_speech(
     .await
 }
 
-/// `POST /v1/responses/compact` — route through chat pipeline with compact mode flag.
+/// `POST /v1/responses/compact` — matches `src/app/api/v1/responses/compact/route.js` (`body._compact = true`).
 pub async fn handle_responses_compact(
     State(state): State<AppState>,
-    mut headers: HeaderMap,
+    headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
     body_bytes: Bytes,
 ) -> Response {
-    let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
+    let Ok(mut body) = serde_json::from_slice::<Value>(&body_bytes) else {
         return error_response(400, "Invalid JSON body", &[]);
     };
-    headers.insert("x-9router-compact", HeaderValue::from_static("1"));
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("_compact".into(), json!(true));
+    }
     crate::handlers::chat::handle_chat_body(&state, &headers, "/v1/responses", uri.query(), body)
         .await
 }
@@ -580,32 +581,46 @@ pub async fn handle_web_search(
     .await
 }
 
-/// `GET /api/tags` — Ollama-compatible local model listing derived from active `/v1/models`.
-pub async fn handle_ollama_tags(State(state): State<AppState>) -> Response {
-    let items = build_models_list(&state, &["llm"]).await;
-    let now = crate::db::now_iso();
-    let models: Vec<Value> = items
-        .into_iter()
-        .filter_map(|m| {
-            let id = m.get("id").and_then(Value::as_str)?;
-            Some(json!({
-                "name": id,
-                "model": id,
-                "modified_at": now,
-                "size": 0,
-                "digest": "",
+/// `GET /api/tags` — matches `src/app/api/tags/route.js` + `open-sse/config/ollamaModels.js`.
+pub async fn handle_ollama_tags() -> Response {
+    let body = json!({
+        "models": [
+            {
+                "name": "llama3.2",
+                "modified_at": "2025-12-26T00:00:00Z",
+                "size": 2_000_000_000_i64,
+                "digest": "abc123def456",
                 "details": {
                     "format": "gguf",
-                    "family": m.get("owned_by").and_then(Value::as_str).unwrap_or("9router"),
-                    "parameter_size": "",
-                    "quantization_level": ""
+                    "family": "llama",
+                    "parameter_size": "3B",
+                    "quantization_level": "Q4_K_M"
                 }
-            }))
-        })
-        .collect();
+            },
+            {
+                "name": "qwen2.5",
+                "modified_at": "2025-12-26T00:00:00Z",
+                "size": 4_000_000_000_i64,
+                "digest": "def456abc123",
+                "details": {
+                    "format": "gguf",
+                    "family": "qwen",
+                    "parameter_size": "7B",
+                    "quantization_level": "Q4_K_M"
+                }
+            }
+        ]
+    });
     crate::error::json_response(
         200,
-        &json!({ "models": models }),
-        &[("access-control-allow-origin".to_string(), "*".to_string())],
+        &body,
+        &[
+            ("access-control-allow-origin".to_string(), "*".to_string()),
+            (
+                "access-control-allow-methods".to_string(),
+                "GET, OPTIONS".to_string(),
+            ),
+            ("access-control-allow-headers".to_string(), "*".to_string()),
+        ],
     )
 }

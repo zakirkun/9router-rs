@@ -876,171 +876,1265 @@ fn format_tts_output(audio_bytes: Vec<u8>, audio_fmt: &str, response_format: &st
 }
 
 // ── Voices & Media Provider TTS Management Routes ────────────────────────────
+// Reference: `src/lib/ttsVoices.js`, `src/app/api/v1/audio/voices/route.js`,
+// `src/app/api/media-providers/tts/{voices,deepgram/voices,elevenlabs/voices,elevenlabs/models,inworld/voices,minimax/voices}/route.js`.
 
-const BUILTIN_VOICES: &[(&str, &str, &str, &str)] = &[
-    ("openai", "alloy", "Alloy", "en-US"),
-    ("openai", "echo", "Echo", "en-US"),
-    ("openai", "fable", "Fable", "en-GB"),
-    ("openai", "onyx", "Onyx", "en-US"),
-    ("openai", "nova", "Nova", "en-US"),
-    ("openai", "shimmer", "Shimmer", "en-US"),
-    ("gemini", "Puck", "Puck", "en-US"),
-    ("gemini", "Charon", "Charon", "en-US"),
-    ("gemini", "Kore", "Kore", "en-US"),
-    ("gemini", "Fenrir", "Fenrir", "en-US"),
-    ("gemini", "Aoede", "Aoede", "en-US"),
-    ("edge-tts", "en-US-AriaNeural", "Aria (Neural)", "en-US"),
-    ("edge-tts", "en-US-GuyNeural", "Guy (Neural)", "en-US"),
-    ("edge-tts", "en-GB-SoniaNeural", "Sonia (Neural)", "en-GB"),
-    ("google-tts", "en", "Google English", "en"),
-    ("google-tts", "id", "Google Indonesian", "id"),
-    ("deepgram", "aura-asteria-en", "Asteria", "en-US"),
-    ("deepgram", "aura-luna-en", "Luna", "en-US"),
-    ("elevenlabs", "21m00Tcm4TlvDq8ikWAM", "Rachel", "en-US"),
-    ("elevenlabs", "EXAVITQu4vr4xnSDxMaL", "Bella", "en-US"),
+const EDGE_TTS_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0";
+const VOICES_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+const GEMINI_PREBUILT_VOICES: &[(&str, &str, &str)] = &[
+    ("Zephyr", "en", "Female"),
+    ("Puck", "en", "Male"),
+    ("Charon", "en", "Male"),
+    ("Kore", "en", "Female"),
+    ("Fenrir", "en", "Male"),
+    ("Leda", "en", "Female"),
+    ("Orus", "en", "Male"),
+    ("Aoede", "en", "Female"),
+    ("Callirrhoe", "en", "Female"),
+    ("Autonoe", "en", "Female"),
+    ("Enceladus", "en", "Male"),
+    ("Iapetus", "en", "Male"),
+    ("Umbriel", "en", "Male"),
+    ("Algieba", "en", "Male"),
+    ("Despina", "en", "Female"),
+    ("Erinome", "en", "Female"),
+    ("Algenib", "en", "Male"),
+    ("Rasalgethi", "en", "Male"),
+    ("Laomedeia", "en", "Female"),
+    ("Achernar", "en", "Female"),
+    ("Alnilam", "en", "Male"),
+    ("Schedar", "en", "Male"),
+    ("Gacrux", "en", "Female"),
+    ("Pulcherrima", "en", "Female"),
+    ("Achird", "en", "Male"),
+    ("Zubenelgenubi", "en", "Male"),
+    ("Vindemiatrix", "en", "Female"),
+    ("Sadachbia", "en", "Male"),
+    ("Sadaltager", "en", "Male"),
+    ("Sulafat", "en", "Female"),
 ];
 
-/// `GET /v1/audio/voices` and `GET /api/media-providers/tts/voices`.
-pub async fn handle_audio_voices(Query(q): Query<HashMap<String, String>>) -> Response {
-    let filter_provider = q.get("provider").map(|s| s.to_ascii_lowercase());
-    let voices: Vec<Value> = BUILTIN_VOICES
-        .iter()
-        .filter(|(p, _, _, _)| {
-            filter_provider
-                .as_deref()
-                .is_none_or(|fp| fp.is_empty() || *p == fp)
-        })
-        .map(|(p, id, name, lang)| {
-            json!({ "id": id, "name": name, "provider": p, "language": lang })
-        })
-        .collect();
-    json_response(
-        200,
-        &json!({ "voices": voices }),
-        &[("access-control-allow-origin".to_string(), "*".to_string())],
+fn lang_display_name(code: &str) -> String {
+    match code.to_ascii_lowercase().as_str() {
+        "af" => "Afrikaans",
+        "am" => "Amharic",
+        "ar" => "Arabic",
+        "az" => "Azerbaijani",
+        "bg" => "Bulgarian",
+        "bn" => "Bangla",
+        "bs" => "Bosnian",
+        "ca" => "Catalan",
+        "cs" => "Czech",
+        "cy" => "Welsh",
+        "da" => "Danish",
+        "de" => "German",
+        "el" => "Greek",
+        "en" => "English",
+        "es" => "Spanish",
+        "et" => "Estonian",
+        "fa" => "Persian",
+        "fi" => "Finnish",
+        "fil" | "tl" => "Filipino",
+        "fr" => "French",
+        "ga" => "Irish",
+        "gl" => "Galician",
+        "gu" => "Gujarati",
+        "he" => "Hebrew",
+        "hi" => "Hindi",
+        "hr" => "Croatian",
+        "hu" => "Hungarian",
+        "id" => "Indonesian",
+        "is" => "Icelandic",
+        "it" => "Italian",
+        "ja" => "Japanese",
+        "jv" => "Javanese",
+        "ka" => "Georgian",
+        "kk" => "Kazakh",
+        "km" => "Khmer",
+        "kn" => "Kannada",
+        "ko" => "Korean",
+        "lo" => "Lao",
+        "lt" => "Lithuanian",
+        "lv" => "Latvian",
+        "mk" => "Macedonian",
+        "ml" => "Malayalam",
+        "mn" => "Mongolian",
+        "mr" => "Marathi",
+        "ms" => "Malay",
+        "mt" => "Maltese",
+        "my" => "Burmese",
+        "nb" | "no" => "Norwegian",
+        "ne" => "Nepali",
+        "nl" => "Dutch",
+        "pl" => "Polish",
+        "ps" => "Pashto",
+        "pt" => "Portuguese",
+        "ro" => "Romanian",
+        "ru" => "Russian",
+        "si" => "Sinhala",
+        "sk" => "Slovak",
+        "sl" => "Slovenian",
+        "so" => "Somali",
+        "sq" => "Albanian",
+        "sr" => "Serbian",
+        "su" => "Sundanese",
+        "sv" => "Swedish",
+        "sw" => "Swahili",
+        "ta" => "Tamil",
+        "te" => "Telugu",
+        "th" => "Thai",
+        "tr" => "Turkish",
+        "uk" => "Ukrainian",
+        "ur" => "Urdu",
+        "uz" => "Uzbek",
+        "vi" => "Vietnamese",
+        "zh" => "Chinese",
+        "zu" => "Zulu",
+        _ => code,
+    }
+    .to_string()
+}
+
+fn country_display_name(code: &str) -> String {
+    match code.to_ascii_uppercase().as_str() {
+        "AU" => "Australia",
+        "BR" => "Brazil",
+        "CA" => "Canada",
+        "CN" => "China",
+        "DE" => "Germany",
+        "ES" => "Spain",
+        "FR" => "France",
+        "GB" => "United Kingdom",
+        "HK" => "Hong Kong SAR China",
+        "ID" => "Indonesia",
+        "IN" => "India",
+        "IT" => "Italy",
+        "JP" => "Japan",
+        "KR" => "South Korea",
+        "MX" => "Mexico",
+        "NL" => "Netherlands",
+        "PH" => "Philippines",
+        "PL" => "Poland",
+        "PT" => "Portugal",
+        "RU" => "Russia",
+        "SA" => "Saudi Arabia",
+        "SG" => "Singapore",
+        "TH" => "Thailand",
+        "TR" => "Turkey",
+        "TW" => "Taiwan",
+        "UA" => "Ukraine",
+        "US" => "United States",
+        "VN" => "Vietnam",
+        _ => code,
+    }
+    .to_string()
+}
+
+type TimedValueCache = std::sync::Mutex<Option<(Instant, Vec<Value>)>>;
+type KeyedTimedValueCache = std::sync::Mutex<HashMap<String, (Instant, Vec<Value>)>>;
+
+fn edge_voices_cache() -> &'static TimedValueCache {
+    static CACHE: std::sync::OnceLock<TimedValueCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn elevenlabs_voices_cache() -> &'static KeyedTimedValueCache {
+    static CACHE: std::sync::OnceLock<KeyedTimedValueCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn elevenlabs_models_cache() -> &'static KeyedTimedValueCache {
+    static CACHE: std::sync::OnceLock<KeyedTimedValueCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+async fn fetch_edge_tts_voices_raw(state: &AppState) -> Result<Vec<Value>, String> {
+    if let Ok(guard) = edge_voices_cache().lock() {
+        if let Some((at, cached)) = guard.as_ref() {
+            if at.elapsed() < VOICES_CACHE_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let url = "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+    let client = state.http.client_for(url, None)?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.get(url).header("User-Agent", EDGE_TTS_UA).send(),
     )
+    .await
+    .map_err(|_| "Edge TTS voices fetch timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Edge TTS voices fetch failed: {}",
+            resp.status().as_u16()
+        ));
+    }
+    let voices = resp.json::<Vec<Value>>().await.map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = edge_voices_cache().lock() {
+        *guard = Some((Instant::now(), voices.clone()));
+    }
+    Ok(voices)
 }
 
-/// `GET /api/media-providers/tts/edge-voices`
-pub async fn handle_edge_tts_voices() -> Response {
-    let voices: Vec<Value> = BUILTIN_VOICES
-        .iter()
-        .filter(|(p, _, _, _)| *p == "edge-tts")
-        .map(|(_, id, name, lang)| json!({ "ShortName": id, "FriendlyName": name, "Locale": lang }))
+async fn fetch_local_device_voices_raw() -> Vec<Value> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Vec<Value>>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+    }
+
+    let voices = tokio::task::spawn_blocking(|| {
+        #[cfg(windows)]
+        {
+            let script = "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.GetInstalledVoices() | ForEach-Object { $v = $_.VoiceInfo; [PSCustomObject]@{ Name=$v.Name; Culture=$v.Culture.Name; Gender=$v.Gender } } | ConvertTo-Json -Compress";
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let parsed: Value = serde_json::from_str(stdout.trim()).ok()?;
+            let arr = match parsed {
+                Value::Array(a) => a,
+                other if !other.is_null() => vec![other],
+                _ => Vec::new(),
+            };
+            let mapped: Vec<Value> = arr
+                .into_iter()
+                .filter_map(|v| {
+                    let name = v.get("Name")?.as_str()?.to_string();
+                    let culture = v
+                        .get("Culture")
+                        .and_then(Value::as_str)
+                        .unwrap_or("en-US");
+                    let mut parts = culture.split('-');
+                    let lang = parts.next().unwrap_or("en").to_string();
+                    let country = parts.next().unwrap_or("").to_string();
+                    let gender = match v.get("Gender") {
+                        Some(Value::Number(n)) if n.as_i64() == Some(1) => "Male",
+                        Some(Value::Number(n)) if n.as_i64() == Some(2) => "Female",
+                        Some(Value::String(s)) if s == "Male" => "Male",
+                        Some(Value::String(s)) if s == "Female" => "Female",
+                        _ => "",
+                    };
+                    Some(json!({
+                        "id": name,
+                        "name": name,
+                        "locale": culture.replace('-', "_"),
+                        "lang": lang,
+                        "country": country,
+                        "gender": gender,
+                    }))
+                })
+                .collect();
+            Some(mapped)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("say")
+                .args(["-v", "?"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let re = regex::Regex::new(r"^([^\s].*?)\s{2,}([a-z]{2}_[A-Z]{2})").ok()?;
+            let mapped: Vec<Value> = stdout
+                .lines()
+                .filter_map(|line| {
+                    let cap = re.captures(line)?;
+                    let name = cap.get(1)?.as_str().trim().to_string();
+                    let locale = cap.get(2)?.as_str().trim().to_string();
+                    let mut parts = locale.split('_');
+                    let lang = parts.next().unwrap_or("en").to_string();
+                    let country = parts.next().unwrap_or("").to_string();
+                    Some(json!({
+                        "id": name,
+                        "name": name,
+                        "locale": locale,
+                        "lang": lang,
+                        "country": country,
+                        "gender": "",
+                    }))
+                })
+                .collect();
+            Some(mapped)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            None::<Vec<Value>>
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(voices.clone());
+    }
+    voices
+}
+
+async fn fetch_elevenlabs_voices_raw(
+    state: &AppState,
+    api_key: &str,
+) -> Result<Vec<Value>, String> {
+    if api_key.is_empty() {
+        return Err("ElevenLabs API key required".to_string());
+    }
+    if let Ok(guard) = elevenlabs_voices_cache().lock() {
+        if let Some((at, cached)) = guard.get(api_key) {
+            if at.elapsed() < VOICES_CACHE_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let url = "https://api.elevenlabs.io/v1/voices";
+    let client = state.http.client_for(url, None)?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client
+            .get(url)
+            .header("xi-api-key", api_key)
+            .header("Content-Type", "application/json")
+            .send(),
+    )
+    .await
+    .map_err(|_| "ElevenLabs voices fetch timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "ElevenLabs voices fetch failed: {}",
+            resp.status().as_u16()
+        ));
+    }
+    let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let voices: Vec<Value> = data
+        .get("voices")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut v| {
+            let lang = v
+                .pointer("/labels/language")
+                .and_then(Value::as_str)
+                .unwrap_or("en")
+                .to_string();
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("lang".into(), json!(lang));
+            }
+            v
+        })
         .collect();
-    json_response(200, &json!({ "voices": voices }), &[])
+    if let Ok(mut guard) = elevenlabs_voices_cache().lock() {
+        guard.insert(api_key.to_string(), (Instant::now(), voices.clone()));
+    }
+    Ok(voices)
 }
 
-/// `GET /api/media-providers/tts/elevenlabs-voices`
-pub async fn handle_elevenlabs_voices(State(state): State<AppState>) -> Response {
-    if let Ok(CredentialLookup::Found(creds)) = state
-        .credentials
-        .get_provider_credentials(&state.db, "elevenlabs", &HashSet::new(), None)
+async fn fetch_elevenlabs_models_raw(
+    state: &AppState,
+    api_key: &str,
+) -> Result<Vec<Value>, String> {
+    if api_key.is_empty() {
+        return Err("ElevenLabs API key required".to_string());
+    }
+    if let Ok(guard) = elevenlabs_models_cache().lock() {
+        if let Some((at, cached)) = guard.get(api_key) {
+            if at.elapsed() < VOICES_CACHE_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let url = "https://api.elevenlabs.io/v1/models";
+    let client = state.http.client_for(url, None)?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.get(url).header("xi-api-key", api_key).send(),
+    )
+    .await
+    .map_err(|_| "ElevenLabs models fetch timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "ElevenLabs models fetch failed: {}",
+            resp.status().as_u16()
+        ));
+    }
+    let arr: Vec<Value> = resp.json().await.unwrap_or_default();
+    let models: Vec<Value> = arr
+        .into_iter()
+        .filter(|m| {
+            m.get("can_do_text_to_speech").and_then(Value::as_bool) == Some(true)
+                && m.get("requires_alpha_access").and_then(Value::as_bool) != Some(true)
+        })
+        .filter_map(|m| {
+            let id = m.get("model_id")?.as_str()?.to_string();
+            let name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id)
+                .to_string();
+            Some(json!({ "id": id, "name": name, "type": "tts" }))
+        })
+        .collect();
+    if let Ok(mut guard) = elevenlabs_models_cache().lock() {
+        guard.insert(api_key.to_string(), (Instant::now(), models.clone()));
+    }
+    Ok(models)
+}
+
+async fn first_active_api_key(state: &AppState, provider: &str) -> Option<String> {
+    let conns = state
+        .db
+        .get_provider_connections(crate::db::ConnectionFilter {
+            provider: Some(provider.to_string()),
+            is_active: Some(true),
+        })
         .await
+        .ok()?;
+    conns
+        .into_iter()
+        .next()
+        .and_then(|c| c.api_key().map(str::to_string))
+        .filter(|k| !k.is_empty())
+}
+
+fn group_voices_by_lang(voices: &[Value]) -> (Vec<Value>, Map<String, Value>) {
+    let mut by_lang: Map<String, Value> = Map::new();
+    for v in voices {
+        let key = v
+            .get("lang")
+            .and_then(Value::as_str)
+            .unwrap_or("en")
+            .to_string();
+        let lang_name = v
+            .get("langName")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| lang_display_name(&key));
+        let entry = by_lang.entry(key.clone()).or_insert_with(|| {
+            json!({
+                "code": key,
+                "name": lang_name,
+                "voices": [],
+            })
+        });
+        if let Some(arr) = entry.get_mut("voices").and_then(Value::as_array_mut) {
+            arr.push(v.clone());
+        }
+    }
+    let mut languages: Vec<Value> = by_lang.values().cloned().collect();
+    languages.sort_by(|a, b| {
+        let an = a.get("name").and_then(Value::as_str).unwrap_or("");
+        let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
+        an.cmp(bn)
+    });
+    (languages, by_lang)
+}
+
+async fn list_tts_voices_shared(
+    state: &AppState,
+    provider: &str,
+    lang_filter: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<(u16, Value), String> {
+    if !matches!(
+        provider,
+        "edge-tts" | "local-device" | "elevenlabs" | "gemini"
+    ) {
+        return Ok((
+            400,
+            json!({ "error": format!("Provider '{provider}' does not support voice listing") }),
+        ));
+    }
+
+    let mut voices: Vec<Value> = match provider {
+        "local-device" => fetch_local_device_voices_raw()
+            .await
+            .into_iter()
+            .map(|v| {
+                let id = v.get("id").and_then(Value::as_str).unwrap_or("");
+                let name = v.get("name").and_then(Value::as_str).unwrap_or(id);
+                let locale = v
+                    .get("locale")
+                    .and_then(Value::as_str)
+                    .unwrap_or("en-US")
+                    .replace('_', "-");
+                let lang = v.get("lang").and_then(Value::as_str).unwrap_or("en");
+                let country = v.get("country").and_then(Value::as_str).unwrap_or("");
+                let gender = v.get("gender").and_then(Value::as_str).unwrap_or("");
+                json!({
+                    "id": id,
+                    "name": name,
+                    "locale": locale,
+                    "lang": lang,
+                    "country": country,
+                    "countryName": country_display_name(country),
+                    "langName": lang_display_name(lang),
+                    "gender": gender,
+                })
+            })
+            .collect(),
+        "elevenlabs" => fetch_elevenlabs_voices_raw(state, api_key.unwrap_or(""))
+            .await?
+            .into_iter()
+            .map(|v| {
+                let id = v.get("voice_id").and_then(Value::as_str).unwrap_or("");
+                let name = v.get("name").and_then(Value::as_str).unwrap_or(id);
+                let locale = v
+                    .pointer("/labels/language")
+                    .and_then(Value::as_str)
+                    .unwrap_or("en");
+                let lang = locale.split('-').next().unwrap_or("en");
+                let gender = v
+                    .pointer("/labels/gender")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let category = v.get("category").cloned().unwrap_or(Value::Null);
+                json!({
+                    "id": id,
+                    "name": name,
+                    "locale": locale,
+                    "lang": lang,
+                    "country": "",
+                    "countryName": "",
+                    "langName": lang_display_name(lang),
+                    "gender": gender,
+                    "category": category,
+                })
+            })
+            .collect(),
+        "gemini" => GEMINI_PREBUILT_VOICES
+            .iter()
+            .map(|&(id, lang, gender)| {
+                json!({
+                    "id": id,
+                    "name": id,
+                    "locale": lang,
+                    "lang": lang,
+                    "country": "",
+                    "countryName": "",
+                    "langName": lang_display_name(lang),
+                    "gender": gender,
+                })
+            })
+            .collect(),
+        _ => fetch_edge_tts_voices_raw(state)
+            .await?
+            .into_iter()
+            .map(|v| {
+                let locale = v.get("Locale").and_then(Value::as_str).unwrap_or("en-US");
+                let mut parts = locale.split('-');
+                let lang = parts.next().unwrap_or("en");
+                let country = parts.next().unwrap_or("");
+                let short_name = v.get("ShortName").and_then(Value::as_str).unwrap_or("");
+                let friendly = v.get("FriendlyName").and_then(Value::as_str).unwrap_or(short_name);
+                let name = friendly
+                    .replacen("Microsoft ", "", 1)
+                    .replace(" Online (Natural) - ", " (");
+                let gender = v.get("Gender").and_then(Value::as_str).unwrap_or("");
+                json!({
+                    "id": short_name,
+                    "name": name,
+                    "locale": locale,
+                    "lang": lang,
+                    "country": country,
+                    "countryName": country_display_name(if country.is_empty() { lang } else { country }),
+                    "langName": lang_display_name(lang),
+                    "gender": gender,
+                })
+            })
+            .collect(),
+    };
+
+    if let Some(lf) = lang_filter.filter(|s| !s.is_empty()) {
+        voices.retain(|v| v.get("lang").and_then(Value::as_str) == Some(lf));
+    }
+
+    let (languages, by_lang) = group_voices_by_lang(&voices);
+    Ok((
+        200,
+        json!({
+            "voices": voices,
+            "languages": languages,
+            "byLang": by_lang,
+        }),
+    ))
+}
+
+async fn deepgram_voices_data(state: &AppState, lang_filter: Option<&str>) -> (u16, Value) {
+    let Some(api_key) = first_active_api_key(state, "deepgram").await else {
+        return (400, json!({ "error": "No Deepgram connection found" }));
+    };
+    let url = "https://api.deepgram.com/v1/models";
+    let client = match state.http.client_for(url, None) {
+        Ok(c) => c,
+        Err(e) => return (502, json!({ "error": e })),
+    };
+    let resp = match tokio::time::timeout(
+        Duration::from_secs(15),
+        client
+            .get(url)
+            .header("Authorization", format!("Token {api_key}"))
+            .send(),
+    )
+    .await
     {
-        if let Some(tok) = creds.token() {
-            if let Ok(client) = state
-                .http
-                .client_for("https://api.elevenlabs.io/v1/voices", Some(&creds))
-            {
-                if let Ok(Ok(resp)) = tokio::time::timeout(
-                    Duration::from_secs(15),
-                    client
-                        .get("https://api.elevenlabs.io/v1/voices")
-                        .header("xi-api-key", tok)
-                        .send(),
-                )
-                .await
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return (502, json!({ "error": e.to_string() })),
+        Err(_) => return (502, json!({ "error": "Failed to fetch voices" })),
+    };
+    if !resp.status().is_success() {
+        let st = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        let detail = if text.is_empty() {
+            "Failed"
+        } else {
+            text.as_str()
+        };
+        return (
+            502,
+            json!({ "error": format!("Deepgram API {st}: {detail}") }),
+        );
+    }
+    let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    let tts_models = data
+        .get("tts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut by_lang: Map<String, Value> = Map::new();
+    for m in tts_models {
+        let langs: Vec<String> = match m.get("languages").and_then(Value::as_array) {
+            Some(arr) if !arr.is_empty() => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            _ => {
+                let inferred = m
+                    .get("canonical_name")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.rsplit('-').next())
+                    .unwrap_or("en");
+                vec![inferred.to_string()]
+            }
+        };
+        let voice_id = m
+            .get("canonical_name")
+            .or_else(|| m.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let voice_name = m
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&voice_id)
+            .to_string();
+        let gender = m
+            .pointer("/metadata/tags")
+            .and_then(Value::as_array)
+            .and_then(|tags| {
+                tags.iter()
+                    .filter_map(Value::as_str)
+                    .find(|t| *t == "masculine" || *t == "feminine")
+            })
+            .unwrap_or("");
+        for code in langs {
+            let entry = by_lang.entry(code.clone()).or_insert_with(|| {
+                json!({
+                    "code": code,
+                    "name": lang_display_name(&code),
+                    "voices": [],
+                })
+            });
+            if let Some(arr) = entry.get_mut("voices").and_then(Value::as_array_mut) {
+                if !arr
+                    .iter()
+                    .any(|x| x.get("id").and_then(Value::as_str) == Some(voice_id.as_str()))
                 {
-                    if resp.status().is_success() {
-                        if let Ok(v) = resp.json::<Value>().await {
-                            return json_response(200, &v, &[]);
-                        }
-                    }
+                    arr.push(json!({
+                        "id": voice_id,
+                        "name": voice_name,
+                        "gender": gender,
+                        "lang": code,
+                    }));
                 }
             }
         }
     }
-    let fallback: Vec<Value> = BUILTIN_VOICES
-        .iter()
-        .filter(|(p, _, _, _)| *p == "elevenlabs")
-        .map(|(_, id, name, _)| json!({ "voice_id": id, "name": name }))
-        .collect();
-    json_response(200, &json!({ "voices": fallback }), &[])
+
+    let mut languages: Vec<Value> = by_lang.values().cloned().collect();
+    languages.sort_by(|a, b| {
+        let an = a.get("name").and_then(Value::as_str).unwrap_or("");
+        let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
+        an.cmp(bn)
+    });
+
+    if let Some(lf) = lang_filter.filter(|s| !s.is_empty()) {
+        let voices = by_lang
+            .get(lf)
+            .and_then(|g| g.get("voices"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        return (200, json!({ "voices": voices }));
+    }
+    (200, json!({ "languages": languages, "byLang": by_lang }))
 }
 
-/// `GET /api/media-providers/tts/elevenlabs-models`
-pub async fn handle_elevenlabs_models(State(state): State<AppState>) -> Response {
-    if let Ok(CredentialLookup::Found(creds)) = state
-        .credentials
-        .get_provider_credentials(&state.db, "elevenlabs", &HashSet::new(), None)
-        .await
-    {
-        if let Some(tok) = creds.token() {
-            if let Ok(client) = state
-                .http
-                .client_for("https://api.elevenlabs.io/v1/models", Some(&creds))
+async fn elevenlabs_voices_data(state: &AppState, lang_filter: Option<&str>) -> (u16, Value) {
+    let Some(api_key) = first_active_api_key(state, "elevenlabs").await else {
+        return (400, json!({ "error": "No ElevenLabs connection found" }));
+    };
+    let voices = match fetch_elevenlabs_voices_raw(state, &api_key).await {
+        Ok(v) => v,
+        Err(e) => return (502, json!({ "error": e })),
+    };
+
+    let mut by_lang: Map<String, Value> = Map::new();
+    let add_to_lang = |map: &mut Map<String, Value>, code: &str, v: &Value| {
+        let entry = map.entry(code.to_string()).or_insert_with(|| {
+            json!({
+                "code": code,
+                "name": lang_display_name(code),
+                "voices": [],
+            })
+        });
+        let vid = v.get("voice_id").and_then(Value::as_str).unwrap_or("");
+        if let Some(arr) = entry.get_mut("voices").and_then(Value::as_array_mut) {
+            if !arr
+                .iter()
+                .any(|x| x.get("id").and_then(Value::as_str) == Some(vid))
             {
-                if let Ok(Ok(resp)) = tokio::time::timeout(
-                    Duration::from_secs(15),
-                    client
-                        .get("https://api.elevenlabs.io/v1/models")
-                        .header("xi-api-key", tok)
-                        .send(),
-                )
-                .await
+                let free = v.get("category").and_then(Value::as_str) == Some("premade")
+                    || v.get("is_owner").and_then(Value::as_bool) == Some(true);
+                arr.push(json!({
+                    "id": vid,
+                    "name": v.get("name").and_then(Value::as_str).unwrap_or(vid),
+                    "gender": v.pointer("/labels/gender").and_then(Value::as_str).unwrap_or(""),
+                    "lang": code,
+                    "free_users_allowed": free,
+                }));
+            }
+        }
+    };
+
+    for v in &voices {
+        let primary = v
+            .pointer("/labels/language")
+            .and_then(Value::as_str)
+            .unwrap_or("en");
+        add_to_lang(&mut by_lang, primary, v);
+        if let Some(verified) = v.get("verified_languages").and_then(Value::as_array) {
+            for vl in verified {
+                if let Some(code) = vl
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .filter(|c| !c.is_empty() && *c != primary)
                 {
-                    if resp.status().is_success() {
-                        if let Ok(v) = resp.json::<Value>().await {
-                            return json_response(200, &json!({ "models": v }), &[]);
-                        }
-                    }
+                    add_to_lang(&mut by_lang, code, v);
                 }
             }
         }
+    }
+
+    let mut languages: Vec<Value> = by_lang.values().cloned().collect();
+    languages.sort_by(|a, b| {
+        let an = a.get("name").and_then(Value::as_str).unwrap_or("");
+        let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
+        an.cmp(bn)
+    });
+
+    if let Some(lf) = lang_filter.filter(|s| !s.is_empty()) {
+        let voices = by_lang
+            .get(lf)
+            .and_then(|g| g.get("voices"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        return (200, json!({ "voices": voices }));
+    }
+    (200, json!({ "languages": languages, "byLang": by_lang }))
+}
+
+async fn inworld_voices_data(state: &AppState, lang_filter: Option<&str>) -> (u16, Value) {
+    let Some(api_key) = first_active_api_key(state, "inworld").await else {
+        return (400, json!({ "error": "No Inworld connection found" }));
+    };
+    let url = "https://api.inworld.ai/tts/v1/voices";
+    let client = match state.http.client_for(url, None) {
+        Ok(c) => c,
+        Err(e) => return (502, json!({ "error": e })),
+    };
+    let resp = match tokio::time::timeout(
+        Duration::from_secs(15),
+        client
+            .get(url)
+            .header("Authorization", format!("Basic {api_key}"))
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return (502, json!({ "error": e.to_string() })),
+        Err(_) => return (502, json!({ "error": "Failed to fetch voices" })),
+    };
+    if !resp.status().is_success() {
+        let st = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        let detail = if text.is_empty() {
+            "Failed"
+        } else {
+            text.as_str()
+        };
+        return (
+            502,
+            json!({ "error": format!("Inworld API {st}: {detail}") }),
+        );
+    }
+    let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    let voices = data
+        .get("voices")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut by_lang: Map<String, Value> = Map::new();
+    for v in voices {
+        let langs: Vec<String> = match v.get("languages").and_then(Value::as_array) {
+            Some(arr) if !arr.is_empty() => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            _ => vec!["en".to_string()],
+        };
+        let vid = v.get("voiceId").and_then(Value::as_str).unwrap_or("");
+        let name = v.get("displayName").and_then(Value::as_str).unwrap_or(vid);
+        let gender = v.get("gender").and_then(Value::as_str).unwrap_or("");
+        for code in langs {
+            let entry = by_lang.entry(code.clone()).or_insert_with(|| {
+                json!({
+                    "code": code,
+                    "name": lang_display_name(&code),
+                    "voices": [],
+                })
+            });
+            if let Some(arr) = entry.get_mut("voices").and_then(Value::as_array_mut) {
+                if !arr
+                    .iter()
+                    .any(|x| x.get("id").and_then(Value::as_str) == Some(vid))
+                {
+                    arr.push(json!({
+                        "id": vid,
+                        "name": name,
+                        "gender": gender,
+                        "lang": code,
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut languages: Vec<Value> = by_lang.values().cloned().collect();
+    languages.sort_by(|a, b| {
+        let an = a.get("name").and_then(Value::as_str).unwrap_or("");
+        let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
+        an.cmp(bn)
+    });
+
+    if let Some(lf) = lang_filter.filter(|s| !s.is_empty()) {
+        let voices = by_lang
+            .get(lf)
+            .and_then(|g| g.get("voices"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        return (200, json!({ "voices": voices }));
+    }
+    (200, json!({ "languages": languages, "byLang": by_lang }))
+}
+
+/// `GET /api/media-providers/tts/voices?provider=edge-tts|local-device|elevenlabs|gemini[&lang=...][&apiKey=...]`.
+pub async fn handle_media_tts_voices(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let provider = q.get("provider").map(String::as_str).unwrap_or("edge-tts");
+    let lang = q.get("lang").map(String::as_str);
+    let api_key = q.get("apiKey").map(String::as_str);
+    match list_tts_voices_shared(&state, provider, lang, api_key).await {
+        Ok((status, payload)) => json_response(status, &payload, &[]),
+        Err(e) => json_response(502, &json!({ "error": e }), &[]),
+    }
+}
+
+/// `GET /api/media-providers/tts/deepgram/voices[?lang=en]`.
+pub async fn handle_deepgram_tts_voices(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let (status, payload) = deepgram_voices_data(&state, q.get("lang").map(String::as_str)).await;
+    json_response(status, &payload, &[])
+}
+
+/// `GET /api/media-providers/tts/elevenlabs/voices[?lang=en]`.
+pub async fn handle_elevenlabs_voices(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let (status, payload) = elevenlabs_voices_data(&state, q.get("lang").map(String::as_str)).await;
+    json_response(status, &payload, &[])
+}
+
+/// `GET /api/media-providers/tts/elevenlabs/models`.
+pub async fn handle_elevenlabs_models(State(state): State<AppState>) -> Response {
+    let fallback = json!({
+        "models": [
+            { "id": "eleven_v4", "name": "Eleven v4 (Best quality)", "type": "tts" },
+            { "id": "eleven_v4_turbo", "name": "Eleven v4 Turbo (Realtime)", "type": "tts" },
+            { "id": "eleven_flash_v2_5", "name": "Flash v2.5 (Fastest, cheap)", "type": "tts" },
+            { "id": "eleven_flash_v2", "name": "Flash v2 (English)", "type": "tts" },
+            { "id": "eleven_multilingual_v2", "name": "Multilingual v2 (Stable)", "type": "tts" },
+            { "id": "eleven_v3", "name": "Eleven v3 (Previous gen)", "type": "tts" }
+        ],
+        "source": "static"
+    });
+    let Some(api_key) = first_active_api_key(&state, "elevenlabs").await else {
+        return json_response(200, &fallback, &[]);
+    };
+    match fetch_elevenlabs_models_raw(&state, &api_key).await {
+        Ok(models) if !models.is_empty() => {
+            json_response(200, &json!({ "models": models, "source": "live" }), &[])
+        }
+        _ => json_response(200, &fallback, &[]),
+    }
+}
+
+/// `GET /api/media-providers/tts/inworld/voices[?lang=en]`.
+pub async fn handle_inworld_tts_voices(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let (status, payload) = inworld_voices_data(&state, q.get("lang").map(String::as_str)).await;
+    json_response(status, &payload, &[])
+}
+
+/// `GET /api/media-providers/tts/minimax/voices[?provider=minimax|minimax-cn&voice_type=all&lang=...]`.
+pub async fn handle_minimax_tts_voices(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let provider = if q.get("provider").map(String::as_str) == Some("minimax-cn") {
+        "minimax-cn"
+    } else {
+        "minimax"
+    };
+    let voice_type = q.get("voice_type").map(String::as_str).unwrap_or("all");
+    let lang_filter = q.get("lang").map(String::as_str);
+
+    let Some(api_key) = first_active_api_key(&state, provider).await else {
+        return json_response(
+            400,
+            &json!({ "error": format!("No {provider} connection found") }),
+            &[],
+        );
+    };
+
+    let endpoint = if provider == "minimax-cn" {
+        "https://api.minimaxi.com/v1/get_voice"
+    } else {
+        "https://api.minimax.io/v1/get_voice"
+    };
+    let client = match state.http.client_for(endpoint, None) {
+        Ok(c) => c,
+        Err(e) => return json_response(502, &json!({ "error": e }), &[]),
+    };
+    let resp = match tokio::time::timeout(
+        Duration::from_secs(15),
+        client
+            .post(endpoint)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .header("Content-Type", "application/json")
+            .json(&json!({ "voice_type": voice_type }))
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return json_response(502, &json!({ "error": e.to_string() }), &[]),
+        Err(_) => {
+            return json_response(
+                502,
+                &json!({ "error": "Failed to fetch MiniMax voices" }),
+                &[],
+            )
+        }
+    };
+
+    let http_ok = resp.status().is_success();
+    let http_status = resp.status().as_u16();
+    let raw_text = resp.text().await.unwrap_or_default();
+    let data: Value = serde_json::from_str(&raw_text).unwrap_or_else(|_| json!({}));
+
+    let base_resp = data
+        .get("base_resp")
+        .or_else(|| data.get("baseResp"))
+        .and_then(Value::as_object);
+    let status_code = base_resp
+        .and_then(|b| b.get("status_code").or_else(|| b.get("statusCode")))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let status_msg = base_resp
+        .and_then(|b| b.get("status_msg").or_else(|| b.get("statusMsg")))
+        .and_then(Value::as_str)
+        .or_else(|| data.get("message").and_then(Value::as_str))
+        .unwrap_or("");
+
+    if !http_ok {
+        let detail = if !status_msg.is_empty() {
+            status_msg
+        } else if !raw_text.is_empty() {
+            raw_text.as_str()
+        } else {
+            "Failed"
+        };
+        return json_response(
+            502,
+            &json!({ "error": format!("MiniMax API {http_status}: {detail}") }),
+            &[],
+        );
+    }
+    if status_code != 0 {
+        let msg = if status_msg.is_empty() {
+            "MiniMax voice API error"
+        } else {
+            status_msg
+        };
+        return json_response(502, &json!({ "error": msg }), &[]);
+    }
+
+    let groups = [
+        ("system_voice", "System"),
+        ("voice_cloning", "Cloned"),
+        ("voice_generation", "Generated"),
+        ("music_generation", "Music"),
+    ];
+    let mut by_lang: Map<String, Value> = Map::new();
+    for (gkey, glabel) in groups {
+        let Some(items) = data.get(gkey).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let Some(vid) = item
+                .get("voice_id")
+                .or_else(|| item.get("voiceId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let vname = item
+                .get("voice_name")
+                .or_else(|| item.get("voiceName"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(vid);
+            let lang = if gkey == "system_voice" {
+                let trimmed = vid.trim();
+                if let Some((prefix, _)) = trimmed.split_once('_') {
+                    if prefix.is_empty() {
+                        "Custom"
+                    } else {
+                        prefix
+                    }
+                } else {
+                    "Custom"
+                }
+            } else {
+                "Custom"
+            };
+            let display = if gkey == "system_voice" {
+                vname.to_string()
+            } else {
+                format!("{vname} · {glabel}")
+            };
+            let entry = by_lang.entry(lang.to_string()).or_insert_with(|| {
+                json!({
+                    "code": lang,
+                    "name": lang,
+                    "voices": [],
+                })
+            });
+            if let Some(arr) = entry.get_mut("voices").and_then(Value::as_array_mut) {
+                if !arr
+                    .iter()
+                    .any(|x| x.get("id").and_then(Value::as_str) == Some(vid))
+                {
+                    arr.push(json!({
+                        "id": vid,
+                        "name": display,
+                        "lang": lang,
+                        "category": gkey,
+                    }));
+                }
+            }
+        }
+    }
+
+    for group in by_lang.values_mut() {
+        if let Some(arr) = group.get_mut("voices").and_then(Value::as_array_mut) {
+            arr.sort_by(|a, b| {
+                let an = a.get("name").and_then(Value::as_str).unwrap_or("");
+                let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
+                an.cmp(bn)
+            });
+        }
+    }
+    let mut languages: Vec<Value> = by_lang.values().cloned().collect();
+    languages.sort_by(|a, b| {
+        let ac = a.get("code").and_then(Value::as_str).unwrap_or("");
+        let bc = b.get("code").and_then(Value::as_str).unwrap_or("");
+        if ac == "Custom" && bc != "Custom" {
+            std::cmp::Ordering::Greater
+        } else if bc == "Custom" && ac != "Custom" {
+            std::cmp::Ordering::Less
+        } else {
+            let an = a.get("name").and_then(Value::as_str).unwrap_or("");
+            let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
+            an.cmp(bn)
+        }
+    });
+
+    if let Some(lf) = lang_filter.filter(|s| !s.is_empty()) {
+        let voices = by_lang
+            .get(lf)
+            .and_then(|g| g.get("voices"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        return json_response(200, &json!({ "voices": voices }), &[]);
     }
     json_response(
         200,
-        &json!({
-            "models": [
-                { "model_id": "eleven_multilingual_v2", "name": "Eleven Multilingual v2" },
-                { "model_id": "eleven_turbo_v2_5", "name": "Eleven Turbo v2.5" },
-                { "model_id": "eleven_flash_v2_5", "name": "Eleven Flash v2.5" }
-            ]
-        }),
+        &json!({ "languages": languages, "byLang": by_lang }),
         &[],
     )
 }
 
-/// `GET /api/media-providers/tts/local-voices`
-pub async fn handle_local_tts_voices() -> Response {
-    json_response(200, &json!({ "voices": [] }), &[])
-}
+/// `GET /v1/audio/voices?provider={p}[&lang=xx]` (reference: `src/app/api/v1/audio/voices/route.js`).
+pub async fn handle_audio_voices(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let cors = [("access-control-allow-origin".to_string(), "*".to_string())];
+    let provider = q.get("provider").map(String::as_str).unwrap_or("");
+    let lang = q.get("lang").map(String::as_str);
 
-/// `GET /api/media-providers/tts/providers`
-pub async fn handle_tts_providers() -> Response {
-    let providers = [
-        "openai",
-        "elevenlabs",
-        "deepgram",
-        "gemini",
-        "google-tts",
-        "edge-tts",
-        "minimax",
-        "cartesia",
-        "fish-audio",
-        "playht",
-        "inworld",
-        "hyperbolic",
-        "nvidia",
-        "huggingface",
-        "selfhosted-tts",
-    ];
-    let list: Vec<Value> = providers
-        .iter()
-        .map(|id| json!({ "id": id, "name": id, "category": "tts" }))
+    if !matches!(
+        provider,
+        "elevenlabs" | "deepgram" | "inworld" | "edge-tts" | "local-device"
+    ) {
+        return json_response(
+            400,
+            &json!({
+                "error": {
+                    "message": "provider must be one of: elevenlabs, deepgram, inworld, edge-tts, local-device",
+                    "type": "invalid_request_error"
+                }
+            }),
+            &cors,
+        );
+    }
+
+    let (status, data) = match provider {
+        "edge-tts" | "local-device" => {
+            match list_tts_voices_shared(&state, provider, lang, None).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return json_response(
+                        502,
+                        &json!({ "error": { "message": e, "type": "server_error" } }),
+                        &cors,
+                    );
+                }
+            }
+        }
+        "elevenlabs" => elevenlabs_voices_data(&state, lang).await,
+        "deepgram" => deepgram_voices_data(&state, lang).await,
+        "inworld" => inworld_voices_data(&state, lang).await,
+        _ => (
+            400,
+            json!({ "error": format!("Provider '{provider}' does not support voice listing") }),
+        ),
+    };
+
+    if status >= 400 || data.get("error").is_some() {
+        let msg = data
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Upstream {status}"));
+        return json_response(
+            status,
+            &json!({ "error": { "message": msg, "type": "server_error" } }),
+            &cors,
+        );
+    }
+
+    let raw_voices: Vec<Value> = if lang.is_some_and(|s| !s.is_empty()) {
+        data.get("voices")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    } else if let Some(by_lang) = data.get("byLang").and_then(Value::as_object) {
+        by_lang
+            .values()
+            .flat_map(|g| {
+                g.get("voices")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let alias = registry::entry(provider)
+        .and_then(|e| e.alias.as_deref())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(provider);
+
+    let out: Vec<Value> = raw_voices
+        .into_iter()
+        .map(|v| {
+            let id = v.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = v.get("name").and_then(Value::as_str).unwrap_or(id);
+            let l = v.get("lang").and_then(Value::as_str).unwrap_or("");
+            let gender = v.get("gender").and_then(Value::as_str).unwrap_or("");
+            json!({
+                "id": id,
+                "name": name,
+                "lang": l,
+                "gender": gender,
+                "model": format!("{alias}/{id}"),
+            })
+        })
         .collect();
-    json_response(200, &json!({ "providers": list }), &[])
+
+    json_response(200, &json!({ "object": "list", "data": out }), &cors)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

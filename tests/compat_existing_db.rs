@@ -349,7 +349,34 @@ async fn existing_js_9router_sqlite_db_runs_seamlessly_in_rust() {
         .unwrap();
         c.execute(
             "INSERT INTO usageDaily(dateKey, data) VALUES('2026-12-16', ?1)",
-            [json!({"requests":1,"promptTokens":200,"completionTokens":100,"cachedTokens":0,"cost":0.004,"byProvider":{},"byModel":{}}).to_string()],
+            [json!({
+                "requests": 1,
+                "promptTokens": 200,
+                "completionTokens": 100,
+                "cachedTokens": 0,
+                "cost": 0.004,
+                "byProvider": {
+                    node_id: {
+                        "requests": 1,
+                        "promptTokens": 200,
+                        "completionTokens": 100,
+                        "cachedTokens": 0,
+                        "cost": 0.004
+                    }
+                },
+                "byModel": {
+                    format!("existing-model|{node_id}"): {
+                        "requests": 1,
+                        "promptTokens": 200,
+                        "completionTokens": 100,
+                        "cachedTokens": 0,
+                        "cost": 0.004,
+                        "rawModel": "existing-model",
+                        "provider": node_id
+                    }
+                }
+            })
+            .to_string()],
         )
         .unwrap();
         c.execute(
@@ -575,7 +602,13 @@ async fn existing_js_9router_sqlite_db_runs_seamlessly_in_rust() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(stats["totalRequests"], json!(2));
-    assert_eq!(stats["totalRequestsLifetime"], json!(43));
+    assert_eq!(
+        db.get_meta("totalRequestsLifetime")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("43")
+    );
     let total_cost = stats["totalCost"].as_f64().unwrap();
     assert!((total_cost - 0.024).abs() < 1e-6, "cost={total_cost}");
 

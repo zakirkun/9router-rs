@@ -352,11 +352,11 @@ async fn availability_translator_oauth_import_media_ssrf_and_presets() {
         .cli_json(
             Method::POST,
             "/api/models/availability",
-            Some(json!({ "action": "clearCooldown", "connectionId": conn_id })),
+            Some(json!({ "action": "clearCooldown", "provider": node_id, "model": "__all" })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(cleared["cleared"], json!(1));
+    assert_eq!(cleared["ok"], json!(true));
 
     let (st, avail2) = h
         .cli_json(Method::GET, "/api/models/availability", None)
@@ -395,7 +395,7 @@ async fn availability_translator_oauth_import_media_ssrf_and_presets() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(reord["updated"], json!(1));
 
-    // 4. 3-step Translator inspector
+    // 4. 3-step Translator inspector (exact reference `{ success, result }` envelopes)
     let sample = json!({
         "model": "anthropic/claude-sonnet-4-5",
         "stream": true,
@@ -409,18 +409,28 @@ async fn availability_translator_oauth_import_media_ssrf_and_presets() {
         )
         .await;
     assert_eq!(st1, StatusCode::OK);
-    assert_eq!(r1["sourceFormat"], json!("openai"));
-    assert_eq!(r1["targetFormat"], json!("claude"));
+    assert_eq!(r1["success"], json!(true));
+    assert_eq!(r1["result"]["sourceFormat"], json!("openai"));
+    assert_eq!(r1["result"]["targetFormat"], json!("claude"));
 
     let (st3, r3) = h
         .cli_json(
             Method::POST,
             "/api/translator/translate",
-            Some(json!({ "step": 3, "body": sample })),
+            Some(json!({
+                "step": 3,
+                "provider": node_id,
+                "model": "gpt-4o",
+                "body": { "body": sample }
+            })),
         )
         .await;
     assert_eq!(st3, StatusCode::OK, "{r3}");
-    assert!(r3["url"].as_str().unwrap().contains("anthropic"));
+    assert_eq!(r3["success"], json!(true));
+    assert!(r3["result"]["url"]
+        .as_str()
+        .unwrap()
+        .contains("chat/completions"));
 
     // 5. Multipart /v1/audio/transcriptions forwarding
     let boundary = "----9RouterTestBoundary";
@@ -443,10 +453,10 @@ async fn availability_translator_oauth_import_media_ssrf_and_presets() {
     let tr: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(tr["text"], json!("transcribed hello"));
 
-    // 6. Model info endpoint
+    // 6. Model info endpoint (exact reference `src/app/api/v1/models/info/route.js`)
     let resp = h
         .send_local(
-            Request::get("/v1/models/info?id=anthropic/claude-sonnet-4-5")
+            Request::get("/v1/models/info?id=openai/gpt-4o")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -454,8 +464,19 @@ async fn availability_translator_oauth_import_media_ssrf_and_presets() {
     assert_eq!(resp.status(), StatusCode::OK);
     let info: Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(info["provider"], json!("anthropic"));
+    assert_eq!(info["id"], json!("openai/gpt-4o"));
+    assert_eq!(info["owned_by"], json!("openai"));
+    assert_eq!(info["kind"], json!("llm"));
     assert_eq!(info["endpoint"], json!("/v1/chat/completions"));
+
+    let missing_resp = h
+        .send_local(
+            Request::get("/v1/models/info?id=anthropic/nonexistent-model-xyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
 
     // 7. SSRF guard on /v1/web/fetch rejects loopback, link-local metadata, and file://
     for blocked in [

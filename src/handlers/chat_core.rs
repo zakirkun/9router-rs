@@ -10,8 +10,9 @@ use crate::error::{
 };
 use crate::executor::{
     get_target_format, is_antigravity_prompt_rejection, move_system_instruction_to_contents,
-    parse_upstream_error, refresh_with_retry, resolve_transport, DefaultExecutor, ExecuteRequest,
-    ExecutorError, RefreshedCredentials, ANTIGRAVITY_PROMPT_REJECTED_MESSAGE,
+    parse_upstream_error_for_provider, parse_upstream_error_text,
+    persist_refreshed_credentials_to_db, refresh_with_retry, resolve_transport, DefaultExecutor,
+    ExecuteRequest, ExecutorError, RefreshedCredentials, ANTIGRAVITY_PROMPT_REJECTED_MESSAGE,
 };
 use crate::formats::{detect_format, needs_translation, Format};
 use crate::handlers::bypass::handle_bypass_request;
@@ -424,7 +425,7 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
         write_translator_stage_log(&state.config.data_dir, "2_req_source.json", &body);
     }
 
-    let (mut translated_body, tool_name_map, custom_tool_names) = if passthrough {
+    let (mut translated_body, mut tool_name_map, custom_tool_names) = if passthrough {
         let mut b = body.clone();
         if let Some(obj) = b.as_object_mut() {
             obj.insert(
@@ -553,12 +554,22 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
         Err(ExecutorError::Config(msg)) => {
             return error_result(400, msg, None, &[]);
         }
+        Err(ExecutorError::UpstreamStatus { status, message }) => {
+            return error_result(status, message, None, &[]);
+        }
         Err(err) => {
             let err_msg = format_provider_error(&err.to_string(), "502", None);
             tracing::warn!(provider = %provider, model = %model, error = %err_msg, "upstream execute failed");
             return error_result(502, err_msg, None, &[]);
         }
     };
+
+    if let Some(renamed) = exec_resp.renamed_tool_names.take() {
+        let map = tool_name_map.get_or_insert_with(IndexMap::new);
+        for (k, v) in renamed {
+            map.insert(k, v);
+        }
+    }
 
     let mut provider_response_format = exec_resp.response_format.unwrap_or(target_format);
 
@@ -572,9 +583,9 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                 tracing::info!(provider = %provider, model = %model, "token refreshed");
                 apply_refreshed_credentials(&mut credentials, &refreshed);
                 if let Some(cid) = connection_id.as_deref() {
-                    let _ = persist_refreshed_credentials(&state.db, cid, &refreshed).await;
+                    let _ = persist_refreshed_credentials_to_db(&state.db, cid, &refreshed).await;
                 }
-                if let Ok(retry_res) = executor
+                if let Ok(mut retry_res) = executor
                     .execute(
                         &state.http,
                         &state.config,
@@ -589,6 +600,12 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                     .await
                 {
                     if retry_res.response.status().is_success() {
+                        if let Some(renamed) = retry_res.renamed_tool_names.take() {
+                            let map = tool_name_map.get_or_insert_with(IndexMap::new);
+                            for (k, v) in renamed {
+                                map.insert(k, v);
+                            }
+                        }
                         provider_response_format =
                             retry_res.response_format.unwrap_or(target_format);
                         exec_resp = retry_res;
@@ -630,7 +647,9 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                     }
                     Ok(retry_res) => {
                         forwarded = upstream_response_headers(retry_res.response.headers());
-                        let parsed = parse_upstream_error(retry_res.response).await;
+                        let parsed =
+                            parse_upstream_error_for_provider(Some(&provider), retry_res.response)
+                                .await;
                         let err_msg = format_provider_error(
                             &parsed.message,
                             &parsed.status_code.to_string(),
@@ -721,9 +740,38 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                                     &forwarded,
                                 );
                             }
-                            let err_msg =
-                                format_provider_error(&retry_text, &retry_status.to_string(), None);
-                            return error_result(retry_status, err_msg, None, &forwarded);
+                            let parsed = parse_upstream_error_text(
+                                Some(&provider),
+                                retry_status,
+                                &retry_text,
+                            );
+                            let err_msg = format_provider_error(
+                                &parsed.message,
+                                &parsed.status_code.to_string(),
+                                None,
+                            );
+                            spawn_record_detail(
+                                state,
+                                capture_details,
+                                DetailRecordArgs {
+                                    provider: provider.clone(),
+                                    model: model.clone(),
+                                    connection_id: connection_id.clone(),
+                                    status: "error".into(),
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    tokens: json!({}),
+                                    endpoint: endpoint.clone(),
+                                    req_headers: req_headers_snapshot,
+                                    upstream_url: exec_resp.url.clone(),
+                                    error_message: Some(err_msg.clone()),
+                                },
+                            );
+                            return error_result(
+                                parsed.status_code,
+                                err_msg,
+                                parsed.resets_at_ms,
+                                &forwarded,
+                            );
                         }
                         Err(err) => {
                             let err_msg = format_provider_error(&err.to_string(), "502", None);
@@ -740,15 +788,33 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                     );
                 }
             } else {
-                let err_msg = format_provider_error(&err_text, "429", None);
-                return error_result(429, err_msg, None, &forwarded);
+                let parsed = parse_upstream_error_text(Some(&provider), 429, &err_text);
+                let err_msg =
+                    format_provider_error(&parsed.message, &parsed.status_code.to_string(), None);
+                spawn_record_detail(
+                    state,
+                    capture_details,
+                    DetailRecordArgs {
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        connection_id: connection_id.clone(),
+                        status: "error".into(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        tokens: json!({}),
+                        endpoint: endpoint.clone(),
+                        req_headers: req_headers_snapshot,
+                        upstream_url: exec_resp.url.clone(),
+                        error_message: Some(err_msg.clone()),
+                    },
+                );
+                return error_result(parsed.status_code, err_msg, parsed.resets_at_ms, &forwarded);
             }
         }
     }
 
     if !exec_resp.response.status().is_success() {
         let forwarded = upstream_response_headers(exec_resp.response.headers());
-        let parsed = parse_upstream_error(exec_resp.response).await;
+        let parsed = parse_upstream_error_for_provider(Some(&provider), exec_resp.response).await;
         let err_msg = format_provider_error(&parsed.message, &parsed.status_code.to_string(), None);
         tracing::warn!(
             provider = %provider,
@@ -852,6 +918,7 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                         latency_ms: started.elapsed().as_millis() as u64,
                         req_headers: req_headers_snapshot,
                         upstream_url: exec_resp.url,
+                        skip_usage_buffer: true,
                     },
                 );
             }
@@ -872,6 +939,69 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                         .to_string();
                     return error_result(status, msg, None, &upstream_headers);
                 }
+                // Gemini / Antigravity / GeminiCli non-streaming client over forced SSE (`sseToJsonHandler.js` L272-280)
+                if matches!(
+                    source_format,
+                    Format::Gemini | Format::Antigravity | Format::GeminiCli
+                ) {
+                    let text_content = parsed
+                        .pointer("/choices/0/message/content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let in_tokens = parsed
+                        .pointer("/usage/prompt_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let out_tokens = parsed
+                        .pointer("/usage/completion_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let resp_id = parsed
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            format!("resp_{}", chrono::Utc::now().timestamp_millis())
+                        });
+                    let gemini_wrapped = json!({
+                        "response": {
+                            "candidates": [{
+                                "content": { "role": "model", "parts": [{ "text": text_content }] },
+                                "finishReason": "STOP",
+                                "index": 0
+                            }],
+                            "usageMetadata": {
+                                "promptTokenCount": in_tokens,
+                                "candidatesTokenCount": out_tokens,
+                                "totalTokenCount": in_tokens + out_tokens
+                            },
+                            "modelVersion": model,
+                            "responseId": resp_id
+                        }
+                    });
+                    return finalize_non_streaming_body(
+                        state,
+                        NonStreamFinalize {
+                            response_body: gemini_wrapped,
+                            provider,
+                            model,
+                            source_format,
+                            target_format: source_format,
+                            connection_id,
+                            api_key,
+                            endpoint,
+                            tool_name_map,
+                            custom_tool_names,
+                            upstream_headers,
+                            client_tool,
+                            capture_details,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            req_headers: req_headers_snapshot,
+                            upstream_url: exec_resp.url,
+                            skip_usage_buffer: true,
+                        },
+                    );
+                }
                 return finalize_non_streaming_body(
                     state,
                     NonStreamFinalize {
@@ -891,6 +1021,7 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                         latency_ms: started.elapsed().as_millis() as u64,
                         req_headers: req_headers_snapshot,
                         upstream_url: exec_resp.url,
+                        skip_usage_buffer: false,
                     },
                 );
             }
@@ -905,7 +1036,7 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
 
     // True non-streaming response
     if !stream {
-        let response_body = if looks_like_sse {
+        let (response_body, effective_target_format) = if looks_like_sse {
             let sse_text = match read_text_with_idle_timeout(
                 exec_resp.response,
                 state.config.responses_json_idle_timeout,
@@ -931,7 +1062,8 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                             .to_string();
                         return error_result(status, msg, None, &upstream_headers);
                     }
-                    parsed
+                    // `parse_sse_to_openai_response` always produces OpenAI chat completion shape
+                    (parsed, Format::OpenAi)
                 }
                 None => {
                     return error_result(
@@ -944,7 +1076,7 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
             }
         } else {
             match exec_resp.response.json::<Value>().await {
-                Ok(v) => v,
+                Ok(v) => (v, provider_response_format),
                 Err(_) => {
                     return error_result(
                         502,
@@ -963,7 +1095,7 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                 provider,
                 model,
                 source_format,
-                target_format: provider_response_format,
+                target_format: effective_target_format,
                 connection_id,
                 api_key,
                 endpoint,
@@ -975,6 +1107,7 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                 latency_ms: started.elapsed().as_millis() as u64,
                 req_headers: req_headers_snapshot,
                 upstream_url: exec_resp.url,
+                skip_usage_buffer: false,
             },
         );
     }
@@ -1052,7 +1185,11 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
             tokens: summary.usage.as_ref().map(|u| Value::Object(u.clone())),
             error: None,
         });
-        if let Some(usage) = summary.usage {
+        if let Some(usage) = summary
+            .usage
+            .as_ref()
+            .and_then(canonicalize_and_filter_usage)
+        {
             let db_u = db.clone();
             let rec = UsageEntry {
                 timestamp: None,
@@ -1225,6 +1362,7 @@ struct NonStreamFinalize {
     latency_ms: u64,
     req_headers: Map<String, Value>,
     upstream_url: String,
+    skip_usage_buffer: bool,
 }
 
 struct DetailRecordArgs {
@@ -1325,9 +1463,12 @@ fn finalize_non_streaming_body(state: &AppState, args: NonStreamFinalize) -> Cha
         }
     }
 
-    // Extract usage and persist asynchronously
+    // Extract usage, canonicalize, skip empty 0/0 rows, and persist asynchronously (`requestDetail.js` L119-149)
     let extracted_usage = extract_usage_from_response(&decloaked);
-    if let Some(usage) = extracted_usage.clone() {
+    if let Some(usage) = extracted_usage
+        .as_ref()
+        .and_then(canonicalize_and_filter_usage)
+    {
         let db = state.db.clone();
         let rec = UsageEntry {
             timestamp: None,
@@ -1375,6 +1516,11 @@ fn finalize_non_streaming_body(state: &AppState, args: NonStreamFinalize) -> Cha
     } else {
         decloaked
     };
+
+    // Restore renamed tool names (OpenCode fingerprint / Claude cloaking) on final client shape
+    if let Some(ref map) = args.tool_name_map {
+        restore_tool_names_in_response(&mut translated, map);
+    }
 
     let is_claude_msg = args.source_format == Format::Claude
         && translated.get("type").and_then(Value::as_str) == Some("message");
@@ -1426,17 +1572,95 @@ fn finalize_non_streaming_body(state: &AppState, args: NonStreamFinalize) -> Cha
         }
     }
 
-    if let Some(usage_val) = translated.get("usage").filter(|v| v.is_object()).cloned() {
-        let buffered = add_buffer_to_usage(&usage_val);
-        let filtered = filter_usage_for_format(&buffered, args.source_format);
-        if let Some(obj) = translated.as_object_mut() {
-            obj.insert("usage".into(), filtered);
+    if !args.skip_usage_buffer {
+        if let Some(usage_val) = translated.get("usage").filter(|v| v.is_object()).cloned() {
+            let buffered = add_buffer_to_usage(&usage_val);
+            let filtered = filter_usage_for_format(&buffered, args.source_format);
+            if let Some(obj) = translated.as_object_mut() {
+                obj.insert("usage".into(), filtered);
+            }
         }
     }
 
     let mut headers = vec![("access-control-allow-origin".to_string(), "*".to_string())];
     headers.extend(args.upstream_headers);
     ChatCoreResult::Success(json_response(200, &translated, &headers))
+}
+
+/// Canonicalize usage tokens (`canonicalizeUsage`) and return `None` when both input and output
+/// token counts are zero (`requestDetail.js` L122-149).
+fn canonicalize_and_filter_usage(raw: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let canon = crate::usage::canonicalize_usage(raw);
+    let in_tokens = canon
+        .get("prompt_tokens")
+        .or_else(|| canon.get("input_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let out_tokens = canon
+        .get("completion_tokens")
+        .or_else(|| canon.get("output_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if in_tokens == 0 && out_tokens == 0 {
+        return None;
+    }
+    Some(canon)
+}
+
+/// Restore renamed tool names across OpenAI `choices[].message.tool_calls`, Claude `content[].tool_use`,
+/// and Responses `output[].function_call` (`restoreToolNames` in `opencodeFingerprint.js`).
+fn restore_tool_names_in_response(body: &mut Value, map: &IndexMap<String, String>) {
+    if map.is_empty() {
+        return;
+    }
+    if let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) {
+        for choice in choices {
+            if let Some(calls) = choice
+                .get_mut("message")
+                .and_then(|m| m.get_mut("tool_calls"))
+                .and_then(Value::as_array_mut)
+            {
+                for tc in calls {
+                    if let Some(f) = tc.get_mut("function").and_then(Value::as_object_mut) {
+                        if let Some(name) = f.get("name").and_then(Value::as_str) {
+                            if let Some(orig) = map.get(name) {
+                                f.insert("name".into(), json!(orig));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(content) = body.get_mut("content").and_then(Value::as_array_mut) {
+        for block in content {
+            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                if let Some(name) = block.get("name").and_then(Value::as_str) {
+                    if let Some(orig) = map.get(name) {
+                        if let Some(bo) = block.as_object_mut() {
+                            bo.insert("name".into(), json!(orig));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(output) = body.get_mut("output").and_then(Value::as_array_mut) {
+        for item in output {
+            if matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("function_call") | Some("custom_tool_call")
+            ) {
+                if let Some(name) = item.get("name").and_then(Value::as_str) {
+                    if let Some(orig) = map.get(name) {
+                        if let Some(io) = item.as_object_mut() {
+                            io.insert("name".into(), json!(orig));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn read_text_with_idle_timeout(
@@ -1469,6 +1693,14 @@ fn apply_refreshed_credentials(creds: &mut Credentials, r: &RefreshedCredentials
     }
     if let Some(ct) = &r.copilot_token {
         creds.copilot_token = Some(ct.clone());
+        creds
+            .provider_specific_data
+            .insert("copilotToken".into(), json!(ct.expose()));
+    }
+    if let Some(exp) = &r.copilot_token_expires_at {
+        creds
+            .provider_specific_data
+            .insert("copilotTokenExpiresAt".into(), json!(exp));
     }
     if let Some(ak) = &r.api_key {
         creds.api_key = Some(ak.clone());
@@ -1482,45 +1714,4 @@ fn apply_refreshed_credentials(creds: &mut Credentials, r: &RefreshedCredentials
         let exp = chrono::Utc::now() + chrono::Duration::seconds(secs);
         creds.expires_at = Some(exp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
     }
-}
-
-async fn persist_refreshed_credentials(
-    db: &crate::db::Db,
-    conn_id: &str,
-    r: &RefreshedCredentials,
-) -> Result<(), crate::db::DbError> {
-    let mut patch = Map::new();
-    if let Some(t) = &r.access_token {
-        patch.insert("accessToken".into(), json!(t.expose()));
-    }
-    if let Some(t) = &r.refresh_token {
-        patch.insert("refreshToken".into(), json!(t.expose()));
-    }
-    if let Some(t) = &r.id_token {
-        patch.insert("idToken".into(), json!(t.expose()));
-    }
-    if let Some(t) = &r.api_key {
-        patch.insert("apiKey".into(), json!(t.expose()));
-    }
-    if !r.psd_updates.is_empty() {
-        let mut merged_psd = db
-            .get_provider_connection_by_id(conn_id)
-            .await?
-            .map(|c| c.provider_specific_data())
-            .unwrap_or_default();
-        for (k, v) in &r.psd_updates {
-            merged_psd.insert(k.clone(), v.clone());
-        }
-        patch.insert("providerSpecificData".into(), Value::Object(merged_psd));
-    }
-    if let Some(secs) = r.expires_in {
-        let exp = chrono::Utc::now() + chrono::Duration::seconds(secs);
-        patch.insert(
-            "expiresAt".into(),
-            json!(exp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()),
-        );
-    }
-    patch.insert("testStatus".into(), json!("active"));
-    db.update_provider_connection(conn_id, patch).await?;
-    Ok(())
 }

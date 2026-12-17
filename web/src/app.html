@@ -2,33 +2,24 @@
 <html lang="en">
 	<head>
 		<meta charset="utf-8" />
-		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<meta name="theme-color" content="#0a0a0a" />
+		<title>9Router - AI Infrastructure Management</title>
 		<meta
 			name="description"
-			content="9Router — High-performance Rust AI gateway with real-time model status, multi-provider routing, combos, and protocol translation."
+			content="One endpoint for all your AI providers. Manage keys, monitor usage, and scale effortlessly."
 		/>
-		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-		<link rel="alternate icon" href="/favicon.ico" sizes="any" />
-		<link rel="apple-touch-icon" href="/icons/icon-192.svg" />
+		<link rel="icon" href="/favicon.svg" />
 		<link rel="manifest" href="/manifest.webmanifest" />
-		<title>9Router — Model Status & Gateway</title>
 		<script>
-			(function () {
-				try {
-					var saved = localStorage.getItem('9router_theme');
-					var dark =
-						saved === 'dark' ||
-						(saved !== 'light' &&
-							window.matchMedia &&
-							window.matchMedia('(prefers-color-scheme: dark)').matches);
-					document.documentElement.classList.toggle('dark', dark);
-					document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
-				} catch (e) {}
-			})();
+			(function(){try{var s=localStorage.getItem('theme');var t=s?(JSON.parse(s).state||{}).theme:'system';t=t||'system';var m=window.matchMedia('(prefers-color-scheme: dark)').matches;if(t==='dark'||(t==='system'&&m)){document.documentElement.classList.add('dark')}}catch(e){}})();
+		</script>
+		<script>
+			var d=document,r=d.documentElement,f=function(){r.classList.add('fonts-loaded')};if(d.fonts&&d.fonts.load){d.fonts.load('24px "Material Symbols Outlined"').then(f).catch(f);setTimeout(f,3000)}else{f()}
 		</script>
 		%sveltekit.head%
 	</head>
-	<body data-sveltekit-preload-data="hover" class="bg-canvas text-ink antialiased">
+	<body class="font-sans antialiased" style="--font-inter: 'Inter Variable';">
 		<div style="display: contents">%sveltekit.body%</div>
 	</body>
 </html>

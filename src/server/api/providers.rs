@@ -119,6 +119,31 @@ pub async fn create_provider(State(state): State<AppState>, body_bytes: Bytes) -
         );
     }
 
+    let proxy_pool_id: Option<String> = match body.get("proxyPoolId") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .map(str::trim)
+                .map(str::to_string)
+                .unwrap_or_else(|| v.to_string().trim().to_string());
+            if s.is_empty() || s == "__none__" {
+                None
+            } else {
+                match state.db.get_proxy_pool_by_id(&s).await {
+                    Ok(Some(_)) => Some(s),
+                    _ => {
+                        return json_response(
+                            400,
+                            &json!({ "error": "Proxy pool not found" }),
+                            &[],
+                        );
+                    }
+                }
+            }
+        }
+    };
+
     let is_compat_openai = registry::is_openai_compatible(&provider);
     let is_compat_anthropic = registry::is_anthropic_compatible(&provider);
     let is_compat_embed = registry::is_custom_embedding(&provider);
@@ -127,24 +152,45 @@ pub async fn create_provider(State(state): State<AppState>, body_bytes: Bytes) -
         return json_response(400, &json!({ "error": "Invalid provider" }), &[]);
     }
 
+    let is_web_cookie = reg_entry
+        .and_then(|e| e.auth_type.as_deref())
+        .is_some_and(|a| a == "cookie")
+        || matches!(provider.as_str(), "grok-web" | "perplexity-web");
     let auth_type_in = body
         .get("authType")
         .and_then(Value::as_str)
-        .unwrap_or("apikey");
+        .unwrap_or(if is_web_cookie { "cookie" } else { "apikey" });
     let api_key = body.get("apiKey").and_then(Value::as_str).unwrap_or("");
     let access_token = body
         .get("accessToken")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let api_key_sub_field = reg_entry
+        .and_then(|e| e.extra.get("apiKeyOptionalWith"))
+        .and_then(Value::as_str);
+    let has_api_key_substitute = api_key_sub_field.is_some_and(|f| {
+        body.get("providerSpecificData")
+            .and_then(|psd| psd.get(f))
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    });
     if auth_type_in != "oauth"
-        && auth_type_in != "cookie"
         && api_key.is_empty()
         && access_token.is_empty()
         && provider != "ollama-local"
         && !registry::is_no_auth_provider(&provider)
         && !crate::executor::bedrock::is_bedrock_provider(&provider)
+        && !has_api_key_substitute
     {
-        return json_response(400, &json!({ "error": "API Key is required" }), &[]);
+        let label = if is_web_cookie {
+            "Cookie value"
+        } else {
+            "API Key"
+        };
+        return json_response(
+            400,
+            &json!({ "error": format!("{label} is required") }),
+            &[],
+        );
     }
 
     let default_name = reg_entry
@@ -209,12 +255,10 @@ pub async fn create_provider(State(state): State<AppState>, body_bytes: Bytes) -
     psd.insert("connectionProxyEnabled".into(), json!(proxy_enabled));
     psd.insert("connectionProxyUrl".into(), json!(proxy_url));
     psd.insert("connectionNoProxy".into(), json!(no_proxy));
-    if let Some(pool_id) = body.get("proxyPoolId") {
-        if pool_id.is_null() || pool_id.as_str().is_some_and(|s| s.trim().is_empty()) {
-            psd.remove("proxyPoolId");
-        } else if let Some(pid) = pool_id.as_str() {
-            psd.insert("proxyPoolId".into(), json!(pid.trim()));
-        }
+    if let Some(pid) = proxy_pool_id {
+        psd.insert("proxyPoolId".into(), json!(pid));
+    } else {
+        psd.remove("proxyPoolId");
     }
 
     let allow_overwrite = body.get("id").is_some_and(|v| !v.is_null())
@@ -353,10 +397,50 @@ pub async fn update_provider(
         }
     }
 
-    if body.get("providerSpecificData").is_some() || has_proxy {
+    let has_proxy_pool = body.get("proxyPoolId").is_some();
+    let next_proxy_pool: Option<String> = if has_proxy_pool {
+        match body.get("proxyPoolId") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .map(str::trim)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string().trim().to_string());
+                if s.is_empty() || s == "__none__" {
+                    None
+                } else {
+                    match state.db.get_proxy_pool_by_id(&s).await {
+                        Ok(Some(_)) => Some(s),
+                        _ => {
+                            return json_response(
+                                400,
+                                &json!({ "error": "Proxy pool not found" }),
+                                &[],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    if body.get("providerSpecificData").is_some() || has_proxy || has_proxy_pool {
         let mut merged_psd = existing.provider_specific_data();
+        let is_aws = crate::executor::bedrock::is_bedrock_provider(&existing.provider);
         if let Some(incoming) = body.get("providerSpecificData").and_then(Value::as_object) {
             for (k, v) in incoming {
+                if is_aws && k == "sessionToken" {
+                    if v.as_str() == Some("") {
+                        continue;
+                    }
+                    if v.is_null() {
+                        merged_psd.remove("sessionToken");
+                        continue;
+                    }
+                }
                 merged_psd.insert(k.clone(), v.clone());
             }
         }
@@ -381,6 +465,13 @@ pub async fn update_provider(
                     .map(str::trim)
                     .unwrap_or("")),
             );
+        }
+        if has_proxy_pool {
+            if let Some(pid) = next_proxy_pool {
+                merged_psd.insert("proxyPoolId".into(), json!(pid));
+            } else {
+                merged_psd.remove("proxyPoolId");
+            }
         }
         patch.insert("providerSpecificData".into(), Value::Object(merged_psd));
     }
@@ -597,8 +688,7 @@ async fn probe_connection(
     }
 }
 
-/// `GET /api/providers/{id}/overrides` — per-provider overrides stored in `settings.providerOverrides`
-/// with provider alias resolution and `builtinHeaders`.
+/// `GET /api/providers/{id}/overrides` — matches `src/app/api/providers/[id]/overrides/route.js`.
 pub async fn get_provider_overrides(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
@@ -626,8 +716,6 @@ pub async fn get_provider_overrides(
     json_response(
         200,
         &json!({
-            "provider": id,
-            "overrides": overrides,
             "headers": headers_obj,
             "builtinHeaders": Value::Object(builtin_headers),
         }),
@@ -635,63 +723,107 @@ pub async fn get_provider_overrides(
     )
 }
 
+const MAX_OVERRIDE_HEADERS: usize = 20;
+const MAX_OVERRIDE_HEADER_VALUE_LEN: usize = 8192;
 const BLOCKED_OVERRIDE_HEADERS: &[&str] = &[
     "host",
     "content-length",
-    "transfer-encoding",
+    "content-type",
     "connection",
-    "upgrade",
-    "proxy-authorization",
+    "transfer-encoding",
+    "authorization",
     "cookie",
 ];
 
-/// `PUT /api/providers/{id}/overrides` — update `settings.providerOverrides[id]` with alias
-/// resolution and hop-by-hop/auth header blocklist validation.
+/// `PUT /api/providers/{id}/overrides` — matches `src/app/api/providers/[id]/overrides/route.js`.
 pub async fn update_provider_overrides(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
     body_bytes: Bytes,
 ) -> Response {
     let id = registry::resolve_provider_alias(&raw_id);
-    let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&body_bytes) else {
-        return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
-    };
-    let value = body
-        .get("overrides")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(body));
-    if let Some(hdrs) = value.get("headers").and_then(Value::as_object) {
-        for k in hdrs.keys() {
-            let lower = k.trim().to_ascii_lowercase();
-            if lower.is_empty() || BLOCKED_OVERRIDE_HEADERS.contains(&lower.as_str()) {
+    let body: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
+    let headers_field = body.get("headers");
+    let mut clean_headers = Map::new();
+    if let Some(hv) = headers_field.filter(|v| !v.is_null()) {
+        let Some(hdrs) = hv.as_object() else {
+            return json_response(400, &json!({ "error": "headers must be an object" }), &[]);
+        };
+        let entries: Vec<(&String, &Value)> = hdrs
+            .iter()
+            .filter(|(_, v)| !v.is_null() && v.as_str() != Some(""))
+            .collect();
+        if entries.len() > MAX_OVERRIDE_HEADERS {
+            return json_response(
+                400,
+                &json!({ "error": format!("Too many headers (max {MAX_OVERRIDE_HEADERS})") }),
+                &[],
+            );
+        }
+        for (name, val) in entries {
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                 return json_response(
                     400,
-                    &json!({ "error": format!("Header '{k}' is not allowed in overrides") }),
+                    &json!({ "error": format!("Invalid header name: {name}") }),
                     &[],
                 );
             }
+            let Some(val_str) = val.as_str() else {
+                return json_response(
+                    400,
+                    &json!({ "error": format!("Invalid value for header {name}") }),
+                    &[],
+                );
+            };
+            if val_str.contains('\r') || val_str.contains('\n') {
+                return json_response(
+                    400,
+                    &json!({ "error": format!("Invalid value for header {name}") }),
+                    &[],
+                );
+            }
+            if val_str.len() > MAX_OVERRIDE_HEADER_VALUE_LEN {
+                return json_response(
+                    400,
+                    &json!({ "error": format!("Header {name} value too long (max {MAX_OVERRIDE_HEADER_VALUE_LEN})") }),
+                    &[],
+                );
+            }
+            let lower = name.to_ascii_lowercase();
+            if BLOCKED_OVERRIDE_HEADERS.contains(&lower.as_str()) {
+                return json_response(
+                    400,
+                    &json!({ "error": format!("Header {name} cannot be overridden") }),
+                    &[],
+                );
+            }
+            clean_headers.insert(name.clone(), json!(val_str));
         }
     }
+
     let settings = state.db.get_settings().await.unwrap_or_default();
     let mut all = settings
         .get("providerOverrides")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    all.insert(id.clone(), value.clone());
+    if clean_headers.is_empty() {
+        all.remove(&id);
+    } else {
+        all.insert(
+            id.clone(),
+            json!({ "headers": Value::Object(clean_headers.clone()) }),
+        );
+    }
     let mut patch = Map::new();
     patch.insert("providerOverrides".into(), Value::Object(all));
     match state.db.update_settings(patch).await {
         Ok(_) => json_response(
             200,
-            &json!({
-                "provider": id,
-                "overrides": value,
-                "headers": value.get("headers").cloned().unwrap_or_else(|| json!({})),
-            }),
+            &json!({ "headers": Value::Object(clean_headers) }),
             &[],
         ),
-        Err(e) => json_response(500, &json!({ "error": e.to_string() }), &[]),
+        Err(_) => json_response(500, &json!({ "error": "Failed to save overrides" }), &[]),
     }
 }
 
