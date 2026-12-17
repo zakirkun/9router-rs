@@ -88,9 +88,20 @@ fn read_tail_lines(path: &FsPath, max_lines: usize) -> String {
     lines[start..].join("\n")
 }
 
+fn new_std_cmd(prog: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(prog);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
 fn which_binary(name: &str) -> Option<String> {
     let cmd = if cfg!(windows) { "where" } else { "which" };
-    let out = std::process::Command::new(cmd)
+    let out = new_std_cmd(cmd)
         .arg(name)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -106,7 +117,23 @@ fn which_binary(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn find_python_310() -> Option<String> {
+fn is_windows_store_python_stub(cand: &str) -> bool {
+    #[cfg(windows)]
+    {
+        if let Some(resolved) = which_binary(cand) {
+            if resolved
+                .to_ascii_lowercase()
+                .contains("\\microsoft\\windowsapps\\")
+            {
+                return true;
+            }
+        }
+    }
+    let _ = cand;
+    false
+}
+
+fn find_python_310(check_headroom_pkg: bool) -> Option<String> {
     let candidates = [
         "python3.13",
         "python3.12",
@@ -117,7 +144,10 @@ fn find_python_310() -> Option<String> {
     ];
     let mut fallback: Option<String> = None;
     for cand in candidates {
-        let Ok(out) = std::process::Command::new(cand)
+        if is_windows_store_python_stub(cand) {
+            continue;
+        }
+        let Ok(out) = new_std_cmd(cand)
             .arg("--version")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -139,11 +169,17 @@ fn find_python_310() -> Option<String> {
         if !(maj > 3 || (maj == 3 && min >= 10)) {
             continue;
         }
+        if !check_headroom_pkg {
+            return Some(cand.to_string());
+        }
         if fallback.is_none() {
             fallback = Some(cand.to_string());
         }
-        if std::process::Command::new(cand)
-            .args(["-m", "pip", "show", "headroom-ai"])
+        if new_std_cmd(cand)
+            .args([
+                "-c",
+                "import importlib.metadata; importlib.metadata.version('headroom-ai')",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -177,7 +213,7 @@ fn detect_headroom_extras(python: Option<&str>) -> (bool, Option<String>, bool, 
     let owned_py;
     let py = match python {
         Some(p) => p,
-        None => match find_python_310() {
+        None => match find_python_310(true) {
             Some(p) => {
                 owned_py = p;
                 &owned_py
@@ -185,7 +221,7 @@ fn detect_headroom_extras(python: Option<&str>) -> (bool, Option<String>, bool, 
             None => return (false, None, false, false),
         },
     };
-    let Ok(out) = std::process::Command::new(py)
+    let Ok(out) = new_std_cmd(py)
         .args([
             "-m",
             "pip",
@@ -553,17 +589,22 @@ pub async fn headroom_status(State(state): State<AppState>) -> Response {
         Err(_) => false,
     };
 
-    let (bin_path, python, version, has_code, has_ml) = tokio::task::spawn_blocking(|| {
-        let bin = which_binary("headroom");
-        let py = find_python_310();
-        let (_, version, code, ml) = if bin.is_some() {
-            detect_headroom_extras(py.as_deref())
-        } else {
-            (false, None, false, false)
-        };
-        (bin, py, version, code, ml)
-    })
+    let (bin_path, python, version, has_code, has_ml) = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::task::spawn_blocking(|| {
+            let bin = which_binary("headroom");
+            let py = find_python_310(bin.is_some());
+            let (_, version, code, ml) = if bin.is_some() {
+                detect_headroom_extras(py.as_deref())
+            } else {
+                (false, None, false, false)
+            };
+            (bin, py, version, code, ml)
+        }),
+    )
     .await
+    .ok()
+    .and_then(Result::ok)
     .unwrap_or((None, None, None, false, false));
 
     let installed = bin_path.is_some();
@@ -718,10 +759,12 @@ pub async fn headroom_extras_post(State(state): State<AppState>, body_bytes: Byt
         })
         .unwrap_or_default();
 
-    let (py_opt, has_bin) =
-        tokio::task::spawn_blocking(|| (find_python_310(), which_binary("headroom").is_some()))
-            .await
-            .unwrap_or((None, false));
+    let (py_opt, has_bin) = tokio::task::spawn_blocking(|| {
+        let has_bin = which_binary("headroom").is_some();
+        (find_python_310(has_bin), has_bin)
+    })
+    .await
+    .unwrap_or((None, false));
 
     let Some(py) = py_opt else {
         return json_response(
@@ -813,7 +856,7 @@ pub async fn headroom_extras_delete(State(state): State<AppState>, body_bytes: B
         })
         .unwrap_or_default();
 
-    let Some(py) = tokio::task::spawn_blocking(find_python_310)
+    let Some(py) = tokio::task::spawn_blocking(|| find_python_310(true))
         .await
         .ok()
         .flatten()
