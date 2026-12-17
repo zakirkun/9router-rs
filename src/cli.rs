@@ -3,9 +3,9 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-/// ninerouter — local AI routing gateway with format translation, combo & account fallback.
+/// 9router.rs — local AI routing gateway with format translation, combo & account fallback.
 #[derive(Debug, Clone, Parser)]
-#[command(name = "ninerouter", version, about, disable_version_flag = true)]
+#[command(name = "9router.rs", version, about, disable_version_flag = true)]
 pub struct Cli {
     /// Print version information (`-v` / `-V` / `--version`).
     #[arg(short = 'v', short_alias = 'V', long = "version", action = clap::ArgAction::Version)]
@@ -80,7 +80,7 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// xAI utilities (`ninerouter xai video ...`).
+    /// xAI utilities (`9router.rs xai video ...`).
     Xai {
         #[command(subcommand)]
         action: XaiCommand,

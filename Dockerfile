@@ -4,8 +4,8 @@ ARG NODE_IMAGE=node:22-alpine
 ARG RUST_IMAGE=rust:1.90-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 
-# Stage 1: SvelteKit + Tailwind CSS static dashboard build
-FROM ${NODE_IMAGE} AS web-builder
+# Stage 1: SvelteKit + Tailwind CSS static dashboard build (runs on host arch; output is platform-independent)
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web-builder
 WORKDIR /build/web
 
 COPY web/package.json web/package-lock.json ./
@@ -44,7 +44,7 @@ RUN apt-get update && \
     mkdir -p /app/data && \
     chown -R ninerouter:ninerouter /app
 
-COPY --from=builder /build/target/release/ninerouter /usr/local/bin/ninerouter
+COPY --from=builder /build/target/release/ninerouter /usr/local/bin/9router.rs
 
 ENV HOST=0.0.0.0
 ENV PORT=20128
@@ -59,4 +59,4 @@ USER ninerouter:ninerouter
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD curl -fsS http://127.0.0.1:${PORT}/api/health || exit 1
 
-ENTRYPOINT ["/usr/local/bin/ninerouter"]
+ENTRYPOINT ["/usr/local/bin/9router.rs"]

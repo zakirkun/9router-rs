@@ -1,6 +1,34 @@
 # Production Deployment & Operations Guide
 
-This guide covers building, containerizing, reverse-proxying, securing, monitoring, and operating **`ninerouter`** in production environments.
+This guide covers cross-platform installation, CI/CD release builds, building from source, containerizing, reverse-proxying, securing, monitoring, and operating **`ninerouter`** in production environments.
+
+---
+
+## 0. Cross-Platform Installer Scripts & CI/CD Releases
+
+### Prebuilt Binary Installers
+
+All installers install the **`9router.rs`** entrypoint (`9router.rs.exe` on Windows; Docker `ENTRYPOINT ["/usr/local/bin/9router.rs"]`), verify `SHA256SUMS.txt` before extracting, and support `--dry-run` / `-DryRun` plus offline `--archive` / `-Archive` installation.
+
+| Platform | Command |
+|---|---|
+| **Linux / macOS / Raspberry Pi / WSL** | `curl -fsSL https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.sh \| sh` |
+| **Linux / macOS + background service** | `curl -fsSL https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.sh \| sh -s -- --service` |
+| **Linux (force static musl)** | `curl -fsSL https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.sh \| sh -s -- --libc musl` |
+| **macOS Universal (`arm64` + `x86_64`)** | `curl -fsSL https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.sh \| sh -s -- --universal` |
+| **Windows (x64 & ARM64 PowerShell)** | `irm https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.ps1 \| iex` |
+| **Windows + logon Scheduled Task** | `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.ps1))) -RegisterTask` |
+| **Uninstall (Linux / macOS)** | `curl -fsSL https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/uninstall.sh \| sh` |
+| **Uninstall (Windows)** | `irm https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/uninstall.ps1 \| iex` |
+
+### Automated GitHub Actions CI/CD
+
+- **CI (`.github/workflows/ci.yml`)**: Runs on every PR and push to `main` — SvelteKit typecheck & build, `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets` across Linux + macOS + Windows, `shellcheck` + POSIX/PowerShell installer dry-runs, and Docker build verification.
+- **Cross-Platform Release (`.github/workflows/release.yml`)**: Runs on `git tag vX.Y.Z && git push origin vX.Y.Z` (or manual `workflow_dispatch`):
+  1. Builds the SvelteKit static UI once (`web/` → `ui/`).
+  2. Compiles optimized release binaries across **11 targets** (`x86_64`/`aarch64`/`armv7` Linux glibc & static musl, Apple Silicon/Intel/Universal macOS, Windows x64 & ARM64).
+  3. Generates `SHA256SUMS.txt`, SLSA build provenance attestations (`actions/attest-build-provenance`), and publishes a GitHub Release with attached installers.
+  4. Builds and pushes a multi-arch (`linux/amd64`, `linux/arm64`) OCI image to `ghcr.io/zakirkun/9router-rs`.
 
 ---
 

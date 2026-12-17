@@ -1,0 +1,6 @@
+# Enforce LF for POSIX shell scripts, GitHub Actions workflows, and Dockerfiles
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Dockerfile text eol=lf
+.dockerignore text eol=lf

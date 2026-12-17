@@ -79,6 +79,60 @@ ui/                       Static build output (@sveltejs/adapter-static) embedde
 
 ## Quick Start
 
+### One-Line Cross-Platform Install (Prebuilt Binaries)
+
+The installer scripts install the **`9router.rs`** entrypoint (`9router.rs.exe` on Windows), auto-detect your OS, CPU architecture, macOS Rosetta 2, and Linux `glibc` vs static `musl` (Alpine / older distros / Raspberry Pi), verify SHA-256 checksums against `SHA256SUMS.txt`, and update `PATH`:
+
+**Linux / macOS / Raspberry Pi / WSL:**
+```sh
+curl -fsSL https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.sh | sh
+```
+
+With options (pin version, custom dir, macOS universal, or systemd/launchd service):
+```sh
+curl -fsSL https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.sh \
+  | sh -s -- --version v0.6.3 --dir /usr/local/bin --service
+```
+
+**Windows (PowerShell 5.1 & 7+ — x64 & ARM64):**
+```powershell
+irm https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.ps1 | iex
+```
+
+With options (pin version, custom dir, or logon Scheduled Task):
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.ps1))) -Version v0.6.3 -RegisterTask
+```
+
+**Uninstall** (preserves `~/.9router` / `%APPDATA%\9router` unless `--purge-data` / `-PurgeData` is passed):
+```sh
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/uninstall.sh | sh
+```
+```powershell
+# Windows
+irm https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/uninstall.ps1 | iex
+```
+
+### Supported Cross-Platform CI/CD Release Targets
+
+Every `v*` tag push (or manual `workflow_dispatch` on `.github/workflows/release.yml`) builds and publishes signed, SHA-256-verified archives for **11 native/cross targets** plus a **multi-arch GHCR Docker image**:
+
+| Platform / Device | Target Triple | Format |
+|---|---|---|
+| Linux x86_64 (glibc ≥ 2.35) | `x86_64-unknown-linux-gnu` | `.tar.gz` |
+| Linux x86_64 (static musl — Alpine / legacy glibc) | `x86_64-unknown-linux-musl` | `.tar.gz` |
+| Linux ARM64 (RPi 4/5 64-bit, Graviton, Oracle ARM) | `aarch64-unknown-linux-gnu` | `.tar.gz` |
+| Linux ARM64 (static musl — Alpine ARM64, NAS/routers) | `aarch64-unknown-linux-musl` | `.tar.gz` |
+| Linux ARMv7 32-bit (RPi 2/3/Zero 2W — glibc) | `armv7-unknown-linux-gnueabihf` | `.tar.gz` |
+| Linux ARMv7 32-bit (static musl — Alpine armhf / embedded) | `armv7-unknown-linux-musleabihf` | `.tar.gz` |
+| macOS Apple Silicon (M1–M4) | `aarch64-apple-darwin` | `.tar.gz` |
+| macOS Intel (x86_64) | `x86_64-apple-darwin` | `.tar.gz` |
+| macOS Universal (Apple Silicon + Intel via `lipo`) | `universal-apple-darwin` | `.tar.gz` |
+| Windows x86_64 (MSVC) | `x86_64-pc-windows-msvc` | `.zip` |
+| Windows ARM64 (Snapdragon X / Surface ARM — MSVC) | `aarch64-pc-windows-msvc` | `.zip` |
+| Docker OCI Container (`ghcr.io/zakirkun/9router-rs`) | `linux/amd64`, `linux/arm64` | Multi-arch image |
+
 ### Local Build (Cargo)
 
 Requires Rust 1.85+ (tested on Rust 1.90).
@@ -140,7 +194,7 @@ docker run -d --name ninerouter -p 127.0.0.1:20128:20128 -v ninerouter-data:/app
 ## CLI Flags
 
 ```text
-ninerouter [OPTIONS]
+9router.rs [OPTIONS]
 
 Options:
   -H, --host <HOST>              Listen address [env: HOST, HOSTNAME] [default: 0.0.0.0]

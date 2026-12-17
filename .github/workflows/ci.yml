@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    name: Web Dashboard (SvelteKit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm --prefix web ci --no-audit --no-fund
+
+      - name: Typecheck SvelteKit
+        run: npm --prefix web run check
+
+      - name: Build static dashboard
+        run: npm --prefix web run build
+
+  rust-lint:
+    name: Rust Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+  rust-test:
+    name: Rust Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit, golden, asset, compat & integration tests
+        run: cargo test --all-targets --locked
+
+  installer-lint-unix:
+    name: Installer Scripts (POSIX sh)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Syntax check & ShellCheck
+        run: |
+          sh -n scripts/install.sh
+          sh -n scripts/uninstall.sh
+          shellcheck --severity=warning scripts/install.sh scripts/uninstall.sh
+
+      - name: Dry-run cross-platform detection checks
+        run: |
+          sh scripts/install.sh --dry-run --version v0.6.3 --target x86_64-unknown-linux-gnu
+          sh scripts/install.sh --dry-run --version v0.6.3 --target x86_64-unknown-linux-musl
+          sh scripts/install.sh --dry-run --version v0.6.3 --target aarch64-unknown-linux-gnu
+          sh scripts/install.sh --dry-run --version v0.6.3 --target aarch64-unknown-linux-musl
+          sh scripts/install.sh --dry-run --version v0.6.3 --target armv7-unknown-linux-gnueabihf
+          sh scripts/install.sh --dry-run --version v0.6.3 --target armv7-unknown-linux-musleabihf
+          sh scripts/install.sh --dry-run --version v0.6.3 --target aarch64-apple-darwin
+          sh scripts/install.sh --dry-run --version v0.6.3 --target x86_64-apple-darwin
+          sh scripts/install.sh --dry-run --version v0.6.3 --target universal-apple-darwin
+          sh scripts/uninstall.sh --dry-run
+
+  installer-lint-windows:
+    name: Installer Scripts (PowerShell)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Parse & dry-run PowerShell scripts
+        shell: pwsh
+        run: |
+          foreach ($file in @('scripts/install.ps1', 'scripts/uninstall.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_ }
+              exit 1
+            }
+          }
+          & scripts/install.ps1 -DryRun -Version v0.6.3 -Target x86_64-pc-windows-msvc
+          & scripts/install.ps1 -DryRun -Version v0.6.3 -Target aarch64-pc-windows-msvc
+          & scripts/uninstall.ps1 -DryRun
+
+  docker-verify:
+    name: Docker Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (verify Dockerfile)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
