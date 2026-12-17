@@ -17,8 +17,7 @@ use axum::response::Response;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-/// Resolve upstream base URL for OpenAI-compatible media subpaths (`/images/generations`,
-/// `/audio/speech`, `/responses/compact`).
+/// Resolve upstream base URL for OpenAI-compatible media subpaths (`/audio/transcriptions`).
 fn media_upstream_url(
     provider: &str,
     subpath: &str,
@@ -44,123 +43,6 @@ fn media_upstream_url(
     Some(format!("{trimmed}{subpath}"))
 }
 
-async fn forward_json_media(
-    state: &AppState,
-    headers: &HeaderMap,
-    query: Option<&str>,
-    body_bytes: Bytes,
-    subpath: &str,
-) -> Response {
-    let Ok(mut body) = serde_json::from_slice::<Value>(&body_bytes) else {
-        return error_response(400, "Invalid JSON body", &[]);
-    };
-    let settings = state.db.get_settings().await.unwrap_or_default();
-    if settings.require_api_key() {
-        let Some(key) = extract_client_api_key(headers, query) else {
-            return error_response(401, "Missing API key", &[]);
-        };
-        if !state.db.validate_api_key(&key).await.unwrap_or(false) {
-            return error_response(401, "Invalid API key", &[]);
-        }
-    }
-
-    let model_str = body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if model_str.is_empty() {
-        return error_response(400, "Missing model", &[]);
-    }
-
-    if let Ok(Some(mut ctx)) = get_key_access_context(&state.db, headers, query).await {
-        if let Ok(Some(denied)) = ctx.enforce(&state.db, &model_str).await {
-            return denied;
-        }
-    }
-
-    let info = match get_model_info(&state.db, &model_str).await {
-        Ok(i) => i,
-        Err(e) => return error_response(500, &e.to_string(), &[]),
-    };
-    let Some(provider) = info.provider else {
-        return error_response(400, "Invalid model format", &[]);
-    };
-    let model = info.model;
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert("model".into(), json!(model));
-    }
-
-    let excluded = HashSet::new();
-    let creds = match state
-        .credentials
-        .get_provider_credentials(&state.db, &provider, &excluded, Some(&model))
-        .await
-    {
-        Ok(CredentialLookup::Found(c)) => *c,
-        Ok(CredentialLookup::AllRateLimited {
-            retry_after_human, ..
-        }) => {
-            return error_response(
-                503,
-                &format!("All accounts unavailable ({retry_after_human})"),
-                &[],
-            );
-        }
-        Ok(CredentialLookup::None) => {
-            return error_response(
-                404,
-                &format!("No active credentials for provider: {provider}"),
-                &[],
-            );
-        }
-        Err(e) => return error_response(500, &e.to_string(), &[]),
-    };
-
-    let Some(url) = media_upstream_url(&provider, subpath, &creds) else {
-        return error_response(
-            400,
-            &format!("Provider {provider} does not support {subpath}"),
-            &[],
-        );
-    };
-    let client = match state.http.client_for(&url, Some(&creds)) {
-        Ok(c) => c,
-        Err(e) => return error_response(502, &e, &[]),
-    };
-
-    let mut req = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&body).unwrap_or_default());
-    if let Some(tok) = creds.token() {
-        req = req.header("Authorization", format!("Bearer {tok}"));
-    }
-
-    match tokio::time::timeout(state.config.fetch_connect_timeout, req.send()).await {
-        Ok(Ok(upstream)) => {
-            let status =
-                StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            let ct = upstream
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .cloned()
-                .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-            let bytes = upstream.bytes().await.unwrap_or_default();
-            let mut resp = Response::new(Body::from(bytes));
-            *resp.status_mut() = status;
-            resp.headers_mut().insert(header::CONTENT_TYPE, ct);
-            resp.headers_mut().insert(
-                header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                HeaderValue::from_static("*"),
-            );
-            resp
-        }
-        Ok(Err(e)) => error_response(502, &e.to_string(), &[]),
-        Err(_) => error_response(504, "Upstream request timed out", &[]),
-    }
-}
-
 /// `POST /v1/images/generations`.
 pub async fn handle_images_generations(
     State(state): State<AppState>,
@@ -168,12 +50,11 @@ pub async fn handle_images_generations(
     OriginalUri(uri): OriginalUri,
     body_bytes: Bytes,
 ) -> Response {
-    forward_json_media(
+    crate::handlers::media_adapters::handle_images_generations_multi(
         &state,
         &headers,
         uri.query(),
         body_bytes,
-        "/images/generations",
     )
     .await
 }
@@ -185,24 +66,28 @@ pub async fn handle_audio_speech(
     OriginalUri(uri): OriginalUri,
     body_bytes: Bytes,
 ) -> Response {
-    forward_json_media(&state, &headers, uri.query(), body_bytes, "/audio/speech").await
-}
-
-/// `POST /v1/responses/compact`.
-pub async fn handle_responses_compact(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
-    body_bytes: Bytes,
-) -> Response {
-    forward_json_media(
+    crate::handlers::media_adapters::handle_audio_speech_multi(
         &state,
         &headers,
         uri.query(),
         body_bytes,
-        "/responses/compact",
     )
     .await
+}
+
+/// `POST /v1/responses/compact` — route through chat pipeline with compact mode flag.
+pub async fn handle_responses_compact(
+    State(state): State<AppState>,
+    mut headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body_bytes: Bytes,
+) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
+        return error_response(400, "Invalid JSON body", &[]);
+    };
+    headers.insert("x-9router-compact", HeaderValue::from_static("1"));
+    crate::handlers::chat::handle_chat_body(&state, &headers, "/v1/responses", uri.query(), body)
+        .await
 }
 
 /// `POST /v1/audio/transcriptions` — multipart/form-data forwarding with model prefix stripping.
@@ -279,6 +164,29 @@ pub async fn handle_audio_transcriptions(
         Err(e) => return error_response(500, &e.to_string(), &[]),
     };
 
+    // Specialized non-OpenAI STT adapters (Deepgram, AssemblyAI, Gemini, HuggingFace)
+    if matches!(
+        provider.as_str(),
+        "deepgram" | "assemblyai" | "gemini" | "google_ai_studio" | "huggingface"
+    ) {
+        if let Some((audio_bytes, audio_mime)) =
+            crate::handlers::media_adapters::extract_multipart_file_bytes(&body_bytes, &boundary)
+        {
+            if let Some(resp) = crate::handlers::media_adapters::try_specialized_stt(
+                &state,
+                &provider,
+                &model,
+                &audio_bytes,
+                &audio_mime,
+                &creds,
+            )
+            .await
+            {
+                return resp;
+            }
+        }
+    }
+
     let Some(url) = media_upstream_url(&provider, "/audio/transcriptions", &creds) else {
         return error_response(
             400,
@@ -299,7 +207,11 @@ pub async fn handle_audio_transcriptions(
         .header("Content-Type", content_type)
         .body(rewritten);
     if let Some(tok) = creds.token() {
-        req = req.header("Authorization", format!("Bearer {tok}"));
+        if provider == "elevenlabs" {
+            req = req.header("xi-api-key", tok);
+        } else {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
     }
 
     match tokio::time::timeout(state.config.fetch_connect_timeout, req.send()).await {
@@ -579,9 +491,31 @@ pub async fn handle_web_fetch(
     let max_chars = body
         .get("maxChars")
         .or_else(|| body.get("max_chars"))
+        .or_else(|| body.get("maxCharacters"))
         .and_then(Value::as_u64)
         .unwrap_or(50_000)
         .clamp(100, 200_000) as usize;
+    let format = body
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("markdown");
+
+    // Dispatch to configured fetch provider when explicitly requested (`firecrawl`, `jina-reader`,
+    // `tavily`, `exa`, `ollama`, `tinyfish`) before falling back to SSRF-safe direct HTTP fetch.
+    if let Some(prov) = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(resp) = crate::handlers::media_adapters::try_provider_web_fetch(
+            &state, raw_url, prov, format, max_chars,
+        )
+        .await
+        {
+            return resp;
+        }
+    }
 
     let validated = match validate_public_http_url(raw_url).await {
         Ok(u) => u,
@@ -630,187 +564,20 @@ pub async fn handle_web_fetch(
     }
 }
 
-/// `POST /v1/search` — route web search queries through configured search provider connections
-/// (Tavily, Brave, Exa, Serper, Perplexity, Jina AI).
+/// `POST /v1/search` — route web search queries through all 15 configured dedicated search providers.
 pub async fn handle_web_search(
     State(state): State<AppState>,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
     body_bytes: Bytes,
 ) -> Response {
-    let settings = state.db.get_settings().await.unwrap_or_default();
-    if settings.require_api_key() {
-        let Some(key) = extract_client_api_key(&headers, uri.query()) else {
-            return error_response(401, "Missing API key", &[]);
-        };
-        if !state.db.validate_api_key(&key).await.unwrap_or(false) {
-            return error_response(401, "Invalid API key", &[]);
-        }
-    }
-    let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
-        return error_response(400, "Invalid JSON body", &[]);
-    };
-    let Some(query_str) = body
-        .get("query")
-        .or_else(|| body.get("q"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return error_response(400, "Missing 'query' field", &[]);
-    };
-    let max_results = body
-        .get("max_results")
-        .or_else(|| body.get("maxResults"))
-        .or_else(|| body.get("count"))
-        .and_then(Value::as_u64)
-        .unwrap_or(5)
-        .clamp(1, 20);
-
-    let requested_provider = body
-        .get("provider")
-        .or_else(|| body.get("model"))
-        .and_then(Value::as_str)
-        .map(|s| s.split('/').next().unwrap_or(s))
-        .map(registry::resolve_provider_alias);
-
-    let candidates = match requested_provider {
-        Some(p) => vec![p],
-        None => vec![
-            "tavily".to_string(),
-            "brave-search".to_string(),
-            "exa".to_string(),
-            "serper".to_string(),
-            "perplexity".to_string(),
-        ],
-    };
-
-    let mut chosen: Option<(String, crate::types::Credentials)> = None;
-    for cand in &candidates {
-        let excluded = HashSet::new();
-        if let Ok(CredentialLookup::Found(creds)) = state
-            .credentials
-            .get_provider_credentials(&state.db, cand, &excluded, None)
-            .await
-        {
-            chosen = Some((cand.clone(), *creds));
-            break;
-        }
-    }
-
-    let Some((provider, creds)) = chosen else {
-        return error_response(
-            404,
-            "No active search provider credentials configured (supported: tavily, brave-search, exa, serper, perplexity)",
-            &[],
-        );
-    };
-
-    let token = creds.token().unwrap_or("").to_string();
-    let (url, req_method, auth_hdr, req_body) = match provider.as_str() {
-        "tavily" => (
-            "https://api.tavily.com/search".to_string(),
-            "POST",
-            None,
-            Some(json!({
-                "api_key": token,
-                "query": query_str,
-                "max_results": max_results,
-            })),
-        ),
-        "exa" => (
-            "https://api.exa.ai/search".to_string(),
-            "POST",
-            Some(("x-api-key", token.clone())),
-            Some(json!({
-                "query": query_str,
-                "numResults": max_results,
-            })),
-        ),
-        "serper" => (
-            "https://google.serper.dev/search".to_string(),
-            "POST",
-            Some(("X-API-KEY", token.clone())),
-            Some(json!({
-                "q": query_str,
-                "num": max_results,
-            })),
-        ),
-        "brave-search" => {
-            let encoded: String =
-                url::form_urlencoded::byte_serialize(query_str.as_bytes()).collect();
-            (
-                format!("https://api.search.brave.com/res/v1/web/search?q={encoded}&count={max_results}"),
-                "GET",
-                Some(("X-Subscription-Token", token.clone())),
-                None,
-            )
-        }
-        _ => (
-            "https://api.perplexity.ai/search".to_string(),
-            "POST",
-            Some(("Authorization", format!("Bearer {token}"))),
-            Some(json!({
-                "query": query_str,
-                "max_results": max_results,
-            })),
-        ),
-    };
-
-    let client = match state.http.client_for(&url, Some(&creds)) {
-        Ok(c) => c,
-        Err(e) => return error_response(502, &e, &[]),
-    };
-    let mut req = if req_method == "GET" {
-        client.get(&url)
-    } else {
-        client.post(&url).header("Content-Type", "application/json")
-    };
-    if let Some((hk, hv)) = auth_hdr {
-        req = req.header(hk, hv);
-    }
-    if let Some(b) = req_body {
-        req = req.body(serde_json::to_vec(&b).unwrap_or_default());
-    }
-
-    match tokio::time::timeout(std::time::Duration::from_secs(20), req.send()).await {
-        Ok(Ok(upstream)) => {
-            let status = upstream.status().as_u16();
-            let raw: Value = upstream.json().await.unwrap_or_else(|_| json!({}));
-            if !(200..300).contains(&status) {
-                return error_response(status, &raw.to_string(), &[]);
-            }
-            let results: Vec<Value> = raw
-                .get("results")
-                .or_else(|| raw.get("organic"))
-                .or_else(|| raw.get("web").and_then(|w| w.get("results")))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .take(max_results as usize)
-                        .map(|r| {
-                            json!({
-                                "title": r.get("title").and_then(Value::as_str).unwrap_or(""),
-                                "url": r.get("url").or_else(|| r.get("link")).and_then(Value::as_str).unwrap_or(""),
-                                "snippet": r.get("content").or_else(|| r.get("snippet")).or_else(|| r.get("description")).or_else(|| r.get("text")).and_then(Value::as_str).unwrap_or(""),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            crate::error::json_response(
-                200,
-                &json!({
-                    "query": query_str,
-                    "provider": provider,
-                    "results": results,
-                }),
-                &[("access-control-allow-origin".to_string(), "*".to_string())],
-            )
-        }
-        Ok(Err(e)) => error_response(502, &format!("Search request failed: {e}"), &[]),
-        Err(_) => error_response(504, "Search request timed out", &[]),
-    }
+    crate::handlers::media_adapters::handle_web_search_expanded(
+        &state,
+        &headers,
+        uri.query(),
+        body_bytes,
+    )
+    .await
 }
 
 /// `GET /api/tags` — Ollama-compatible local model listing derived from active `/v1/models`.

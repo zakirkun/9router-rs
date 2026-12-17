@@ -17,6 +17,7 @@ pub mod handlers;
 pub mod pricing;
 pub mod registry;
 pub mod routing;
+pub mod rtk;
 pub mod secret;
 pub mod server;
 pub mod state;

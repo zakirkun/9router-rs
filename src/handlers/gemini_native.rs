@@ -341,6 +341,54 @@ pub async fn handle_gemini_native(
         );
     };
     let (model, stream) = parse_model_and_action(&path);
+
+    // Direct Gemini Native TTS/AUDIO passthrough (`responseModalities` includes `"AUDIO"`)
+    let wants_audio = gemini_body
+        .pointer("/generationConfig/responseModalities")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("AUDIO")))
+        });
+    if wants_audio {
+        if let Ok(info) = crate::routing::model::get_model_info(&state.db, &model).await {
+            let prov = info.provider.unwrap_or_else(|| "gemini".to_string());
+            let clean_model = info.model;
+            if let Ok(crate::routing::credentials::CredentialLookup::Found(creds)) = state
+                .credentials
+                .get_provider_credentials(
+                    &state.db,
+                    &prov,
+                    &std::collections::HashSet::new(),
+                    Some(&clean_model),
+                )
+                .await
+            {
+                if let Some(tok) = creds.token() {
+                    let url = format!(
+                        "https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={tok}"
+                    );
+                    if let Ok(client) = state.http.client_for(&url, Some(&creds)) {
+                        if let Ok(Ok(up)) = tokio::time::timeout(
+                            state.config.fetch_connect_timeout,
+                            client.post(&url).json(&gemini_body).send(),
+                        )
+                        .await
+                        {
+                            let st = up.status().as_u16();
+                            let v: Value = up.json().await.unwrap_or_else(|_| json!({}));
+                            return json_response(
+                                st,
+                                &v,
+                                &[("access-control-allow-origin".to_string(), "*".to_string())],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let internal_body = convert_gemini_to_internal(&gemini_body, &model, stream);
     let resp = handle_chat_body(
         &state,

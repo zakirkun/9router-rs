@@ -26,6 +26,10 @@ impl PeerInfo {
     /// - Any presence of `x-real-ip` or `x-forwarded-for` sets `via_proxy = true`,
     ///   causing [`Self::is_local_request`] to return `false`.
     pub fn from_request<B>(req: &Request<B>) -> Self {
+        Self::from_request_with_trust_proxy(req, false)
+    }
+
+    pub fn from_request_with_trust_proxy<B>(req: &Request<B>, trust_proxy: bool) -> Self {
         if let Some(existing) = req.extensions().get::<PeerInfo>() {
             return existing.clone();
         }
@@ -34,10 +38,18 @@ impl PeerInfo {
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ci| ci.0.ip().to_string())
             .unwrap_or_default();
-        Self::from_socket_and_headers(&socket_ip, req.headers())
+        Self::from_socket_and_headers_with_trust(&socket_ip, req.headers(), trust_proxy)
     }
 
     pub fn from_socket_and_headers(socket_ip: &str, headers: &HeaderMap) -> Self {
+        Self::from_socket_and_headers_with_trust(socket_ip, headers, false)
+    }
+
+    pub fn from_socket_and_headers_with_trust(
+        socket_ip: &str,
+        headers: &HeaderMap,
+        trust_proxy: bool,
+    ) -> Self {
         let xff = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
@@ -57,7 +69,7 @@ impl PeerInfo {
                 .filter(|s| !s.is_empty())
         });
 
-        let client_ip = match (socket_is_loopback, proxy_ip) {
+        let client_ip = match (socket_is_loopback || trust_proxy, proxy_ip) {
             (true, Some(pip)) => pip.to_string(),
             _ => socket_ip.to_string(),
         };

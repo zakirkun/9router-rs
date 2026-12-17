@@ -267,7 +267,7 @@ async fn cli_config_health_version_and_static_ui_fallback() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(html.contains("9Router Gateway"));
+    assert!(html.contains("9Router"));
 
     // Custom --static-dir + SPA fallback
     let sp = static_dir.path().to_path_buf();

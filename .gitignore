@@ -18,3 +18,5 @@ Thumbs.db
 *.sqlite-shm
 /web/node_modules/
 /web/.svelte-kit/
+
+.impeccable/

@@ -1,100 +1,106 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from '$lib/api';
-  import type { Combo, ModelCatalogItem } from '$lib/types';
-  import { toasts } from '$lib/stores/toast.svelte';
   import Icon from '$lib/components/Icon.svelte';
+  import { toasts } from '$lib/stores/toast.svelte';
+  import type { Combo, ComboPresetItem, GatewaySettings } from '$lib/types';
+
+  const STRATEGIES = ['fallback', 'round-robin', 'smart', 'fusion'] as const;
 
   let loading = $state(true);
   let combos = $state<Combo[]>([]);
-  let catalogModels = $state<ModelCatalogItem[]>([]);
+  let catalog = $state<string[]>([]);
+  let comboStrategies = $state<Record<string, string>>({});
+  let defaultStrategy = $state('fallback');
 
-  let showForm = $state(false);
+  // Create / Edit drawer
+  let showEditor = $state(false);
   let editingId = $state<string | null>(null);
-  let comboName = $state('');
-  let seats = $state<string[]>([]);
-  let seatInput = $state('');
+  let name = $state('');
+  let selectedModels = $state<string[]>([]);
+  let modelInput = $state('');
   let saving = $state(false);
-  let confirmDeleteId = $state<string | null>(null);
+
+  // Presets preview
+  let showPresets = $state(false);
+  let presetSource = $state<'claude' | 'cursor'>('claude');
+  let presetItems = $state<ComboPresetItem[]>([]);
+  let presetToCreate = $state(0);
+  let presetLoading = $state(false);
+  let importingPresets = $state(false);
 
   async function load() {
     loading = true;
     try {
-      const [cRes, mRes] = await Promise.all([
+      const [c, m, s] = await Promise.all([
         api.listCombos(),
-        api.listModels().catch(() => ({ object: 'list', data: [] }))
+        api.listModels().catch(() => ({ object: 'list', data: [] })),
+        api.getSettings().catch(() => ({}) as GatewaySettings)
       ]);
-      combos = cRes.combos;
-      catalogModels = mRes.data;
-    } catch (e) {
-      toasts.error(e instanceof Error ? e.message : 'Failed to load combos');
+      combos = c.combos ?? [];
+      catalog = (m.data ?? []).filter((x) => x.owned_by !== 'combo').map((x) => x.id);
+      comboStrategies = (s.comboStrategies as Record<string, string> | undefined) ?? {};
+      defaultStrategy = String(s.comboStrategy ?? 'fallback');
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to load combos');
     } finally {
       loading = false;
     }
   }
 
-  onMount(load);
-
-  function openNew() {
+  function openCreate() {
     editingId = null;
-    comboName = '';
-    seats = [];
-    seatInput = '';
-    showForm = true;
+    name = '';
+    selectedModels = [];
+    modelInput = '';
+    showEditor = true;
+    showPresets = false;
   }
 
-  function openEdit(c: Combo) {
-    editingId = c.id;
-    comboName = c.name;
-    seats = [...(c.models || [])];
-    seatInput = '';
-    showForm = true;
+  function openEdit(combo: Combo) {
+    editingId = combo.id;
+    name = combo.name;
+    selectedModels = [...combo.models];
+    modelInput = '';
+    showEditor = true;
+    showPresets = false;
   }
 
-  function addSeat() {
-    const val = seatInput.trim();
-    if (!val) return;
-    seats = [...seats, val];
-    seatInput = '';
+  function addModelToCombo() {
+    const m = modelInput.trim();
+    if (!m) return;
+    if (!selectedModels.includes(m)) {
+      selectedModels = [...selectedModels, m];
+    }
+    modelInput = '';
   }
 
-  function removeSeat(idx: number) {
-    seats = seats.filter((_, i) => i !== idx);
+  function removeModel(idx: number) {
+    selectedModels = selectedModels.filter((_, i) => i !== idx);
   }
 
-  function moveSeat(idx: number, delta: -1 | 1) {
+  function moveModel(idx: number, delta: -1 | 1) {
     const target = idx + delta;
-    if (target < 0 || target >= seats.length) return;
-    const next = [...seats];
-    [next[idx], next[target]] = [next[target], next[idx]];
-    seats = next;
+    if (target < 0 || target >= selectedModels.length) return;
+    const copy = [...selectedModels];
+    const [item] = copy.splice(idx, 1);
+    copy.splice(target, 0, item);
+    selectedModels = copy;
   }
 
   async function saveCombo(e: SubmitEvent) {
     e.preventDefault();
-    if (saving) return;
-    const finalSeats = seatInput.trim() ? [...seats, seatInput.trim()] : seats;
-    if (finalSeats.length === 0) {
-      toasts.error('Add at least one provider/model seat');
-      return;
-    }
+    if (!name.trim()) return;
     saving = true;
     try {
       if (editingId) {
-        await api.updateCombo(editingId, {
-          name: comboName.trim(),
-          models: finalSeats
-        });
-        toasts.success('Combo updated');
+        await api.updateCombo(editingId, { name: name.trim(), models: selectedModels });
+        toasts.success(`Updated combo "${name.trim()}"`);
       } else {
-        await api.createCombo({
-          name: comboName.trim(),
-          models: finalSeats
-        });
-        toasts.success('Combo created');
+        await api.createCombo({ name: name.trim(), models: selectedModels });
+        toasts.success(`Created combo "${name.trim()}"`);
       }
-      showForm = false;
-      editingId = null;
+      showEditor = false;
       await load();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to save combo');
@@ -103,191 +109,288 @@
     }
   }
 
-  async function removeCombo(id: string) {
+  async function updateComboStrategy(comboName: string, strategy: string) {
+    const next = { ...comboStrategies };
+    if (strategy === defaultStrategy) {
+      delete next[comboName];
+    } else {
+      next[comboName] = strategy;
+    }
     try {
-      await api.deleteCombo(id);
-      confirmDeleteId = null;
-      toasts.success('Combo deleted');
+      await api.patchSettings({ comboStrategies: next });
+      comboStrategies = next;
+      toasts.success(`Set ${comboName} strategy to ${strategy}`);
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to update strategy');
+    }
+  }
+
+  async function deleteCombo(combo: Combo) {
+    if (!confirm(`Delete combo "${combo.name}"?`)) return;
+    try {
+      await api.deleteCombo(combo.id);
+      toasts.success(`Deleted combo "${combo.name}"`);
       await load();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to delete combo');
     }
   }
 
-  async function copyName(name: string) {
+  async function loadPresets(source: 'claude' | 'cursor') {
+    presetSource = source;
+    presetLoading = true;
+    showPresets = true;
+    showEditor = false;
     try {
-      await navigator.clipboard.writeText(name);
-      toasts.success(`Copied "${name}"`);
-    } catch {
-      toasts.error('Clipboard write blocked');
+      const res = await api.previewComboPresets(source);
+      presetItems = res.items ?? [];
+      presetToCreate = res.toCreate ?? 0;
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to load presets');
+    } finally {
+      presetLoading = false;
     }
   }
+
+  async function importPresets() {
+    importingPresets = true;
+    try {
+      const res = await api.createComboPresets(presetSource);
+      toasts.success(
+        `Created ${res.createdCount} ${presetSource} preset(s) (${res.skippedCount} already existed)`
+      );
+      showPresets = false;
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to import presets');
+    } finally {
+      importingPresets = false;
+    }
+  }
+
+  async function copyName(comboName: string) {
+    await navigator.clipboard.writeText(comboName);
+    toasts.success(`Copied "${comboName}"`);
+  }
+
+  onMount(load);
 </script>
 
+<svelte:head>
+  <title>Model Combos · 9Router</title>
+</svelte:head>
+
 <div class="space-y-5">
-  <div class="flex flex-wrap items-center justify-between gap-3">
+  <div class="flex flex-wrap items-end justify-between gap-3">
     <div>
       <h1 class="text-xl font-semibold tracking-tight text-ink">Model Combos</h1>
-      <p class="mt-0.5 text-sm text-muted">
-        Ordered failover and sticky round-robin pools across multiple providers and models.
+      <p class="mt-0.5 text-sm text-ink-secondary">
+        Virtual model endpoints that fan across ordered providers with fallback, round-robin, smart
+        complexity routing, or multi-model fusion.
       </p>
     </div>
-    <button
-      type="button"
-      onclick={openNew}
-      class="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent-hover"
-    >
-      <Icon name="plus" size={14} />
-      <span>New Combo</span>
-    </button>
+
+    <div class="flex flex-wrap items-center gap-2">
+      <button type="button" class="btn btn-primary btn-sm" onclick={openCreate}>
+        <Icon name="plus" size={14} />
+        <span>New Combo</span>
+      </button>
+      <button type="button" class="btn btn-secondary btn-sm" onclick={() => loadPresets('claude')}>
+        <Icon name="download" size={14} />
+        <span>Claude Presets</span>
+      </button>
+      <button type="button" class="btn btn-secondary btn-sm" onclick={() => loadPresets('cursor')}>
+        <Icon name="download" size={14} />
+        <span>Cursor Presets</span>
+      </button>
+    </div>
   </div>
 
-  {#if showForm}
-    <form onsubmit={saveCombo} class="space-y-4 rounded-lg border border-border-strong bg-panel p-4">
-      <div class="flex items-center justify-between">
-        <h2 class="text-sm font-semibold text-ink">
-          {editingId ? 'Edit Combo' : 'Create Model Combo'}
-        </h2>
+  {#if showPresets}
+    <section class="sheet space-y-4 p-5">
+      <div class="flex items-center justify-between border-b border-border pb-3">
+        <div>
+          <h2 class="text-sm font-semibold text-ink capitalize">
+            {presetSource} Combo Presets
+          </h2>
+          <p class="text-xs text-subtle">
+            {presetToCreate} new combo(s) ready to create; existing names are skipped safely.
+          </p>
+        </div>
         <button
           type="button"
-          onclick={() => (showForm = false)}
-          class="text-subtle hover:text-ink"
-          aria-label="Close form"
+          class="btn btn-ghost btn-sm h-7 w-7 px-0"
+          onclick={() => (showPresets = false)}
         >
-          <Icon name="x" size={16} />
+          <Icon name="x" size={14} />
         </button>
       </div>
 
-      <div>
-        <label for="combo-name" class="mb-1 block text-xs font-medium text-muted">
-          Combo Name (used as the client <code class="font-mono">model</code> parameter)
-        </label>
-        <input
-          id="combo-name"
-          type="text"
-          required
-          pattern="[A-Za-z0-9._\-]+"
-          bind:value={comboName}
-          placeholder="e.g. coding-smart"
-          class="w-full max-w-md rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
-        />
-        <p class="mt-1 text-[11px] text-subtle">
-          Allowed characters: letters, numbers, <code class="font-mono">-</code>, <code class="font-mono">_</code>, <code class="font-mono">.</code>
-        </p>
+      {#if presetLoading}
+        <div class="py-6 text-center text-xs text-subtle">Loading preset definitions…</div>
+      {:else}
+        <div class="grid max-h-60 gap-2 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
+          {#each presetItems as item (item.name)}
+            <div class="sheet-subtle flex items-center justify-between gap-2 px-3 py-2 text-xs">
+              <div class="min-w-0">
+                <div class="truncate font-mono font-semibold text-ink">{item.name}</div>
+                <div class="truncate font-mono text-[11px] text-subtle">{item.models[0]}</div>
+              </div>
+              <span class="pill {item.exists ? 'pill-neutral' : 'pill-operational'}">
+                {item.exists ? 'Exists' : 'New'}
+              </span>
+            </div>
+          {/each}
+        </div>
+        <div class="flex justify-end gap-2 border-t border-border pt-3">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            onclick={() => (showPresets = false)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            disabled={importingPresets || presetToCreate === 0}
+            onclick={importPresets}
+          >
+            {importingPresets ? 'Creating…' : `Create ${presetToCreate} Preset(s)`}
+          </button>
+        </div>
+      {/if}
+    </section>
+  {/if}
+
+  {#if showEditor}
+    <form class="sheet space-y-4 p-5" onsubmit={saveCombo}>
+      <div class="flex items-center justify-between border-b border-border pb-3">
+        <h2 class="text-sm font-semibold text-ink">
+          {editingId ? 'Edit Model Combo' : 'Create Model Combo'}
+        </h2>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm h-7 w-7 px-0"
+          onclick={() => (showEditor = false)}
+        >
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+
+      <div class="grid gap-4 sm:grid-cols-2">
+        <div>
+          <label class="label" for="combo-name">Combo Name (client model ID)</label>
+          <input
+            id="combo-name"
+            class="field font-mono"
+            placeholder="e.g. coding-primary"
+            bind:value={name}
+            required
+          />
+          <p class="mt-1 text-[11px] text-subtle">Allowed: letters, numbers, `-`, `_`, `.`</p>
+        </div>
+
+        <div>
+          <label class="label" for="combo-model-add">Add Target Model</label>
+          <div class="flex gap-2">
+            <input
+              id="combo-model-add"
+              list="combo-catalog-list"
+              class="field font-mono"
+              placeholder="provider/model-id"
+              bind:value={modelInput}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  addModelToCombo();
+                }
+              }}
+            />
+            <button type="button" class="btn btn-secondary" onclick={addModelToCombo}>Add</button>
+          </div>
+          <datalist id="combo-catalog-list">
+            {#each catalog as m}
+              <option value={m}></option>
+            {/each}
+          </datalist>
+        </div>
       </div>
 
       <div>
-        <label for="combo-seat-input" class="mb-1 block text-xs font-medium text-muted">
-          Add Model Seat (<code class="font-mono">provider/model</code>)
-        </label>
-        <div class="flex gap-2">
-          <input
-            id="combo-seat-input"
-            type="text"
-            list="catalog-model-suggestions"
-            bind:value={seatInput}
-            onkeydown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                addSeat();
-              }
-            }}
-            placeholder="e.g. anthropic/claude-sonnet-4-5 or openai/gpt-4o"
-            class="flex-1 rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
-          />
-          <datalist id="catalog-model-suggestions">
-            {#each catalogModels as m (m.id)}
-              <option value={m.id}></option>
-            {/each}
-          </datalist>
-          <button
-            type="button"
-            onclick={addSeat}
-            class="inline-flex items-center gap-1 rounded-md border border-border bg-elevated px-3 py-2 text-xs font-medium text-ink hover:border-border-strong"
-          >
-            <Icon name="plus" size={13} />
-            <span>Add</span>
-          </button>
-        </div>
-
-        {#if seats.length > 0}
-          <ol class="mt-3 divide-y divide-border overflow-hidden rounded-md border border-border bg-canvas">
-            {#each seats as seat, idx (`${seat}-${idx}`)}
-              <li class="flex items-center justify-between gap-2 px-3 py-2 text-xs">
-                <div class="flex items-center gap-2.5">
-                  <span class="w-5 font-mono text-subtle tabular-nums">{idx + 1}.</span>
-                  <code class="font-mono text-ink">{seat}</code>
+        <div class="label">Ordered Target Pipeline ({selectedModels.length})</div>
+        {#if selectedModels.length === 0}
+          <div class="rounded-lg border border-dashed border-border p-4 text-center text-xs text-subtle">
+            Add at least one <code class="font-mono">provider/model</code> target above.
+          </div>
+        {:else}
+          <div class="space-y-1.5">
+            {#each selectedModels as m, idx (m)}
+              <div class="sheet-subtle flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                <div class="flex min-w-0 items-center gap-2.5">
+                  <span
+                    class="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-accent-soft font-mono text-[11px] font-semibold text-accent tnum"
+                  >
+                    {idx + 1}
+                  </span>
+                  <span class="truncate font-mono text-ink">{m}</span>
                 </div>
                 <div class="flex items-center gap-1">
                   <button
                     type="button"
+                    class="btn btn-ghost btn-sm h-6 w-6 px-0"
                     disabled={idx === 0}
-                    onclick={() => moveSeat(idx, -1)}
-                    class="inline-flex h-6 w-6 items-center justify-center rounded border border-border text-muted hover:text-ink disabled:opacity-30"
+                    onclick={() => moveModel(idx, -1)}
                     aria-label="Move up"
                   >
                     <Icon name="arrow-up" size={12} />
                   </button>
                   <button
                     type="button"
-                    disabled={idx === seats.length - 1}
-                    onclick={() => moveSeat(idx, 1)}
-                    class="inline-flex h-6 w-6 items-center justify-center rounded border border-border text-muted hover:text-ink disabled:opacity-30"
+                    class="btn btn-ghost btn-sm h-6 w-6 px-0"
+                    disabled={idx === selectedModels.length - 1}
+                    onclick={() => moveModel(idx, 1)}
                     aria-label="Move down"
                   >
                     <Icon name="arrow-down" size={12} />
                   </button>
                   <button
                     type="button"
-                    onclick={() => removeSeat(idx)}
-                    class="inline-flex h-6 w-6 items-center justify-center rounded border border-border text-muted hover:border-danger hover:text-danger"
-                    aria-label="Remove seat"
+                    class="btn btn-danger btn-sm h-6 w-6 px-0"
+                    onclick={() => removeModel(idx)}
+                    aria-label="Remove target"
                   >
                     <Icon name="x" size={12} />
                   </button>
                 </div>
-              </li>
+              </div>
             {/each}
-          </ol>
+          </div>
         {/if}
       </div>
 
-      <div class="flex items-center justify-end gap-2">
-        <button
-          type="button"
-          onclick={() => (showForm = false)}
-          class="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted hover:text-ink"
-        >
+      <div class="flex justify-end gap-2 border-t border-border pt-3">
+        <button type="button" class="btn btn-secondary btn-sm" onclick={() => (showEditor = false)}>
           Cancel
         </button>
-        <button
-          type="submit"
-          disabled={saving}
-          class="rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
-        >
-          {saving ? 'Saving…' : editingId ? 'Save Combo' : 'Create Combo'}
+        <button type="submit" class="btn btn-primary btn-sm" disabled={saving || !name.trim()}>
+          {saving ? 'Saving…' : editingId ? 'Update Combo' : 'Create Combo'}
         </button>
       </div>
     </form>
   {/if}
 
-  <section class="overflow-hidden rounded-lg border border-border bg-panel">
+  <section class="sheet overflow-hidden">
     {#if loading}
-      <div class="space-y-2 p-4">
-        <div class="h-12 animate-pulse rounded bg-elevated"></div>
-        <div class="h-12 animate-pulse rounded bg-elevated"></div>
-      </div>
+      <div class="px-6 py-10 text-center text-sm text-subtle">Loading combos…</div>
     {:else if combos.length === 0}
-      <div class="px-4 py-10 text-center">
-        <p class="text-sm font-medium text-ink">No model combos configured</p>
-        <p class="mt-1 text-xs text-muted">
-          Group multiple models under one virtual model name for automatic failover and load balancing.
+      <div class="px-6 py-12 text-center">
+        <p class="text-sm font-medium text-ink">No model combos created yet</p>
+        <p class="mt-1 text-xs text-subtle">
+          Combos let clients pass a single stable model name while 9Router automatically fails over
+          across providers.
         </p>
-        <button
-          type="button"
-          onclick={openNew}
-          class="mt-4 inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
-        >
+        <button type="button" class="btn btn-primary btn-sm mt-4" onclick={openCreate}>
           <Icon name="plus" size={14} />
           <span>Create First Combo</span>
         </button>
@@ -295,69 +398,62 @@
     {:else}
       <div class="divide-y divide-border">
         {#each combos as combo (combo.id)}
-          <div class="flex flex-wrap items-start justify-between gap-4 px-4 py-3.5">
+          {@const strat = comboStrategies[combo.name] ?? defaultStrategy}
+          <div class="flex flex-col gap-3 px-4 py-4 sm:flex-row sm:items-start sm:justify-between">
             <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-2">
-                <button
-                  type="button"
-                  onclick={() => copyName(combo.name)}
-                  class="font-mono text-sm font-semibold text-ink hover:text-accent"
-                  title="Click to copy combo name"
-                >
-                  {combo.name}
-                </button>
-                <span class="rounded bg-elevated px-1.5 py-0.5 font-mono text-[11px] text-subtle tabular-nums">
-                  {combo.models.length} {combo.models.length === 1 ? 'seat' : 'seats'}
-                </span>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-mono text-sm font-semibold text-ink">{combo.name}</span>
+                <span class="pill pill-combo font-mono">{strat}</span>
+                <span class="text-xs text-subtle tnum">{combo.models.length} targets</span>
               </div>
-              <div class="mt-2 flex flex-wrap gap-1.5">
-                {#each combo.models as m, i (`${m}-${i}`)}
-                  <span class="inline-flex items-center gap-1.5 rounded border border-border bg-canvas px-2 py-0.5 font-mono text-[11px] text-muted">
-                    <span class="text-subtle tabular-nums">{i + 1}</span>
-                    <span>{m}</span>
+
+              <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                {#each combo.models as model, idx}
+                  <span
+                    class="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel-subtle px-2 py-1 font-mono text-[11px] text-ink-secondary"
+                  >
+                    <span class="text-[10px] font-semibold text-accent tnum">{idx + 1}</span>
+                    <span>{model}</span>
                   </span>
                 {/each}
               </div>
             </div>
 
-            <div class="shrink-0">
-              {#if confirmDeleteId === combo.id}
-                <div class="inline-flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onclick={() => removeCombo(combo.id)}
-                    class="rounded bg-danger px-2 py-1 text-[11px] font-medium text-white"
-                  >
-                    Delete
-                  </button>
-                  <button
-                    type="button"
-                    onclick={() => (confirmDeleteId = null)}
-                    class="rounded border border-border px-2 py-1 text-[11px] text-muted hover:text-ink"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              {:else}
-                <div class="inline-flex items-center gap-1">
-                  <button
-                    type="button"
-                    onclick={() => openEdit(combo)}
-                    class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-border-strong hover:text-ink"
-                    aria-label={`Edit ${combo.name}`}
-                  >
-                    <Icon name="edit" size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    onclick={() => (confirmDeleteId = combo.id)}
-                    class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-danger hover:text-danger"
-                    aria-label={`Delete ${combo.name}`}
-                  >
-                    <Icon name="trash" size={13} />
-                  </button>
-                </div>
-              {/if}
+            <div class="flex flex-wrap items-center gap-2">
+              <select
+                class="field h-8 w-32 py-1 text-xs"
+                value={strat}
+                aria-label="Strategy for {combo.name}"
+                onchange={(e) => updateComboStrategy(combo.name, e.currentTarget.value)}
+              >
+                {#each STRATEGIES as s}
+                  <option value={s}>{s}</option>
+                {/each}
+              </select>
+
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm h-8"
+                onclick={() => copyName(combo.name)}
+                title="Copy combo model ID"
+              >
+                <Icon name="copy" size={13} />
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm h-8"
+                onclick={() => openEdit(combo)}
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                class="btn btn-danger btn-sm h-8"
+                onclick={() => deleteCombo(combo)}
+                aria-label="Delete combo"
+              >
+                <Icon name="trash" size={13} />
+              </button>
             </div>
           </div>
         {/each}

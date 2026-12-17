@@ -1,7 +1,7 @@
 const STORAGE_KEY = '9router_theme';
 
 class ThemeStore {
-  mode = $state<'dark' | 'light'>('dark');
+  mode = $state<'dark' | 'light'>('light');
 
   init() {
     if (typeof window === 'undefined') return;
@@ -15,17 +15,22 @@ class ThemeStore {
     this.apply();
   }
 
-  toggle() {
-    this.mode = this.mode === 'dark' ? 'light' : 'dark';
+  set(next: 'dark' | 'light') {
+    this.mode = next;
     if (typeof window !== 'undefined') {
       window.localStorage.setItem(STORAGE_KEY, this.mode);
     }
     this.apply();
   }
 
+  toggle() {
+    this.set(this.mode === 'dark' ? 'light' : 'dark');
+  }
+
   private apply() {
     if (typeof document === 'undefined') return;
     document.documentElement.classList.toggle('dark', this.mode === 'dark');
+    document.documentElement.style.colorScheme = this.mode;
   }
 }
 

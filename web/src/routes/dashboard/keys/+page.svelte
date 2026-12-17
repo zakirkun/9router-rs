@@ -1,150 +1,92 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, formatNumber, formatTimestamp, formatUsd, maskSecret } from '$lib/api';
-  import type { ApiKeyItem } from '$lib/types';
-  import { toasts } from '$lib/stores/toast.svelte';
+  import { api, formatCompact, formatTimestamp, formatUsd, maskSecret } from '$lib/api';
   import Icon from '$lib/components/Icon.svelte';
+  import StatusPill from '$lib/components/StatusPill.svelte';
+  import Toggle from '$lib/components/Toggle.svelte';
+  import { toasts } from '$lib/stores/toast.svelte';
+  import type { ApiKeyItem } from '$lib/types';
 
   let loading = $state(true);
   let keys = $state<ApiKeyItem[]>([]);
-  let revealedIds = $state<Record<string, boolean>>({});
-  let createdKeyBanner = $state<{ name: string; key: string } | null>(null);
+  let revealed = $state<Record<string, boolean>>({});
+  let newlyCreatedKey = $state<string | null>(null);
 
-  // Form state
-  let showForm = $state(false);
-  let editingId = $state<string | null>(null);
-  let keyName = $state('');
-  let keyNote = $state('');
+  // Create form
+  let showCreate = $state(false);
+  let name = $state('');
+  let note = $state('');
   let restricted = $state(false);
-  let allowText = $state('');
-  let hasLimit = $state(false);
+  let allowCsv = $state('');
+  let limitEnabled = $state(false);
   let limitType = $state<'usd' | 'tokens'>('usd');
-  let limitValue = $state('10');
+  let limitValue = $state(25);
   let limitReset = $state<'never' | 'daily' | 'weekly' | 'monthly'>('monthly');
-  let expiresAt = $state('');
   let saving = $state(false);
-  let confirmDeleteId = $state<string | null>(null);
 
   async function load() {
     loading = true;
     try {
       const res = await api.listKeys();
-      keys = res.keys;
-    } catch (e) {
-      toasts.error(e instanceof Error ? e.message : 'Failed to load API keys');
+      keys = res.keys ?? [];
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to load API keys');
     } finally {
       loading = false;
     }
   }
 
-  onMount(load);
-
-  function openCreate() {
-    editingId = null;
-    keyName = '';
-    keyNote = '';
-    restricted = false;
-    allowText = '';
-    hasLimit = false;
-    limitType = 'usd';
-    limitValue = '10';
-    limitReset = 'monthly';
-    expiresAt = '';
-    showForm = true;
-  }
-
-  function openEdit(k: ApiKeyItem) {
-    editingId = k.id;
-    keyName = k.name || '';
-    keyNote = k.note || '';
-    restricted = Boolean(k.access?.restricted);
-    allowText = (k.access?.allow || []).join('\n');
-    if (k.limit) {
-      hasLimit = true;
-      limitType = k.limit.type;
-      limitValue = String(k.limit.value);
-      limitReset = k.limit.reset;
-    } else {
-      hasLimit = false;
-      limitType = 'usd';
-      limitValue = '10';
-      limitReset = 'monthly';
-    }
-    expiresAt = k.expiresAt ? k.expiresAt.slice(0, 16) : '';
-    showForm = true;
-  }
-
-  async function saveKey(e: SubmitEvent) {
+  async function createKey(e: SubmitEvent) {
     e.preventDefault();
-    if (saving) return;
     saving = true;
     try {
-      const limitPayload = hasLimit
-        ? {
-            type: limitType,
-            value: Number(limitValue),
-            reset: limitReset
-          }
-        : null;
-      const expiryIso = expiresAt.trim() ? new Date(expiresAt).toISOString() : null;
-
-      if (editingId) {
-        const allow = allowText
-          .split(/[\n,]/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-        await api.updateKey(editingId, {
-          name: keyName.trim(),
-          note: keyNote.trim() || null,
-          access: { restricted, allow },
-          limit: limitPayload,
-          expiresAt: expiryIso
-        });
-        toasts.success('API key updated');
-      } else {
-        const res = await api.createKey({
-          name: keyName.trim(),
-          limit: limitPayload,
-          expiresAt: expiryIso
-        });
-        createdKeyBanner = { name: res.name, key: res.key };
-        // If user configured note or model restrictions during creation, apply immediately
-        if (keyNote.trim() || restricted) {
-          const allow = allowText
-            .split(/[\n,]/)
-            .map((s) => s.trim())
-            .filter(Boolean);
-          await api.updateKey(res.id, {
-            note: keyNote.trim() || null,
-            access: { restricted, allow }
-          });
-        }
-        toasts.success('API key created');
+      const allow = allowCsv
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const payload: Record<string, unknown> = {
+        name: name.trim() || 'Client Key',
+        note: note.trim() || undefined,
+        access: { restricted, allow }
+      };
+      if (limitEnabled) {
+        payload.limit = {
+          type: limitType,
+          value: Number(limitValue) || 0,
+          reset: limitReset
+        };
       }
-      showForm = false;
-      editingId = null;
+      const created = await api.createKey(payload);
+      newlyCreatedKey = created.key;
+      toasts.success(`Created API key "${created.name}"`);
+      showCreate = false;
+      name = '';
+      note = '';
+      restricted = false;
+      allowCsv = '';
+      limitEnabled = false;
       await load();
     } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to save API key');
+      toasts.error(err instanceof Error ? err.message : 'Failed to create API key');
     } finally {
       saving = false;
     }
   }
 
-  async function toggleActive(k: ApiKeyItem) {
+  async function toggleKeyActive(k: ApiKeyItem) {
     try {
       await api.updateKey(k.id, { isActive: !k.isActive });
-      keys = keys.map((item) => (item.id === k.id ? { ...item, isActive: !k.isActive } : item));
-      toasts.success(k.isActive ? 'Key disabled' : 'Key enabled');
+      toasts.info(`${k.name || 'Key'} ${k.isActive ? 'revoked' : 'activated'}`);
+      await load();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to update key');
     }
   }
 
-  async function removeKey(id: string) {
+  async function deleteKey(k: ApiKeyItem) {
+    if (!confirm(`Delete API key "${k.name || k.id}"?`)) return;
     try {
-      await api.deleteKey(id);
-      confirmDeleteId = null;
+      await api.deleteKey(k.id);
       toasts.success('API key deleted');
       await load();
     } catch (err) {
@@ -152,396 +94,286 @@
     }
   }
 
-  async function copyKey(val: string) {
-    try {
-      await navigator.clipboard.writeText(val);
-      toasts.success('API key copied');
-    } catch {
-      toasts.error('Clipboard write blocked');
-    }
+  async function copy(text: string) {
+    await navigator.clipboard.writeText(text);
+    toasts.success('Copied API key');
   }
+
+  onMount(load);
 </script>
 
+<svelte:head>
+  <title>API Keys · 9Router</title>
+</svelte:head>
+
 <div class="space-y-5">
-  <div class="flex flex-wrap items-center justify-between gap-3">
+  <div class="flex flex-wrap items-end justify-between gap-3">
     <div>
-      <h1 class="text-xl font-semibold tracking-tight text-ink">API Keys</h1>
-      <p class="mt-0.5 text-sm text-muted">
-        Client keys with optional model allow-lists, USD or token budgets, and expiration dates.
+      <h1 class="text-xl font-semibold tracking-tight text-ink">Client API Keys</h1>
+      <p class="mt-0.5 text-sm text-ink-secondary">
+        Issue scoped bearer keys for remote clients with optional model allowlists and USD/token
+        quotas.
       </p>
     </div>
-    <button
-      type="button"
-      onclick={openCreate}
-      class="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent-hover"
-    >
-      <Icon name="plus" size={14} />
-      <span>Generate Key</span>
-    </button>
+
+    <div class="flex items-center gap-2">
+      <button
+        type="button"
+        class="btn btn-primary btn-sm"
+        onclick={() => (showCreate = !showCreate)}
+      >
+        <Icon name="plus" size={14} />
+        <span>New API Key</span>
+      </button>
+      <button type="button" class="btn btn-secondary btn-sm" disabled={loading} onclick={load}>
+        <Icon name="refresh" size={14} class={loading ? 'animate-spin' : ''} />
+        <span>Refresh</span>
+      </button>
+    </div>
   </div>
 
-  {#if createdKeyBanner}
-    <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-success bg-panel p-4">
-      <div class="min-w-0 flex-1">
-        <div class="text-xs font-medium text-success">
-          New API key created: {createdKeyBanner.name}
-        </div>
-        <code class="mt-1 block break-all font-mono text-xs text-ink">{createdKeyBanner.key}</code>
+  {#if newlyCreatedKey}
+    <div
+      class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-success/40 bg-success-soft px-4 py-3 text-xs"
+    >
+      <div class="min-w-0">
+        <div class="font-semibold text-success">New API key created — copy it now</div>
+        <code class="mt-1 block break-all font-mono text-ink">{newlyCreatedKey}</code>
       </div>
       <div class="flex items-center gap-2">
         <button
           type="button"
-          onclick={() => createdKeyBanner && copyKey(createdKeyBanner.key)}
-          class="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
+          class="btn btn-primary btn-sm"
+          onclick={() => newlyCreatedKey && copy(newlyCreatedKey)}
         >
           <Icon name="copy" size={13} />
           <span>Copy Key</span>
         </button>
         <button
           type="button"
-          onclick={() => (createdKeyBanner = null)}
-          class="text-subtle hover:text-ink"
-          aria-label="Dismiss"
+          class="btn btn-secondary btn-sm"
+          onclick={() => (newlyCreatedKey = null)}
         >
-          <Icon name="x" size={15} />
+          Dismiss
         </button>
       </div>
     </div>
   {/if}
 
-  {#if showForm}
-    <form onsubmit={saveKey} class="space-y-4 rounded-lg border border-border-strong bg-panel p-4">
-      <div class="flex items-center justify-between">
-        <h2 class="text-sm font-semibold text-ink">
-          {editingId ? 'Edit API Key' : 'Generate API Key'}
-        </h2>
+  {#if showCreate}
+    <form class="sheet space-y-4 p-5" onsubmit={createKey}>
+      <div class="flex items-center justify-between border-b border-border pb-3">
+        <h2 class="text-sm font-semibold text-ink">Create Client API Key</h2>
         <button
           type="button"
-          onclick={() => (showForm = false)}
-          class="text-subtle hover:text-ink"
-          aria-label="Close form"
+          class="btn btn-ghost btn-sm h-7 w-7 px-0"
+          onclick={() => (showCreate = false)}
         >
-          <Icon name="x" size={16} />
+          <Icon name="x" size={14} />
         </button>
       </div>
 
-      <div class="grid gap-3 sm:grid-cols-2">
+      <div class="grid gap-4 sm:grid-cols-2">
         <div>
-          <label for="key-name" class="mb-1 block text-xs font-medium text-muted">Key Name</label>
-          <input
-            id="key-name"
-            type="text"
-            required
-            maxlength="100"
-            bind:value={keyName}
-            placeholder="e.g. Claude Code Laptop"
-            class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-          />
+          <label class="label" for="key-name">Key Name</label>
+          <input id="key-name" class="field" placeholder="e.g. CI Runner" bind:value={name} required />
         </div>
-
         <div>
-          <label for="key-expiry" class="mb-1 block text-xs font-medium text-muted">
-            Expires At (optional)
-          </label>
-          <input
-            id="key-expiry"
-            type="datetime-local"
-            bind:value={expiresAt}
-            class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
-          />
+          <label class="label" for="key-note">Note (optional)</label>
+          <input id="key-note" class="field" placeholder="Owner or purpose" bind:value={note} />
         </div>
 
         <div class="sm:col-span-2">
-          <label for="key-note" class="mb-1 block text-xs font-medium text-muted">
-            Note (optional)
-          </label>
-          <input
-            id="key-note"
-            type="text"
-            maxlength="500"
-            bind:value={keyNote}
-            placeholder="Internal description or owner"
-            class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
+          <Toggle
+            bind:checked={restricted}
+            label="Restrict allowed models"
+            description="Limit this key to specific model IDs or prefixes"
           />
         </div>
-      </div>
 
-      <!-- Budget limit -->
-      <div class="border-t border-border pt-3">
-        <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-muted">
-          <input type="checkbox" bind:checked={hasLimit} class="rounded border-border" />
-          <span>Enforce usage quota limit</span>
-        </label>
+        {#if restricted}
+          <div class="sm:col-span-2">
+            <label class="label" for="key-allow">Allowed Models (comma-separated)</label>
+            <input
+              id="key-allow"
+              class="field font-mono"
+              placeholder="openai/gpt-4o-mini, coding-primary"
+              bind:value={allowCsv}
+            />
+          </div>
+        {/if}
 
-        {#if hasLimit}
-          <div class="mt-3 grid gap-3 sm:grid-cols-3">
+        <div class="sm:col-span-2">
+          <Toggle
+            bind:checked={limitEnabled}
+            label="Enforce spend or token quota"
+            description="Automatically block requests once the rolling budget is exhausted"
+          />
+        </div>
+
+        {#if limitEnabled}
+          <div class="grid gap-3 sm:col-span-2 sm:grid-cols-3">
             <div>
-              <label for="limit-type" class="mb-1 block text-xs font-medium text-muted">
-                Unit
-              </label>
-              <select
-                id="limit-type"
-                bind:value={limitType}
-                class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-              >
-                <option value="usd">USD Cost ($)</option>
-                <option value="tokens">Total Tokens</option>
+              <label class="label" for="lim-type">Budget Type</label>
+              <select id="lim-type" class="field" bind:value={limitType}>
+                <option value="usd">USD ($)</option>
+                <option value="tokens">Tokens</option>
               </select>
             </div>
             <div>
-              <label for="limit-value" class="mb-1 block text-xs font-medium text-muted">
-                Maximum Value
-              </label>
+              <label class="label" for="lim-val">Limit Value</label>
               <input
-                id="limit-value"
+                id="lim-val"
                 type="number"
-                required
-                step={limitType === 'usd' ? '0.01' : '1'}
-                min={limitType === 'usd' ? '0.01' : '1'}
+                step="any"
+                min="0"
+                class="field font-mono tnum"
                 bind:value={limitValue}
-                class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink tabular-nums"
               />
             </div>
             <div>
-              <label for="limit-reset" class="mb-1 block text-xs font-medium text-muted">
-                Reset Window
-              </label>
-              <select
-                id="limit-reset"
-                bind:value={limitReset}
-                class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-              >
+              <label class="label" for="lim-reset">Reset Cadence</label>
+              <select id="lim-reset" class="field" bind:value={limitReset}>
                 <option value="daily">Daily</option>
                 <option value="weekly">Weekly</option>
                 <option value="monthly">Monthly</option>
-                <option value="never">Never (lifetime)</option>
+                <option value="never">Never</option>
               </select>
             </div>
           </div>
         {/if}
       </div>
 
-      <!-- Model restrictions -->
-      <div class="border-t border-border pt-3">
-        <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-muted">
-          <input type="checkbox" bind:checked={restricted} class="rounded border-border" />
-          <span>Restrict key to specific models / combos</span>
-        </label>
-
-        {#if restricted}
-          <div class="mt-2.5">
-            <label for="key-allow" class="mb-1 block text-xs font-medium text-muted">
-              Allowed Models (one per line or comma-separated)
-            </label>
-            <textarea
-              id="key-allow"
-              rows="3"
-              bind:value={allowText}
-              placeholder={"openai/gpt-4o-mini\nanthropic/claude-haiku-4-5"}
-              class="w-full rounded-md border border-border bg-canvas p-2.5 font-mono text-xs text-ink"
-            ></textarea>
-          </div>
-        {/if}
-      </div>
-
-      <div class="flex items-center justify-end gap-2">
-        <button
-          type="button"
-          onclick={() => (showForm = false)}
-          class="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted hover:text-ink"
-        >
+      <div class="flex justify-end gap-2 border-t border-border pt-3">
+        <button type="button" class="btn btn-secondary btn-sm" onclick={() => (showCreate = false)}>
           Cancel
         </button>
-        <button
-          type="submit"
-          disabled={saving}
-          class="rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
-        >
-          {saving ? 'Saving…' : editingId ? 'Save Changes' : 'Generate Key'}
+        <button type="submit" class="btn btn-primary btn-sm" disabled={saving}>
+          {saving ? 'Generating…' : 'Generate Key'}
         </button>
       </div>
     </form>
   {/if}
 
-  <section class="overflow-hidden rounded-lg border border-border bg-panel">
+  <section class="sheet overflow-hidden">
     {#if loading}
-      <div class="space-y-2 p-4">
-        <div class="h-12 animate-pulse rounded bg-elevated"></div>
-        <div class="h-12 animate-pulse rounded bg-elevated"></div>
-      </div>
+      <div class="px-6 py-10 text-center text-sm text-subtle">Loading API keys…</div>
     {:else if keys.length === 0}
-      <div class="px-4 py-10 text-center">
-        <p class="text-sm font-medium text-ink">No API keys created</p>
-        <p class="mt-1 text-xs text-muted">
-          Generate keys for remote clients, IDE extensions, or scoped team members.
+      <div class="px-6 py-12 text-center">
+        <p class="text-sm font-medium text-ink">No client API keys issued</p>
+        <p class="mt-1 text-xs text-subtle">
+          Local loopback clients work without a key by default; issue keys for remote apps or team
+          members.
         </p>
-        <button
-          type="button"
-          onclick={openCreate}
-          class="mt-4 inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
-        >
+        <button type="button" class="btn btn-primary btn-sm mt-4" onclick={() => (showCreate = true)}>
           <Icon name="plus" size={14} />
           <span>Generate First Key</span>
         </button>
       </div>
     {:else}
-      <div class="overflow-x-auto">
-        <table class="w-full text-left text-xs">
-          <thead class="border-b border-border bg-elevated/60 text-subtle">
-            <tr>
-              <th class="px-4 py-2.5 font-medium">Name</th>
-              <th class="px-4 py-2.5 font-medium">Key</th>
-              <th class="px-4 py-2.5 font-medium">Access & Quota</th>
-              <th class="px-4 py-2.5 font-medium">Status</th>
-              <th class="px-4 py-2.5 text-right font-medium">Actions</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-border">
-            {#each keys as k (k.id)}
-              {@const shown = Boolean(revealedIds[k.id])}
-              {@const ls = k.limitStatus}
-              <tr class="hover:bg-elevated/40">
-                <td class="px-4 py-3">
-                  <div class="font-medium text-ink">{k.name || 'Unnamed key'}</div>
-                  {#if k.note}
-                    <div class="mt-0.5 text-[11px] text-muted">{k.note}</div>
-                  {/if}
-                  <div class="mt-0.5 text-[11px] text-subtle">
-                    Created {formatTimestamp(k.createdAt)}
+      <div class="divide-y divide-border">
+        {#each keys as k (k.id)}
+          {@const ratio = Math.min(100, Math.round((k.limitStatus?.ratio ?? 0) * 100))}
+          <div
+            class="flex flex-col gap-3 px-4 py-4 sm:flex-row sm:items-center sm:justify-between"
+            class:opacity-60={!k.isActive}
+          >
+            <div class="min-w-0 flex-1 space-y-1.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-sm font-semibold text-ink">{k.name || 'Unnamed Key'}</span>
+                <StatusPill
+                  status={!k.isActive
+                    ? 'catalog'
+                    : k.limitStatus?.blocked || k.limitStatus?.expired
+                      ? 'degraded'
+                      : 'operational'}
+                  label={!k.isActive
+                    ? 'Revoked'
+                    : k.limitStatus?.blocked
+                      ? 'Quota Reached'
+                      : k.limitStatus?.expired
+                        ? 'Expired'
+                        : 'Active'}
+                />
+                {#if k.access?.restricted}
+                  <span class="pill pill-accent">Scoped ({k.access.allow.length})</span>
+                {/if}
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2 font-mono text-xs text-ink-secondary">
+                <span>{revealed[k.id] ? k.key : maskSecret(k.key)}</span>
+                <button
+                  type="button"
+                  class="text-subtle hover:text-ink"
+                  onclick={() => (revealed = { ...revealed, [k.id]: !revealed[k.id] })}
+                  aria-label="Toggle key visibility"
+                >
+                  <Icon name={revealed[k.id] ? 'eye-off' : 'eye'} size={13} />
+                </button>
+                <button
+                  type="button"
+                  class="text-subtle hover:text-ink"
+                  onclick={() => copy(k.key)}
+                  aria-label="Copy key"
+                >
+                  <Icon name="copy" size={13} />
+                </button>
+              </div>
+
+              {#if k.limit}
+                <div class="max-w-xs space-y-1 pt-0.5">
+                  <div class="flex items-center justify-between font-mono text-[11px] text-subtle tnum">
+                    <span>
+                      Used:
+                      {k.limit.type === 'usd'
+                        ? formatUsd(k.limitStatus?.used ?? 0)
+                        : formatCompact(k.limitStatus?.used ?? 0)}
+                      /
+                      {k.limit.type === 'usd'
+                        ? formatUsd(k.limit.value)
+                        : formatCompact(k.limit.value)}
+                    </span>
+                    <span>{k.limit.reset}</span>
                   </div>
-                </td>
-
-                <td class="px-4 py-3">
-                  <div class="flex items-center gap-1.5">
-                    <code class="font-mono text-xs text-muted">
-                      {shown ? k.key : maskSecret(k.key)}
-                    </code>
-                    <button
-                      type="button"
-                      onclick={() => (revealedIds = { ...revealedIds, [k.id]: !shown })}
-                      class="inline-flex h-6 w-6 items-center justify-center rounded text-subtle hover:text-ink"
-                      aria-label={shown ? 'Mask key' : 'Reveal key'}
-                    >
-                      <Icon name={shown ? 'eye-off' : 'eye'} size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      onclick={() => copyKey(k.key)}
-                      class="inline-flex h-6 w-6 items-center justify-center rounded text-subtle hover:text-ink"
-                      aria-label="Copy key"
-                    >
-                      <Icon name="copy" size={13} />
-                    </button>
+                  <div class="h-1.5 w-full overflow-hidden rounded-full bg-panel-subtle">
+                    <div
+                      class="h-full rounded-full"
+                      class:bg-danger={ratio >= 95}
+                      class:bg-warning={ratio >= 75 && ratio < 95}
+                      class:bg-accent={ratio < 75}
+                      style="width: {Math.max(2, ratio)}%;"
+                    ></div>
                   </div>
-                </td>
+                </div>
+              {/if}
 
-                <td class="px-4 py-3">
-                  <div class="space-y-1">
-                    {#if k.access?.restricted}
-                      <span class="inline-block rounded border border-warning/40 px-1.5 py-0.5 text-[11px] text-warning">
-                        Restricted ({k.access.allow.length} models)
-                      </span>
-                    {:else}
-                      <span class="text-subtle">All models</span>
-                    {/if}
+              <div class="text-[11px] text-subtle">
+                Created {formatTimestamp(k.createdAt)}
+                {#if k.note}
+                  · {k.note}
+                {/if}
+              </div>
+            </div>
 
-                    {#if k.limit && ls}
-                      {@const pct = Math.min(100, Math.round((ls.ratio || 0) * 100))}
-                      <div class="max-w-44">
-                        <div class="flex justify-between font-mono text-[11px] text-muted tabular-nums">
-                          <span>
-                            {k.limit.type === 'usd'
-                              ? `${formatUsd(ls.used || 0)} / ${formatUsd(k.limit.value)}`
-                              : `${formatNumber(ls.used || 0)} / ${formatNumber(k.limit.value)}`}
-                          </span>
-                          <span>{k.limit.reset}</span>
-                        </div>
-                        <div class="mt-1 h-1.5 overflow-hidden rounded-full bg-elevated">
-                          <div
-                            class="h-full rounded-full transition-all"
-                            class:bg-danger={ls.blocked}
-                            class:bg-accent={!ls.blocked}
-                            style:width={`${pct}%`}
-                          ></div>
-                        </div>
-                      </div>
-                    {/if}
-
-                    {#if k.expiresAt}
-                      <div class="text-[11px]" class:text-danger={ls?.expired} class:text-subtle={!ls?.expired}>
-                        {ls?.expired ? 'Expired' : 'Expires'} {formatTimestamp(k.expiresAt)}
-                      </div>
-                    {/if}
-                  </div>
-                </td>
-
-                <td class="px-4 py-3">
-                  <button
-                    type="button"
-                    onclick={() => toggleActive(k)}
-                    class="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium"
-                    class:border-danger={ls?.expired || ls?.blocked}
-                    class:text-danger={ls?.expired || ls?.blocked}
-                    class:border-success={k.isActive && !ls?.expired && !ls?.blocked}
-                    class:text-success={k.isActive && !ls?.expired && !ls?.blocked}
-                    class:border-border={!k.isActive && !ls?.expired && !ls?.blocked}
-                    class:text-subtle={!k.isActive && !ls?.expired && !ls?.blocked}
-                  >
-                    {#if ls?.expired}
-                      Expired
-                    {:else if ls?.blocked}
-                      Quota reached
-                    {:else if k.isActive}
-                      Active
-                    {:else}
-                      Disabled
-                    {/if}
-                  </button>
-                </td>
-
-                <td class="px-4 py-3 text-right">
-                  {#if confirmDeleteId === k.id}
-                    <div class="inline-flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onclick={() => removeKey(k.id)}
-                        class="rounded bg-danger px-2 py-1 text-[11px] font-medium text-white"
-                      >
-                        Delete
-                      </button>
-                      <button
-                        type="button"
-                        onclick={() => (confirmDeleteId = null)}
-                        class="rounded border border-border px-2 py-1 text-[11px] text-muted hover:text-ink"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  {:else}
-                    <div class="inline-flex items-center gap-1">
-                      <button
-                        type="button"
-                        onclick={() => openEdit(k)}
-                        class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-border-strong hover:text-ink"
-                        aria-label={`Edit ${k.name || 'key'}`}
-                      >
-                        <Icon name="edit" size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        onclick={() => (confirmDeleteId = k.id)}
-                        class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-danger hover:text-danger"
-                        aria-label={`Delete ${k.name || 'key'}`}
-                      >
-                        <Icon name="trash" size={13} />
-                      </button>
-                    </div>
-                  {/if}
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                onclick={() => toggleKeyActive(k)}
+              >
+                {k.isActive ? 'Revoke' : 'Restore'}
+              </button>
+              <button
+                type="button"
+                class="btn btn-danger btn-sm"
+                onclick={() => deleteKey(k)}
+                aria-label="Delete API key"
+              >
+                <Icon name="trash" size={13} />
+              </button>
+            </div>
+          </div>
+        {/each}
       </div>
     {/if}
   </section>

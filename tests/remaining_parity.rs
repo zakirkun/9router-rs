@@ -29,6 +29,7 @@ use tower::ServiceExt;
 
 struct Harness {
     _dir: TempDir,
+    db: Db,
     router: Router,
     cli_token: String,
 }
@@ -41,10 +42,11 @@ impl Harness {
         let machine = MachineIdentity::load_or_create(&cfg.data_dir, &cfg.machine_id_salt).unwrap();
         let cli_token = machine.cli_token();
         let http = HttpClients::from_config(&cfg).unwrap();
-        let state = AppState::new(cfg, db, http, machine);
+        let state = AppState::new(cfg, db.clone(), http, machine);
         let router = build_router(state);
         Self {
             _dir: dir,
+            db,
             router,
             cli_token,
         }
@@ -697,4 +699,111 @@ async fn fusion_smart_compaction_and_observability_capture() {
         "expected observability rows: {details}"
     );
     assert_eq!(details["details"][0]["request"]["redacted"], json!(true));
+}
+
+#[tokio::test]
+async fn public_status_board_is_unauthenticated_and_strictly_redacted() {
+    let h = Harness::new();
+
+    // 1. Fresh unconfigured instance returns 200 without auth even from a remote peer IP
+    let mut remote_req = Request::get("/api/public/status")
+        .body(Body::empty())
+        .unwrap();
+    remote_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 49152))));
+    let resp = h.router.clone().oneshot(remote_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let initial: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(initial["ok"], json!(true));
+    assert_eq!(initial["configured"], json!(false));
+    assert_eq!(initial["gatewayStatus"], json!("unconfigured"));
+    assert!(initial["models"].as_array().is_some_and(|m| !m.is_empty()));
+
+    // 2. Add provider connections containing sensitive fields, a model cooldown, and a combo
+    let (st, created) = h
+        .cli_json(
+            Method::POST,
+            "/api/providers",
+            Some(json!({
+                "provider": "openai",
+                "name": "secret-account-name",
+                "email": "alice@secret.test",
+                "apiKey": "sk-super-secret-value-12345",
+                "testStatus": "active"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let conn_id = created["connection"]["id"].as_str().unwrap().to_string();
+
+    let future_iso = (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+    let mut lock_patch = serde_json::Map::new();
+    lock_patch.insert("modelLock_gpt-4o".into(), json!(future_iso));
+    lock_patch.insert("lastError".into(), json!("top-secret-upstream-stack-trace"));
+    h.db.update_provider_connection(&conn_id, lock_patch)
+        .await
+        .unwrap();
+
+    let (st, _) = h
+        .cli_json(
+            Method::POST,
+            "/api/combos",
+            Some(json!({
+                "name": "primary-route",
+                "models": ["openai/gpt-4o", "openai/gpt-4o-mini"]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 3. Re-query /api/public/status remotely without auth
+    let mut remote_req = Request::get("/api/public/status")
+        .body(Body::empty())
+        .unwrap();
+    remote_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 49153))));
+    let resp = h.router.clone().oneshot(remote_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let raw_text = String::from_utf8(raw_bytes.to_vec()).unwrap();
+    let status: Value = serde_json::from_str(&raw_text).unwrap();
+
+    // Must never leak credentials, PII, connection IDs, or upstream error traces
+    for forbidden in [
+        "sk-super-secret-value-12345",
+        "alice@secret.test",
+        "secret-account-name",
+        conn_id.as_str(),
+        "top-secret-upstream-stack-trace",
+        "apiKey",
+        "accessToken",
+        "refreshToken",
+    ] {
+        assert!(
+            !raw_text.contains(forbidden),
+            "public status leaked sensitive value `{forbidden}`: {raw_text}"
+        );
+    }
+
+    assert_eq!(status["configured"], json!(true));
+    assert_eq!(status["summary"]["activeProviders"], json!(1));
+    assert_eq!(status["summary"]["totalCombos"], json!(1));
+
+    let models = status["models"].as_array().unwrap();
+    let gpt4o = models
+        .iter()
+        .find(|m| m["id"] == json!("openai/gpt-4o"))
+        .expect("openai/gpt-4o missing from public status");
+    assert_eq!(gpt4o["status"], json!("cooldown"));
+    assert!(gpt4o["remainingMs"].as_i64().unwrap_or(0) > 0);
+
+    let combo = models
+        .iter()
+        .find(|m| m["id"] == json!("primary-route"))
+        .expect("primary-route combo missing from public status");
+    assert_eq!(combo["isCombo"], json!(true));
+    assert_eq!(combo["status"], json!("operational"));
 }

@@ -1,207 +1,424 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, ApiError, formatTimestamp } from '$lib/api';
-  import { BUILTIN_PROVIDERS } from '$lib/providers';
-  import type { ProviderConnection, ProviderNode } from '$lib/types';
-  import { toasts } from '$lib/stores/toast.svelte';
+  import { api, formatTimestamp } from '$lib/api';
   import Icon from '$lib/components/Icon.svelte';
+  import StatusPill from '$lib/components/StatusPill.svelte';
+  import Toggle from '$lib/components/Toggle.svelte';
+  import { toasts } from '$lib/stores/toast.svelte';
+  import type { ProviderConnection, ProviderNode, ProxyPool } from '$lib/types';
 
-  let tab = $state<'connections' | 'nodes' | 'pools'>('connections');
+  const POPULAR_PROVIDERS = [
+    { id: 'openai', label: 'OpenAI (API Key)' },
+    { id: 'anthropic', label: 'Anthropic Claude (API Key)' },
+    { id: 'gemini', label: 'Google Gemini (API Key)' },
+    { id: 'openrouter', label: 'OpenRouter' },
+    { id: 'deepseek', label: 'DeepSeek' },
+    { id: 'groq', label: 'Groq' },
+    { id: 'xai', label: 'xAI (Grok)' },
+    { id: 'mistral', label: 'Mistral' },
+    { id: 'fireworks', label: 'Fireworks AI' },
+    { id: 'together', label: 'Together AI' },
+    { id: 'cerebras', label: 'Cerebras' },
+    { id: 'perplexity', label: 'Perplexity' },
+    { id: 'bedrock', label: 'AWS Bedrock (SigV4)' },
+    { id: 'ollama-local', label: 'Ollama (Local)' },
+    { id: 'claude', label: 'Claude Code (OAuth)' },
+    { id: 'codex', label: 'OpenAI Codex (OAuth)' },
+    { id: 'gemini-cli', label: 'Gemini CLI (OAuth)' }
+  ];
+
+  let activeTab = $state<'connections' | 'nodes' | 'pools'>('connections');
   let loading = $state(true);
   let connections = $state<ProviderConnection[]>([]);
   let nodes = $state<ProviderNode[]>([]);
-  let pools = $state<import('$lib/types').ProxyPool[]>([]);
-  let testingConnId = $state<string | null>(null);
-  let testingPoolId = $state<string | null>(null);
+  let proxyPools = $state<ProxyPool[]>([]);
+
+  // Batch test summary
   let batchTesting = $state(false);
+  let batchSummary = $state<{
+    total: number;
+    passed: number;
+    failed: number;
+  } | null>(null);
 
-  // OAuth / token import form state
-  let showImportForm = $state(false);
-  let importProvider = $state('codex');
-  let importName = $state('');
-  let importAccessToken = $state('');
-  let importRefreshToken = $state('');
-  let importProjectId = $state('');
-  let importSaving = $state(false);
-
-  // Connection form state
-  let showConnForm = $state(false);
-  let editingConnId = $state<string | null>(null);
+  // Add / Edit Connection panel
+  let showAddConn = $state(false);
   let connProvider = $state('openai');
   let connCustomProvider = $state('');
   let connName = $state('');
   let connApiKey = $state('');
-  let connPriority = $state('1');
   let connDefaultModel = $state('');
-  let connProxyPoolId = $state('');
+  let connPriority = $state(1);
   let connProxyEnabled = $state(false);
   let connProxyUrl = $state('');
   let connNoProxy = $state('');
-  let connSaving = $state(false);
-  let confirmDeleteConnId = $state<string | null>(null);
+  let savingConn = $state(false);
+  let validatingConn = $state(false);
+  let testingId = $state<string | null>(null);
 
-  // Proxy pool form state
-  let showPoolForm = $state(false);
-  let editingPoolId = $state<string | null>(null);
-  let poolName = $state('');
-  let poolType = $state<'http' | 'vercel' | 'cloudflare' | 'deno' | 'netlify'>('http');
-  let poolUrl = $state('');
-  let poolNoProxy = $state('');
-  let poolStrict = $state(false);
-  let poolSaving = $state(false);
-  let confirmDeletePoolId = $state<string | null>(null);
+  // Edit existing connection
+  let editingConn = $state<ProviderConnection | null>(null);
+  let editName = $state('');
+  let editApiKey = $state('');
+  let editPriority = $state(1);
+  let editDefaultModel = $state('');
+  let editActive = $state(true);
+  let editProxyEnabled = $state(false);
+  let editProxyUrl = $state('');
 
-  // Custom node form state
-  let showNodeForm = $state(false);
-  let editingNodeId = $state<string | null>(null);
-  let nodeType = $state<'openai-compatible' | 'anthropic-compatible' | 'custom-embedding'>(
-    'openai-compatible'
-  );
-  let nodeApiType = $state<'chat' | 'responses'>('chat');
+  // OAuth / JWT import panel
+  let showOAuthImport = $state(false);
+  let oauthProvider = $state('codex');
+  let oauthName = $state('');
+  let oauthAccessToken = $state('');
+  let oauthRefreshToken = $state('');
+  let oauthEmail = $state('');
+  let importingOAuth = $state(false);
+
+  // Custom Node form
+  let showAddNode = $state(false);
+  let nodeType = $state<'openai-compatible' | 'anthropic-compatible'>('openai-compatible');
   let nodeName = $state('');
   let nodePrefix = $state('');
-  let nodeBaseUrl = $state('https://api.openai.com/v1');
-  let nodeSaving = $state(false);
-  let confirmDeleteNodeId = $state<string | null>(null);
+  let nodeBaseUrl = $state('');
+  let nodeApiType = $state<'chat' | 'responses'>('chat');
+  let nodeTestKey = $state('');
+  let validatingNode = $state(false);
+  let savingNode = $state(false);
+
+  // Proxy Pool form
+  let showAddPool = $state(false);
+  let poolName = $state('');
+  let poolUrl = $state('');
+  let poolNoProxy = $state('');
+  let poolType = $state<'http' | 'vercel' | 'cloudflare' | 'deno' | 'netlify'>('http');
+  let poolStrict = $state(false);
+  let savingPool = $state(false);
+  let testingPoolId = $state<string | null>(null);
+
+  let sortedConnections = $derived(
+    [...connections].sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999))
+  );
 
   async function load() {
     loading = true;
     try {
-      const [pRes, nRes, poolRes] = await Promise.all([
+      const [p, n, pp] = await Promise.all([
         api.listProviders(),
         api.listNodes(),
         api.listProxyPools(true).catch(() => ({ proxyPools: [] }))
       ]);
-      connections = pRes.connections;
-      nodes = nRes.nodes;
-      pools = poolRes.proxyPools;
-    } catch (e) {
-      toasts.error(e instanceof Error ? e.message : 'Failed to load providers');
+      connections = p.connections ?? [];
+      nodes = n.nodes ?? [];
+      proxyPools = pp.proxyPools ?? [];
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to load providers');
     } finally {
       loading = false;
     }
   }
 
-  onMount(load);
-
-  function openNewConn() {
-    editingConnId = null;
-    connProvider = 'openai';
-    connCustomProvider = '';
-    connName = '';
-    connApiKey = '';
-    connPriority = '1';
-    connDefaultModel = '';
-    connProxyPoolId = '';
-    connProxyEnabled = false;
-    connProxyUrl = '';
-    connNoProxy = '';
-    showConnForm = true;
+  function connStatusKind(conn: ProviderConnection): 'operational' | 'cooldown' | 'degraded' | 'catalog' {
+    if (!conn.isActive) return 'catalog';
+    if (conn.rateLimitedUntil && Date.parse(conn.rateLimitedUntil) > Date.now()) return 'cooldown';
+    if (conn.testStatus === 'error' || conn.testStatus === 'unavailable') return 'degraded';
+    return 'operational';
   }
 
-  function openEditConn(c: ProviderConnection) {
-    editingConnId = c.id;
-    connProvider = c.provider;
-    connCustomProvider = '';
-    connName = c.name || '';
-    connApiKey = '';
-    connPriority = String(c.priority ?? 1);
-    connDefaultModel = c.defaultModel || '';
-    const psd = c.providerSpecificData || {};
-    connProxyPoolId = String(psd.proxyPoolId || '');
-    connProxyEnabled = Boolean(psd.connectionProxyEnabled);
-    connProxyUrl = String(psd.connectionProxyUrl || '');
-    connNoProxy = String(psd.connectionNoProxy || '');
-    showConnForm = true;
-  }
-
-  async function testConnection(c: ProviderConnection) {
-    if (testingConnId) return;
-    testingConnId = c.id;
+  async function validateNewConnection() {
+    const provider = connCustomProvider.trim() || connProvider;
+    validatingConn = true;
     try {
-      const res = await api.testProvider(c.id);
+      const res = await api.validateProvider({
+        provider,
+        apiKey: connApiKey.trim() || undefined
+      });
       if (res.valid) {
-        toasts.success(`${c.name || c.provider} verified`);
+        toasts.success(`Credentials validated for ${provider}`);
       } else {
-        toasts.error(res.error || 'Connection test failed');
+        toasts.error(res.error || 'Validation failed');
       }
-      await load();
     } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Connection test failed');
+      toasts.error(err instanceof Error ? err.message : 'Validation failed');
     } finally {
-      testingConnId = null;
+      validatingConn = false;
     }
   }
 
-  function openNewPool() {
-    editingPoolId = null;
-    poolName = '';
-    poolType = 'http';
-    poolUrl = '';
-    poolNoProxy = '';
-    poolStrict = false;
-    showPoolForm = true;
-  }
-
-  function openEditPool(p: import('$lib/types').ProxyPool) {
-    editingPoolId = p.id;
-    poolName = p.name;
-    poolType = (p.type as typeof poolType) || 'http';
-    poolUrl = p.proxyUrl;
-    poolNoProxy = p.noProxy || '';
-    poolStrict = Boolean(p.strictProxy);
-    showPoolForm = true;
-  }
-
-  async function savePool(e: SubmitEvent) {
+  async function createConnection(e: SubmitEvent) {
     e.preventDefault();
-    if (poolSaving) return;
-    poolSaving = true;
+    const provider = connCustomProvider.trim() || connProvider;
+    if (!provider) return;
+    savingConn = true;
     try {
-      const payload = {
-        name: poolName.trim(),
-        type: poolType,
-        proxyUrl: poolUrl.trim(),
-        noProxy: poolNoProxy.trim(),
-        strictProxy: poolStrict
-      };
-      if (editingPoolId) {
-        await api.updateProxyPool(editingPoolId, payload);
-        toasts.success('Proxy pool updated');
-      } else {
-        await api.createProxyPool(payload);
-        toasts.success('Proxy pool created');
-      }
-      showPoolForm = false;
-      editingPoolId = null;
+      await api.createProvider({
+        provider,
+        name: connName.trim() || undefined,
+        apiKey: connApiKey.trim() || undefined,
+        defaultModel: connDefaultModel.trim() || undefined,
+        priority: Number(connPriority) || 1,
+        connectionProxyEnabled: connProxyEnabled,
+        connectionProxyUrl: connProxyEnabled ? connProxyUrl.trim() : undefined,
+        connectionNoProxy: connProxyEnabled ? connNoProxy.trim() : undefined
+      });
+      toasts.success(`Added connection for ${provider}`);
+      showAddConn = false;
+      connName = '';
+      connApiKey = '';
+      connDefaultModel = '';
+      connCustomProvider = '';
+      connProxyEnabled = false;
+      connProxyUrl = '';
+      connNoProxy = '';
       await load();
     } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to save proxy pool');
+      toasts.error(err instanceof Error ? err.message : 'Failed to create connection');
     } finally {
-      poolSaving = false;
+      savingConn = false;
     }
   }
 
-  async function removePool(id: string) {
+  function startEdit(conn: ProviderConnection) {
+    editingConn = conn;
+    editName = conn.name ?? '';
+    editApiKey = '';
+    editPriority = conn.priority ?? 1;
+    editDefaultModel = conn.defaultModel ?? '';
+    editActive = conn.isActive;
+    editProxyEnabled = Boolean(conn.providerSpecificData?.connectionProxyEnabled);
+    editProxyUrl = String(conn.providerSpecificData?.connectionProxyUrl ?? '');
+  }
+
+  async function saveEdit(e: SubmitEvent) {
+    e.preventDefault();
+    if (!editingConn) return;
+    savingConn = true;
     try {
-      await api.deleteProxyPool(id);
-      confirmDeletePoolId = null;
-      toasts.success('Proxy pool deleted');
+      const payload: Record<string, unknown> = {
+        name: editName.trim(),
+        priority: Number(editPriority) || 1,
+        defaultModel: editDefaultModel.trim() || null,
+        isActive: editActive,
+        connectionProxyEnabled: editProxyEnabled,
+        connectionProxyUrl: editProxyEnabled ? editProxyUrl.trim() : ''
+      };
+      if (editApiKey.trim()) payload.apiKey = editApiKey.trim();
+      await api.updateProvider(editingConn.id, payload);
+      toasts.success('Connection updated');
+      editingConn = null;
       await load();
     } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to delete proxy pool');
+      toasts.error(err instanceof Error ? err.message : 'Failed to update connection');
+    } finally {
+      savingConn = false;
     }
   }
 
-  async function runPoolTest(p: import('$lib/types').ProxyPool) {
-    if (testingPoolId) return;
-    testingPoolId = p.id;
+  async function movePriority(idx: number, delta: -1 | 1) {
+    const list = [...sortedConnections];
+    const target = idx + delta;
+    if (target < 0 || target >= list.length) return;
+    const [moved] = list.splice(idx, 1);
+    list.splice(target, 0, moved);
+    const ids = list.map((c) => c.id);
     try {
-      const res = await api.testProxyPool(p.id);
-      if (res.ok) {
-        toasts.success(`Proxy "${p.name}" ok (${res.elapsedMs}ms)`);
+      await api.reorderProviders(ids);
+      connections = list.map((c, i) => ({ ...c, priority: i + 1 }));
+      toasts.success('Updated priority order');
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to reorder');
+    }
+  }
+
+  async function toggleConnectionActive(conn: ProviderConnection) {
+    try {
+      await api.updateProvider(conn.id, { isActive: !conn.isActive });
+      toasts.info(`${conn.name || conn.provider} ${conn.isActive ? 'paused' : 'enabled'}`);
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to toggle connection');
+    }
+  }
+
+  async function testConnection(conn: ProviderConnection) {
+    testingId = conn.id;
+    try {
+      const res = await api.testProvider(conn.id);
+      if (res.valid) {
+        toasts.success(`${conn.name || conn.provider}: reachable`);
       } else {
-        toasts.error(res.error || `Proxy returned HTTP ${res.status}`);
+        toasts.error(`${conn.name || conn.provider}: ${res.error || 'probe failed'}`);
+      }
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Probe failed');
+    } finally {
+      testingId = null;
+    }
+  }
+
+  async function resetCooldown(conn: ProviderConnection) {
+    try {
+      await api.resetConnectionCooldown(conn.id);
+      toasts.success(`Reset cooldown on ${conn.name || conn.provider}`);
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to reset cooldown');
+    }
+  }
+
+  async function runBatchTest() {
+    batchTesting = true;
+    batchSummary = null;
+    try {
+      const res = await api.testBatch('all');
+      batchSummary = res.summary;
+      if (res.summary.failed === 0) {
+        toasts.success(`All ${res.summary.passed} active connection(s) passed`);
+      } else {
+        toasts.info(`${res.summary.passed}/${res.summary.total} passed, ${res.summary.failed} failed`);
+      }
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Batch test failed');
+    } finally {
+      batchTesting = false;
+    }
+  }
+
+  async function removeConnection(conn: ProviderConnection) {
+    if (!confirm(`Delete connection "${conn.name || conn.provider}"?`)) return;
+    try {
+      await api.deleteProvider(conn.id);
+      toasts.success('Connection removed');
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to delete connection');
+    }
+  }
+
+  async function submitOAuthImport(e: SubmitEvent) {
+    e.preventDefault();
+    if (!oauthAccessToken.trim()) return;
+    importingOAuth = true;
+    try {
+      if (oauthProvider === 'codex') {
+        await api.codexImportToken(oauthAccessToken.trim(), oauthName.trim() || undefined);
+      } else {
+        await api.importOAuthToken({
+          provider: oauthProvider,
+          name: oauthName.trim() || undefined,
+          accessToken: oauthAccessToken.trim(),
+          refreshToken: oauthRefreshToken.trim() || undefined,
+          email: oauthEmail.trim() || undefined
+        });
+      }
+      toasts.success(`Imported ${oauthProvider} token`);
+      showOAuthImport = false;
+      oauthName = '';
+      oauthAccessToken = '';
+      oauthRefreshToken = '';
+      oauthEmail = '';
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Token import failed');
+    } finally {
+      importingOAuth = false;
+    }
+  }
+
+  async function validateCustomNode() {
+    if (!nodeBaseUrl.trim()) return;
+    validatingNode = true;
+    try {
+      const res = await api.validateNode({
+        baseUrl: nodeBaseUrl.trim(),
+        apiKey: nodeTestKey.trim() || undefined,
+        type: nodeType
+      });
+      if (res.valid) {
+        toasts.success(
+          res.modelCount ? `Endpoint valid (${res.modelCount} models discovered)` : 'Endpoint reachable'
+        );
+      } else {
+        toasts.error(res.error || 'Endpoint validation failed');
+      }
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Validation failed');
+    } finally {
+      validatingNode = false;
+    }
+  }
+
+  async function createCustomNode(e: SubmitEvent) {
+    e.preventDefault();
+    savingNode = true;
+    try {
+      await api.createNode({
+        type: nodeType,
+        name: nodeName.trim(),
+        prefix: nodePrefix.trim(),
+        baseUrl: nodeBaseUrl.trim(),
+        apiType: nodeType === 'openai-compatible' ? nodeApiType : undefined
+      });
+      toasts.success(`Added custom node "${nodeName.trim()}"`);
+      showAddNode = false;
+      nodeName = '';
+      nodePrefix = '';
+      nodeBaseUrl = '';
+      nodeTestKey = '';
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to create node');
+    } finally {
+      savingNode = false;
+    }
+  }
+
+  async function removeNode(node: ProviderNode) {
+    if (!confirm(`Delete custom node "${node.name}"?`)) return;
+    try {
+      await api.deleteNode(node.id);
+      toasts.success('Custom node removed');
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to delete node');
+    }
+  }
+
+  async function createPool(e: SubmitEvent) {
+    e.preventDefault();
+    savingPool = true;
+    try {
+      await api.createProxyPool({
+        name: poolName.trim(),
+        proxyUrl: poolUrl.trim(),
+        noProxy: poolNoProxy.trim() || undefined,
+        type: poolType,
+        strictProxy: poolStrict
+      });
+      toasts.success(`Created proxy pool "${poolName.trim()}"`);
+      showAddPool = false;
+      poolName = '';
+      poolUrl = '';
+      poolNoProxy = '';
+      poolStrict = false;
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to create proxy pool');
+    } finally {
+      savingPool = false;
+    }
+  }
+
+  async function testPool(pool: ProxyPool) {
+    testingPoolId = pool.id;
+    try {
+      const res = await api.testProxyPool(pool.id);
+      if (res.ok) {
+        toasts.success(`${pool.name}: HTTP ${res.status} in ${res.elapsedMs}ms`);
+      } else {
+        toasts.error(`${pool.name}: ${res.error || `HTTP ${res.status}`}`);
       }
       await load();
     } catch (err) {
@@ -211,632 +428,388 @@
     }
   }
 
-  async function saveConnection(e: SubmitEvent) {
-    e.preventDefault();
-    if (connSaving) return;
-    connSaving = true;
+  async function removePool(pool: ProxyPool) {
+    if (!confirm(`Delete proxy pool "${pool.name}"?`)) return;
     try {
-      const providerId =
-        connProvider === '__custom__' ? connCustomProvider.trim() : connProvider;
-      const priorityNum = Number.parseInt(connPriority, 10);
-
-      if (editingConnId) {
-        const patch: Record<string, unknown> = {
-          name: connName.trim() || undefined,
-          priority: Number.isFinite(priorityNum) ? priorityNum : 1,
-          defaultModel: connDefaultModel.trim() || null,
-          connectionProxyEnabled: connProxyEnabled,
-          connectionProxyUrl: connProxyUrl.trim(),
-          connectionNoProxy: connNoProxy.trim(),
-          providerSpecificData: { proxyPoolId: connProxyPoolId.trim() || '' }
-        };
-        if (connApiKey.trim()) {
-          patch.apiKey = connApiKey.trim();
-        }
-        await api.updateProvider(editingConnId, patch);
-        toasts.success('Connection updated');
-      } else {
-        const payload: Record<string, unknown> = {
-          provider: providerId,
-          name: connName.trim() || undefined,
-          apiKey: connApiKey.trim() || undefined,
-          priority: Number.isFinite(priorityNum) ? priorityNum : 1,
-          defaultModel: connDefaultModel.trim() || undefined,
-          connectionProxyEnabled: connProxyEnabled,
-          connectionProxyUrl: connProxyUrl.trim(),
-          connectionNoProxy: connNoProxy.trim(),
-          providerSpecificData: connProxyPoolId.trim()
-            ? { proxyPoolId: connProxyPoolId.trim() }
-            : {}
-        };
-        await api.createProvider(payload);
-        toasts.success('Connection added');
-      }
-      showConnForm = false;
-      editingConnId = null;
+      await api.deleteProxyPool(pool.id);
+      toasts.success('Proxy pool removed');
       await load();
     } catch (err) {
-      toasts.error(err instanceof ApiError ? err.message : 'Failed to save connection');
-    } finally {
-      connSaving = false;
+      toasts.error(err instanceof Error ? err.message : 'Failed to delete proxy pool');
     }
   }
 
-  async function toggleConnActive(c: ProviderConnection) {
-    try {
-      await api.updateProvider(c.id, { isActive: !c.isActive });
-      connections = connections.map((item) =>
-        item.id === c.id ? { ...item, isActive: !c.isActive } : item
-      );
-      toasts.success(c.isActive ? 'Connection disabled' : 'Connection enabled');
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to update status');
-    }
-  }
-
-  async function removeConnection(id: string) {
-    try {
-      await api.deleteProvider(id);
-      confirmDeleteConnId = null;
-      toasts.success('Connection deleted');
-      await load();
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to delete connection');
-    }
-  }
-
-  function openNewNode() {
-    editingNodeId = null;
-    nodeType = 'openai-compatible';
-    nodeApiType = 'chat';
-    nodeName = '';
-    nodePrefix = '';
-    nodeBaseUrl = 'https://api.openai.com/v1';
-    showNodeForm = true;
-  }
-
-  function openEditNode(n: ProviderNode) {
-    editingNodeId = n.id;
-    nodeType = (n.type as typeof nodeType) || 'openai-compatible';
-    nodeApiType = (n.apiType as 'chat' | 'responses') || 'chat';
-    nodeName = n.name;
-    nodePrefix = n.prefix;
-    nodeBaseUrl = n.baseUrl;
-    showNodeForm = true;
-  }
-
-  function handleNodeTypeChange(nextType: typeof nodeType) {
-    nodeType = nextType;
-    if (!editingNodeId) {
-      nodeBaseUrl =
-        nextType === 'anthropic-compatible'
-          ? 'https://api.anthropic.com/v1'
-          : 'https://api.openai.com/v1';
-    }
-  }
-
-  async function saveNode(e: SubmitEvent) {
-    e.preventDefault();
-    if (nodeSaving) return;
-    nodeSaving = true;
-    try {
-      const payload: Record<string, unknown> = {
-        type: nodeType,
-        name: nodeName.trim(),
-        prefix: nodePrefix.trim(),
-        baseUrl: nodeBaseUrl.trim()
-      };
-      if (nodeType === 'openai-compatible') {
-        payload.apiType = nodeApiType;
-      }
-      if (editingNodeId) {
-        await api.updateNode(editingNodeId, payload);
-        toasts.success('Provider node updated');
-      } else {
-        await api.createNode(payload);
-        toasts.success('Provider node created');
-      }
-      showNodeForm = false;
-      editingNodeId = null;
-      await load();
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to save provider node');
-    } finally {
-      nodeSaving = false;
-    }
-  }
-
-  async function removeNode(id: string) {
-    try {
-      await api.deleteNode(id);
-      confirmDeleteNodeId = null;
-      toasts.success('Provider node deleted');
-      await load();
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to delete provider node');
-    }
-  }
-
-  async function runBatchTest() {
-    if (batchTesting) return;
-    batchTesting = true;
-    try {
-      const res = await api.testBatch('all');
-      toasts.success(
-        `Batch test finished: ${res.summary.passed}/${res.summary.total} passed`
-      );
-      await load();
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Batch test failed');
-    } finally {
-      batchTesting = false;
-    }
-  }
-
-  async function saveImportedToken(e: SubmitEvent) {
-    e.preventDefault();
-    if (importSaving) return;
-    importSaving = true;
-    try {
-      if (importProvider === 'codex' && !importRefreshToken.trim()) {
-        await api.codexImportToken(importAccessToken.trim(), importName.trim() || undefined);
-      } else {
-        await api.importOAuthToken({
-          provider: importProvider,
-          name: importName.trim() || undefined,
-          accessToken: importAccessToken.trim() || undefined,
-          refreshToken: importRefreshToken.trim() || undefined,
-          projectId: importProjectId.trim() || undefined
-        });
-      }
-      toasts.success(`Imported ${importProvider} token`);
-      showImportForm = false;
-      importName = '';
-      importAccessToken = '';
-      importRefreshToken = '';
-      importProjectId = '';
-      await load();
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Token import failed');
-    } finally {
-      importSaving = false;
-    }
-  }
-
-  function isCoolingDown(c: ProviderConnection): boolean {
-    if (!c.rateLimitedUntil) return false;
-    const until = Date.parse(c.rateLimitedUntil);
-    return Number.isFinite(until) && until > Date.now();
-  }
+  onMount(load);
 </script>
 
+<svelte:head>
+  <title>Providers · 9Router</title>
+</svelte:head>
+
 <div class="space-y-5">
-  <div class="flex flex-wrap items-center justify-between gap-3">
+  <div class="flex flex-wrap items-end justify-between gap-3">
     <div>
-      <h1 class="text-xl font-semibold tracking-tight text-ink">Providers</h1>
-      <p class="mt-0.5 text-sm text-muted">
-        Upstream accounts, API keys, priority ordering, and custom compatible provider nodes.
+      <h1 class="text-xl font-semibold tracking-tight text-ink">Providers &amp; Upstream Pools</h1>
+      <p class="mt-0.5 text-sm text-ink-secondary">
+        Manage prioritized API keys, OAuth seats, OpenAI/Anthropic-compatible nodes, and proxy pools.
       </p>
     </div>
 
-    <div class="flex items-center gap-2">
-      {#if tab === 'connections'}
+    <div class="inline-flex rounded-lg border border-border bg-panel p-0.5 text-xs">
+      {#each [
+        { id: 'connections', label: `Connections (${connections.length})` },
+        { id: 'nodes', label: `Custom Nodes (${nodes.length})` },
+        { id: 'pools', label: `Proxy Pools (${proxyPools.length})` }
+      ] as tab}
         <button
           type="button"
-          onclick={runBatchTest}
-          disabled={batchTesting || connections.length === 0}
-          class="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-strong hover:text-ink disabled:opacity-50"
+          class="rounded-md px-3 py-1.5 font-medium transition-colors"
+          class:bg-accent={activeTab === tab.id}
+          class:text-accent-ink={activeTab === tab.id}
+          class:text-subtle={activeTab !== tab.id}
+          class:hover:text-ink={activeTab !== tab.id}
+          onclick={() => (activeTab = tab.id as 'connections' | 'nodes' | 'pools')}
         >
-          <Icon name="refresh" size={14} />
-          <span>{batchTesting ? 'Testing…' : 'Test All'}</span>
+          {tab.label}
         </button>
+      {/each}
+    </div>
+  </div>
+
+  {#if activeTab === 'connections'}
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          onclick={() => (showImportForm = !showImportForm)}
-          class="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-strong hover:text-ink"
-        >
-          <Icon name="key" size={14} />
-          <span>Import Token</span>
-        </button>
-        <button
-          type="button"
-          onclick={openNewConn}
-          class="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent-hover"
+          class="btn btn-primary btn-sm"
+          onclick={() => {
+            showAddConn = !showAddConn;
+            showOAuthImport = false;
+            editingConn = null;
+          }}
         >
           <Icon name="plus" size={14} />
           <span>Add Connection</span>
         </button>
-      {:else if tab === 'nodes'}
         <button
           type="button"
-          onclick={openNewNode}
-          class="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent-hover"
+          class="btn btn-secondary btn-sm"
+          onclick={() => {
+            showOAuthImport = !showOAuthImport;
+            showAddConn = false;
+            editingConn = null;
+          }}
         >
-          <Icon name="plus" size={14} />
-          <span>Add Custom Node</span>
+          <Icon name="upload" size={14} />
+          <span>Import OAuth / JWT</span>
         </button>
-      {:else}
         <button
           type="button"
-          onclick={openNewPool}
-          class="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent-hover"
+          class="btn btn-secondary btn-sm"
+          disabled={batchTesting || connections.length === 0}
+          onclick={runBatchTest}
         >
-          <Icon name="plus" size={14} />
-          <span>Add Proxy Pool</span>
+          <Icon name="zap" size={14} />
+          <span>{batchTesting ? 'Testing…' : 'Test All Active'}</span>
         </button>
-      {/if}
+      </div>
+
+      <button type="button" class="btn btn-secondary btn-sm" disabled={loading} onclick={load}>
+        <Icon name="refresh" size={14} class={loading ? 'animate-spin' : ''} />
+        <span>Refresh</span>
+      </button>
     </div>
-  </div>
 
-  <!-- Tabs -->
-  <div class="flex items-center gap-1 border-b border-border">
-    <button
-      type="button"
-      onclick={() => (tab = 'connections')}
-      class="border-b-2 px-3 py-2 text-sm font-medium transition-colors"
-      class:border-accent={tab === 'connections'}
-      class:text-ink={tab === 'connections'}
-      class:border-transparent={tab !== 'connections'}
-      class:text-muted={tab !== 'connections'}
-    >
-      Connections
-      <span class="ml-1.5 font-mono text-xs text-subtle tabular-nums">{connections.length}</span>
-    </button>
-    <button
-      type="button"
-      onclick={() => (tab = 'nodes')}
-      class="border-b-2 px-3 py-2 text-sm font-medium transition-colors"
-      class:border-accent={tab === 'nodes'}
-      class:text-ink={tab === 'nodes'}
-      class:border-transparent={tab !== 'nodes'}
-      class:text-muted={tab !== 'nodes'}
-    >
-      Custom Nodes
-      <span class="ml-1.5 font-mono text-xs text-subtle tabular-nums">{nodes.length}</span>
-    </button>
-    <button
-      type="button"
-      onclick={() => (tab = 'pools')}
-      class="border-b-2 px-3 py-2 text-sm font-medium transition-colors"
-      class:border-accent={tab === 'pools'}
-      class:text-ink={tab === 'pools'}
-      class:border-transparent={tab !== 'pools'}
-      class:text-muted={tab !== 'pools'}
-    >
-      Proxy Pools
-      <span class="ml-1.5 font-mono text-xs text-subtle tabular-nums">{pools.length}</span>
-    </button>
-  </div>
+    {#if batchSummary}
+      <div class="sheet-subtle flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
+        <span>
+          Batch probe completed: <strong class="text-success tnum">{batchSummary.passed} passed</strong>,
+          <strong class="text-danger tnum">{batchSummary.failed} failed</strong> out of
+          <strong class="tnum">{batchSummary.total}</strong> active connections.
+        </span>
+        <button
+          type="button"
+          class="text-subtle hover:text-ink"
+          onclick={() => (batchSummary = null)}
+        >
+          Dismiss
+        </button>
+      </div>
+    {/if}
 
-  {#if tab === 'connections'}
-    {#if showImportForm}
-      <form
-        onsubmit={saveImportedToken}
-        class="space-y-4 rounded-lg border border-border-strong bg-panel p-4"
-      >
-        <div class="flex items-center justify-between">
-          <div>
-            <h2 class="text-sm font-semibold text-ink">Import OAuth / Access Token</h2>
-            <p class="mt-0.5 text-xs text-muted">
-              Import existing ChatGPT/Codex JWT tokens, Claude/Gemini OAuth tokens, or Kiro/GitHub credentials.
-            </p>
-          </div>
+    {#if showAddConn}
+      <form class="sheet space-y-4 p-5" onsubmit={createConnection}>
+        <div class="flex items-center justify-between border-b border-border pb-3">
+          <h2 class="text-sm font-semibold text-ink">New Provider Connection</h2>
           <button
             type="button"
-            onclick={() => (showImportForm = false)}
-            class="text-subtle hover:text-ink"
-            aria-label="Close import form"
+            class="btn btn-ghost btn-sm h-7 w-7 px-0"
+            onclick={() => (showAddConn = false)}
           >
-            <Icon name="x" size={16} />
+            <Icon name="x" size={14} />
           </button>
         </div>
 
-        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <div>
-            <label for="import-provider" class="mb-1 block text-xs font-medium text-muted">
-              Provider
-            </label>
-            <select
-              id="import-provider"
-              bind:value={importProvider}
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-xs text-ink"
-            >
-              <option value="codex">Codex (ChatGPT)</option>
-              <option value="claude">Claude (OAuth)</option>
-              <option value="gemini-cli">Gemini CLI</option>
-              <option value="antigravity">Antigravity</option>
-              <option value="github">GitHub Copilot</option>
-              <option value="kiro">Kiro</option>
-              <option value="cursor">Cursor</option>
-              <option value="iflow">iFlow</option>
-              <option value="zed">Zed</option>
+            <label class="label" for="add-prov">Provider</label>
+            <select id="add-prov" class="field" bind:value={connProvider}>
+              {#each POPULAR_PROVIDERS as p}
+                <option value={p.id}>{p.label}</option>
+              {/each}
+              {#each nodes as n}
+                <option value={n.id}>Custom: {n.name} ({n.prefix})</option>
+              {/each}
             </select>
           </div>
-
           <div>
-            <label for="import-name" class="mb-1 block text-xs font-medium text-muted">
-              Display Name (optional)
-            </label>
+            <label class="label" for="add-custom-prov">Or Registry Provider ID</label>
             <input
-              id="import-name"
-              type="text"
-              bind:value={importName}
-              placeholder="e.g. Work Account"
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-xs text-ink"
+              id="add-custom-prov"
+              class="field font-mono"
+              placeholder="e.g. moonshot, siliconflow"
+              bind:value={connCustomProvider}
             />
           </div>
-
           <div>
-            <label for="import-project" class="mb-1 block text-xs font-medium text-muted">
-              Project ID (optional, Google)
-            </label>
+            <label class="label" for="add-name">Connection Label</label>
             <input
-              id="import-project"
-              type="text"
-              bind:value={importProjectId}
-              placeholder="gcp-project-id"
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-xs text-ink"
+              id="add-name"
+              class="field"
+              placeholder="e.g. Primary Prod Key"
+              bind:value={connName}
+            />
+          </div>
+          <div class="sm:col-span-2">
+            <label class="label" for="add-key">API Key (or Bedrock accessKeyId:secretAccessKey)</label>
+            <input
+              id="add-key"
+              type="password"
+              class="field font-mono"
+              placeholder="sk-..."
+              bind:value={connApiKey}
+            />
+          </div>
+          <div>
+            <label class="label" for="add-priority">Priority (1 = first)</label>
+            <input
+              id="add-priority"
+              type="number"
+              min="1"
+              class="field font-mono tnum"
+              bind:value={connPriority}
+            />
+          </div>
+          <div>
+            <label class="label" for="add-model">Default Model (optional)</label>
+            <input
+              id="add-model"
+              class="field font-mono"
+              placeholder="e.g. gpt-4o"
+              bind:value={connDefaultModel}
+            />
+          </div>
+          <div class="sm:col-span-2">
+            <Toggle
+              bind:checked={connProxyEnabled}
+              label="Per-connection outbound proxy"
+              description="Route only this seat through a dedicated HTTP/SOCKS proxy URL"
             />
           </div>
         </div>
 
-        <div class="grid gap-3 sm:grid-cols-2">
-          <div>
-            <label for="import-access" class="mb-1 block text-xs font-medium text-muted">
-              Access Token / JWT
-            </label>
-            <input
-              id="import-access"
-              type="password"
-              required
-              bind:value={importAccessToken}
-              placeholder="Paste access token…"
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-xs text-ink"
-            />
+        {#if connProxyEnabled}
+          <div class="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label class="label" for="add-proxy-url">Proxy URL</label>
+              <input
+                id="add-proxy-url"
+                class="field font-mono"
+                placeholder="http://127.0.0.1:7890"
+                bind:value={connProxyUrl}
+                required
+              />
+            </div>
+            <div>
+              <label class="label" for="add-no-proxy">NO_PROXY hosts (optional)</label>
+              <input
+                id="add-no-proxy"
+                class="field font-mono"
+                placeholder="localhost,127.0.0.1"
+                bind:value={connNoProxy}
+              />
+            </div>
           </div>
-          <div>
-            <label for="import-refresh" class="mb-1 block text-xs font-medium text-muted">
-              Refresh Token (optional)
-            </label>
-            <input
-              id="import-refresh"
-              type="password"
-              bind:value={importRefreshToken}
-              placeholder="Paste refresh token for background renewal…"
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-xs text-ink"
-            />
-          </div>
-        </div>
+        {/if}
 
-        <div class="flex justify-end gap-2">
+        <div class="flex flex-wrap items-center justify-end gap-2 border-t border-border pt-3">
           <button
             type="button"
-            onclick={() => (showImportForm = false)}
-            class="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted hover:text-ink"
+            class="btn btn-secondary btn-sm"
+            disabled={validatingConn}
+            onclick={validateNewConnection}
           >
-            Cancel
+            <Icon name="shield" size={13} />
+            <span>{validatingConn ? 'Validating…' : 'Validate Credentials'}</span>
           </button>
-          <button
-            type="submit"
-            disabled={importSaving}
-            class="rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
-          >
-            {importSaving ? 'Importing…' : 'Import Token'}
+          <button type="submit" class="btn btn-primary btn-sm" disabled={savingConn}>
+            <span>{savingConn ? 'Saving…' : 'Save Connection'}</span>
           </button>
         </div>
       </form>
     {/if}
 
-    <!-- Inline Add / Edit Connection Panel -->
-    {#if showConnForm}
-      <form
-        onsubmit={saveConnection}
-        class="space-y-4 rounded-lg border border-border-strong bg-panel p-4"
-      >
-        <div class="flex items-center justify-between">
+    {#if showOAuthImport}
+      <form class="sheet space-y-4 p-5" onsubmit={submitOAuthImport}>
+        <div class="flex items-center justify-between border-b border-border pb-3">
+          <h2 class="text-sm font-semibold text-ink">Import OAuth / Codex JWT Token</h2>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm h-7 w-7 px-0"
+            onclick={() => (showOAuthImport = false)}
+          >
+            <Icon name="x" size={14} />
+          </button>
+        </div>
+
+        <div class="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label class="label" for="oauth-prov">Provider</label>
+            <select id="oauth-prov" class="field" bind:value={oauthProvider}>
+              <option value="codex">OpenAI Codex (JWT)</option>
+              <option value="claude">Claude Code (OAuth)</option>
+              <option value="gemini-cli">Gemini CLI (OAuth)</option>
+              <option value="antigravity">Antigravity (OAuth)</option>
+              <option value="github">GitHub Copilot (OAuth)</option>
+              <option value="qwen">Qwen Code (OAuth)</option>
+              <option value="kiro">Kiro (OAuth)</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="oauth-name">Display Label</label>
+            <input id="oauth-name" class="field" placeholder="Seat label" bind:value={oauthName} />
+          </div>
+          <div class="sm:col-span-2">
+            <label class="label" for="oauth-token">Access Token / JWT</label>
+            <textarea
+              id="oauth-token"
+              rows="3"
+              class="field font-mono text-xs"
+              placeholder="Paste access token or JWT payload"
+              bind:value={oauthAccessToken}
+              required
+            ></textarea>
+          </div>
+          {#if oauthProvider !== 'codex'}
+            <div>
+              <label class="label" for="oauth-refresh">Refresh Token (optional)</label>
+              <input
+                id="oauth-refresh"
+                type="password"
+                class="field font-mono"
+                bind:value={oauthRefreshToken}
+              />
+            </div>
+            <div>
+              <label class="label" for="oauth-email">Account Email (optional)</label>
+              <input id="oauth-email" class="field" bind:value={oauthEmail} />
+            </div>
+          {/if}
+        </div>
+
+        <div class="flex justify-end gap-2 border-t border-border pt-3">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            onclick={() => (showOAuthImport = false)}
+          >
+            Cancel
+          </button>
+          <button type="submit" class="btn btn-primary btn-sm" disabled={importingOAuth}>
+            {importingOAuth ? 'Importing…' : 'Import Token'}
+          </button>
+        </div>
+      </form>
+    {/if}
+
+    {#if editingConn}
+      <form class="sheet space-y-4 p-5" onsubmit={saveEdit}>
+        <div class="flex items-center justify-between border-b border-border pb-3">
           <h2 class="text-sm font-semibold text-ink">
-            {editingConnId ? 'Edit Connection' : 'Add Provider Connection'}
+            Edit Connection — <span class="font-mono">{editingConn.provider}</span>
           </h2>
           <button
             type="button"
-            onclick={() => (showConnForm = false)}
-            class="text-subtle hover:text-ink"
-            aria-label="Close form"
+            class="btn btn-ghost btn-sm h-7 w-7 px-0"
+            onclick={() => (editingConn = null)}
           >
-            <Icon name="x" size={16} />
+            <Icon name="x" size={14} />
           </button>
         </div>
 
-        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {#if !editingConnId}
-            <div>
-              <label for="conn-provider" class="mb-1 block text-xs font-medium text-muted">
-                Provider
-              </label>
-              <select
-                id="conn-provider"
-                bind:value={connProvider}
-                class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-              >
-                <optgroup label="Built-in Providers">
-                  {#each BUILTIN_PROVIDERS as p (p.id)}
-                    <option value={p.id}>{p.label} ({p.id})</option>
-                  {/each}
-                </optgroup>
-                {#if nodes.length > 0}
-                  <optgroup label="Custom Provider Nodes">
-                    {#each nodes as n (n.id)}
-                      <option value={n.id}>{n.name} ({n.prefix})</option>
-                    {/each}
-                  </optgroup>
-                {/if}
-                <option value="__custom__">Other registered provider ID…</option>
-              </select>
-            </div>
-          {/if}
-
-          {#if !editingConnId && connProvider === '__custom__'}
-            <div>
-              <label for="conn-custom-provider" class="mb-1 block text-xs font-medium text-muted">
-                Provider ID
-              </label>
+        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div>
+            <label class="label" for="edit-name">Label</label>
+            <input id="edit-name" class="field" bind:value={editName} />
+          </div>
+          <div>
+            <label class="label" for="edit-prio">Priority</label>
+            <input id="edit-prio" type="number" min="1" class="field font-mono" bind:value={editPriority} />
+          </div>
+          <div>
+            <label class="label" for="edit-model">Default Model</label>
+            <input id="edit-model" class="field font-mono" bind:value={editDefaultModel} />
+          </div>
+          {#if editingConn.authType === 'apikey'}
+            <div class="sm:col-span-2">
+              <label class="label" for="edit-key">Rotate API Key (leave blank to keep current)</label>
               <input
-                id="conn-custom-provider"
-                type="text"
-                required
-                bind:value={connCustomProvider}
-                placeholder="e.g. azure, bedrock, vertex"
-                class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
+                id="edit-key"
+                type="password"
+                class="field font-mono"
+                placeholder="Enter new key to rotate"
+                bind:value={editApiKey}
               />
             </div>
           {/if}
-
           <div>
-            <label for="conn-name" class="mb-1 block text-xs font-medium text-muted">
-              Display Name
-            </label>
-            <input
-              id="conn-name"
-              type="text"
-              bind:value={connName}
-              placeholder="e.g. Primary OpenAI"
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-            />
+            <Toggle bind:checked={editActive} label="Active in routing" />
           </div>
-
-          <div>
-            <label for="conn-apikey" class="mb-1 block text-xs font-medium text-muted">
-              {editingConnId ? 'API Key (leave blank to keep current)' : 'API Key'}
-            </label>
-            <input
-              id="conn-apikey"
-              type="password"
-              bind:value={connApiKey}
-              required={!editingConnId && connProvider !== 'ollama-local'}
-              placeholder={editingConnId ? '••••••••' : 'sk-...'}
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
-            />
+          <div class="sm:col-span-2">
+            <Toggle bind:checked={editProxyEnabled} label="Connection proxy enabled" />
           </div>
-
-          <div>
-            <label for="conn-priority" class="mb-1 block text-xs font-medium text-muted">
-              Priority (lower runs first)
-            </label>
-            <input
-              id="conn-priority"
-              type="number"
-              min="1"
-              max="999"
-              bind:value={connPriority}
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink tabular-nums"
-            />
-          </div>
-
-          <div>
-            <label for="conn-default-model" class="mb-1 block text-xs font-medium text-muted">
-              Default Model (optional)
-            </label>
-            <input
-              id="conn-default-model"
-              type="text"
-              bind:value={connDefaultModel}
-              placeholder="e.g. gpt-4o"
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
-            />
-          </div>
-        </div>
-
-        <div class="border-t border-border pt-3 space-y-3">
-          {#if pools.length > 0}
-            <div class="max-w-sm">
-              <label for="conn-proxy-pool" class="mb-1 block text-xs font-medium text-muted">
-                Bind Proxy Pool (optional)
-              </label>
-              <select
-                id="conn-proxy-pool"
-                bind:value={connProxyPoolId}
-                class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-              >
-                <option value="">None (use direct or global proxy)</option>
-                {#each pools as pool (pool.id)}
-                  <option value={pool.id}>{pool.name} ({pool.type})</option>
-                {/each}
-              </select>
-            </div>
-          {/if}
-
-          <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-muted">
-            <input type="checkbox" bind:checked={connProxyEnabled} class="rounded border-border" />
-            <span>Use per-connection outbound proxy</span>
-          </label>
-
-          {#if connProxyEnabled}
-            <div class="mt-3 grid gap-3 sm:grid-cols-2">
-              <div>
-                <label for="conn-proxy-url" class="mb-1 block text-xs font-medium text-muted">
-                  Proxy URL
-                </label>
-                <input
-                  id="conn-proxy-url"
-                  type="url"
-                  required
-                  bind:value={connProxyUrl}
-                  placeholder="http://127.0.0.1:7890"
-                  class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
-                />
-              </div>
-              <div>
-                <label for="conn-no-proxy" class="mb-1 block text-xs font-medium text-muted">
-                  No-Proxy Hosts (comma-separated)
-                </label>
-                <input
-                  id="conn-no-proxy"
-                  type="text"
-                  bind:value={connNoProxy}
-                  placeholder="localhost,127.0.0.1"
-                  class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
-                />
-              </div>
+          {#if editProxyEnabled}
+            <div>
+              <label class="label" for="edit-proxy">Proxy URL</label>
+              <input id="edit-proxy" class="field font-mono" bind:value={editProxyUrl} required />
             </div>
           {/if}
         </div>
 
-        <div class="flex items-center justify-end gap-2">
-          <button
-            type="button"
-            onclick={() => (showConnForm = false)}
-            class="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted hover:text-ink"
-          >
+        <div class="flex justify-end gap-2 border-t border-border pt-3">
+          <button type="button" class="btn btn-secondary btn-sm" onclick={() => (editingConn = null)}>
             Cancel
           </button>
-          <button
-            type="submit"
-            disabled={connSaving}
-            class="rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
-          >
-            {connSaving ? 'Saving…' : editingConnId ? 'Save Changes' : 'Create Connection'}
+          <button type="submit" class="btn btn-primary btn-sm" disabled={savingConn}>
+            {savingConn ? 'Saving…' : 'Save Changes'}
           </button>
         </div>
       </form>
     {/if}
 
-    <!-- Connections Table -->
-    <section class="overflow-hidden rounded-lg border border-border bg-panel">
+    <section class="sheet overflow-hidden">
       {#if loading}
-        <div class="space-y-2 p-4">
-          <div class="h-10 animate-pulse rounded bg-elevated"></div>
-          <div class="h-10 animate-pulse rounded bg-elevated"></div>
-        </div>
-      {:else if connections.length === 0}
-        <div class="px-4 py-10 text-center">
+        <div class="px-6 py-10 text-center text-sm text-subtle">Loading connections…</div>
+      {:else if sortedConnections.length === 0}
+        <div class="px-6 py-12 text-center">
           <p class="text-sm font-medium text-ink">No provider connections configured</p>
-          <p class="mt-1 text-xs text-muted">
-            Add an OpenAI, Anthropic, Gemini, DeepSeek, Ollama, or custom compatible account to start routing requests.
+          <p class="mt-1 text-xs text-subtle">
+            Add your first API key or import an OAuth seat to start routing traffic through 9Router.
           </p>
           <button
             type="button"
-            onclick={openNewConn}
-            class="mt-4 inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
+            class="btn btn-primary btn-sm mt-4"
+            onclick={() => (showAddConn = true)}
           >
             <Icon name="plus" size={14} />
             <span>Add Connection</span>
@@ -845,123 +818,117 @@
       {:else}
         <div class="overflow-x-auto">
           <table class="w-full text-left text-xs">
-            <thead class="border-b border-border bg-elevated/60 text-subtle">
-              <tr>
-                <th class="px-4 py-2.5 font-medium">Connection</th>
-                <th class="px-4 py-2.5 font-medium">Provider</th>
-                <th class="px-4 py-2.5 font-medium">Auth</th>
-                <th class="px-4 py-2.5 text-right font-medium">Priority</th>
-                <th class="px-4 py-2.5 font-medium">Status</th>
-                <th class="px-4 py-2.5 text-right font-medium">Actions</th>
+            <thead>
+              <tr
+                class="border-b border-border bg-panel-subtle/70 text-[11px] font-semibold tracking-wide text-subtle uppercase"
+              >
+                <th class="w-20 px-4 py-2.5">Order</th>
+                <th class="px-3 py-2.5">Provider &amp; Seat</th>
+                <th class="hidden px-3 py-2.5 sm:table-cell">Auth</th>
+                <th class="px-3 py-2.5">Status</th>
+                <th class="px-4 py-2.5 text-right">Actions</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-border">
-              {#each connections as conn (conn.id)}
-                {@const cooling = isCoolingDown(conn)}
-                <tr class="hover:bg-elevated/40">
+              {#each sortedConnections as conn, idx (conn.id)}
+                {@const kind = connStatusKind(conn)}
+                <tr class="hover:bg-panel-subtle/60" class:opacity-60={!conn.isActive}>
                   <td class="px-4 py-3">
-                    <div class="font-medium text-ink">{conn.name || conn.provider}</div>
-                    {#if conn.defaultModel}
-                      <div class="mt-0.5 font-mono text-[11px] text-subtle">
-                        default: {conn.defaultModel}
-                      </div>
-                    {/if}
-                    {#if conn.lastError}
-                      <div class="mt-0.5 max-w-xs truncate text-[11px] text-danger" title={conn.lastError}>
-                        {conn.lastError}
-                      </div>
-                    {/if}
-                  </td>
-                  <td class="px-4 py-3 font-mono text-muted">{conn.provider}</td>
-                  <td class="px-4 py-3">
-                    <span class="rounded bg-elevated px-2 py-0.5 font-mono text-[11px] text-muted">
-                      {conn.authType}
-                    </span>
-                  </td>
-                  <td class="px-4 py-3 text-right font-mono text-muted tabular-nums">
-                    {conn.priority ?? 1}
-                  </td>
-                  <td class="px-4 py-3">
-                    <div class="flex items-center gap-2">
+                    <div class="inline-flex items-center gap-1">
+                      <span class="w-5 font-mono text-subtle tnum">#{idx + 1}</span>
                       <button
                         type="button"
-                        onclick={() => toggleConnActive(conn)}
-                        class="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors"
-                        class:border-success={conn.isActive && !cooling}
-                        class:text-success={conn.isActive && !cooling}
-                        class:border-warning={conn.isActive && cooling}
-                        class:text-warning={conn.isActive && cooling}
-                        class:border-border={!conn.isActive}
-                        class:text-subtle={!conn.isActive}
+                        class="btn btn-ghost btn-sm h-6 w-6 px-0"
+                        disabled={idx === 0}
+                        onclick={() => movePriority(idx, -1)}
+                        aria-label="Move priority up"
                       >
-                        <span
-                          class="h-1.5 w-1.5 rounded-full"
-                          class:bg-success={conn.isActive && !cooling}
-                          class:bg-warning={conn.isActive && cooling}
-                          class:bg-subtle={!conn.isActive}
-                        ></span>
-                        {#if !conn.isActive}
-                          Disabled
-                        {:else if cooling}
-                          Cooldown
-                        {:else}
-                          Active
-                        {/if}
+                        <Icon name="arrow-up" size={12} />
                       </button>
-                      {#if cooling && conn.rateLimitedUntil}
-                        <span class="text-[11px] text-subtle" title={conn.rateLimitedUntil}>
-                          until {formatTimestamp(conn.rateLimitedUntil)}
-                        </span>
-                      {/if}
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm h-6 w-6 px-0"
+                        disabled={idx === sortedConnections.length - 1}
+                        onclick={() => movePriority(idx, 1)}
+                        aria-label="Move priority down"
+                      >
+                        <Icon name="arrow-down" size={12} />
+                      </button>
                     </div>
                   </td>
-                  <td class="px-4 py-3 text-right">
-                    {#if confirmDeleteConnId === conn.id}
-                      <div class="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onclick={() => removeConnection(conn.id)}
-                          class="rounded bg-danger px-2 py-1 text-[11px] font-medium text-white"
-                        >
-                          Delete
-                        </button>
-                        <button
-                          type="button"
-                          onclick={() => (confirmDeleteConnId = null)}
-                          class="rounded border border-border px-2 py-1 text-[11px] text-muted hover:text-ink"
-                        >
-                          Cancel
-                        </button>
+
+                  <td class="px-3 py-3">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="font-mono text-[13px] font-semibold text-ink">
+                        {conn.provider}
+                      </span>
+                      <span class="text-ink-secondary">{conn.name || conn.email || 'Unnamed seat'}</span>
+                    </div>
+                    {#if conn.lastError}
+                      <div class="mt-0.5 max-w-md truncate font-mono text-[11px] text-danger">
+                        {conn.lastError}
                       </div>
-                    {:else}
-                      <div class="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          disabled={testingConnId === conn.id}
-                          onclick={() => testConnection(conn)}
-                          class="inline-flex h-7 items-center gap-1 rounded border border-border px-2 text-[11px] font-medium text-muted hover:border-border-strong hover:text-ink disabled:opacity-50"
-                          title="Test upstream connection"
-                        >
-                          {testingConnId === conn.id ? 'Testing…' : 'Test'}
-                        </button>
-                        <button
-                          type="button"
-                          onclick={() => openEditConn(conn)}
-                          class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-border-strong hover:text-ink"
-                          aria-label={`Edit ${conn.name || conn.provider}`}
-                        >
-                          <Icon name="edit" size={13} />
-                        </button>
-                        <button
-                          type="button"
-                          onclick={() => (confirmDeleteConnId = conn.id)}
-                          class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-danger hover:text-danger"
-                          aria-label={`Delete ${conn.name || conn.provider}`}
-                        >
-                          <Icon name="trash" size={13} />
-                        </button>
+                    {:else if conn.defaultModel}
+                      <div class="mt-0.5 font-mono text-[11px] text-subtle">
+                        Default: {conn.defaultModel}
                       </div>
                     {/if}
+                  </td>
+
+                  <td class="hidden px-3 py-3 sm:table-cell">
+                    <span class="pill pill-neutral font-mono uppercase">{conn.authType}</span>
+                  </td>
+
+                  <td class="px-3 py-3">
+                    <StatusPill
+                      status={kind}
+                      label={!conn.isActive ? 'Paused' : undefined}
+                    />
+                  </td>
+
+                  <td class="px-4 py-3 text-right">
+                    <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
+                      {#if kind === 'cooldown' || kind === 'degraded'}
+                        <button
+                          type="button"
+                          class="btn btn-secondary btn-sm"
+                          onclick={() => resetCooldown(conn)}
+                        >
+                          Reset
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        class="btn btn-secondary btn-sm"
+                        disabled={testingId === conn.id}
+                        onclick={() => testConnection(conn)}
+                      >
+                        {testingId === conn.id ? 'Testing…' : 'Test'}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-secondary btn-sm"
+                        onclick={() => toggleConnectionActive(conn)}
+                      >
+                        {conn.isActive ? 'Pause' : 'Enable'}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm h-7 w-7 px-0"
+                        onclick={() => startEdit(conn)}
+                        aria-label="Edit connection"
+                      >
+                        <Icon name="edit" size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-danger btn-sm h-7 w-7 px-0"
+                        onclick={() => removeConnection(conn)}
+                        aria-label="Delete connection"
+                      >
+                        <Icon name="trash" size={13} />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               {/each}
@@ -970,371 +937,235 @@
         </div>
       {/if}
     </section>
-  {:else if tab === 'nodes'}
-    <!-- Inline Add / Edit Custom Node Panel -->
-    {#if showNodeForm}
-      <form
-        onsubmit={saveNode}
-        class="space-y-4 rounded-lg border border-border-strong bg-panel p-4"
+  {:else if activeTab === 'nodes'}
+    <div class="flex items-center justify-between">
+      <button
+        type="button"
+        class="btn btn-primary btn-sm"
+        onclick={() => (showAddNode = !showAddNode)}
       >
-        <div class="flex items-center justify-between">
-          <h2 class="text-sm font-semibold text-ink">
-            {editingNodeId ? 'Edit Custom Provider Node' : 'Add Custom Provider Node'}
-          </h2>
-          <button
-            type="button"
-            onclick={() => (showNodeForm = false)}
-            class="text-subtle hover:text-ink"
-            aria-label="Close form"
-          >
-            <Icon name="x" size={16} />
-          </button>
-        </div>
+        <Icon name="plus" size={14} />
+        <span>Add Custom Node</span>
+      </button>
+      <button type="button" class="btn btn-secondary btn-sm" onclick={load}>
+        <Icon name="refresh" size={14} />
+        <span>Refresh</span>
+      </button>
+    </div>
 
-        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {#if !editingNodeId}
-            <div>
-              <label for="node-type" class="mb-1 block text-xs font-medium text-muted">
-                Protocol Type
-              </label>
-              <select
-                id="node-type"
-                value={nodeType}
-                onchange={(e) =>
-                  handleNodeTypeChange((e.currentTarget as HTMLSelectElement).value as typeof nodeType)}
-                class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-              >
-                <option value="openai-compatible">OpenAI Compatible</option>
-                <option value="anthropic-compatible">Anthropic Compatible</option>
-                <option value="custom-embedding">Custom Embedding</option>
-              </select>
-            </div>
-          {/if}
-
+    {#if showAddNode}
+      <form class="sheet space-y-4 p-5" onsubmit={createCustomNode}>
+        <h2 class="text-sm font-semibold text-ink">New OpenAI / Anthropic Compatible Node</h2>
+        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div>
+            <label class="label" for="node-type">Protocol Type</label>
+            <select id="node-type" class="field" bind:value={nodeType}>
+              <option value="openai-compatible">OpenAI-Compatible</option>
+              <option value="anthropic-compatible">Anthropic-Compatible</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="node-name">Display Name</label>
+            <input id="node-name" class="field" placeholder="e.g. Local vLLM" bind:value={nodeName} required />
+          </div>
+          <div>
+            <label class="label" for="node-prefix">Model Prefix</label>
+            <input id="node-prefix" class="field font-mono" placeholder="e.g. vllm" bind:value={nodePrefix} required />
+          </div>
+          <div class="sm:col-span-2">
+            <label class="label" for="node-url">Base URL</label>
+            <input
+              id="node-url"
+              class="field font-mono"
+              placeholder="http://127.0.0.1:8000/v1"
+              bind:value={nodeBaseUrl}
+              required
+            />
+          </div>
           {#if nodeType === 'openai-compatible'}
             <div>
-              <label for="node-apitype" class="mb-1 block text-xs font-medium text-muted">
-                API Endpoint Mode
-              </label>
-              <select
-                id="node-apitype"
-                bind:value={nodeApiType}
-                class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-              >
-                <option value="chat">Chat Completions (/chat/completions)</option>
-                <option value="responses">Responses API (/responses)</option>
+              <label class="label" for="node-apitype">API Surface</label>
+              <select id="node-apitype" class="field" bind:value={nodeApiType}>
+                <option value="chat">Chat Completions</option>
+                <option value="responses">Responses API</option>
               </select>
             </div>
           {/if}
-
-          <div>
-            <label for="node-name" class="mb-1 block text-xs font-medium text-muted">Name</label>
-            <input
-              id="node-name"
-              type="text"
-              required
-              bind:value={nodeName}
-              placeholder="e.g. Local vLLM"
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-            />
-          </div>
-
-          <div>
-            <label for="node-prefix" class="mb-1 block text-xs font-medium text-muted">
-              Model Prefix
-            </label>
-            <input
-              id="node-prefix"
-              type="text"
-              required
-              bind:value={nodePrefix}
-              placeholder="e.g. vllm"
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
-            />
-          </div>
-
           <div class="sm:col-span-2">
-            <label for="node-baseurl" class="mb-1 block text-xs font-medium text-muted">
-              Base URL
-            </label>
+            <label class="label" for="node-testkey">Optional Key for Endpoint Validation</label>
             <input
-              id="node-baseurl"
-              type="url"
-              required
-              bind:value={nodeBaseUrl}
-              placeholder="https://api.example.com/v1"
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
+              id="node-testkey"
+              type="password"
+              class="field font-mono"
+              placeholder="Used only when clicking Validate"
+              bind:value={nodeTestKey}
             />
           </div>
         </div>
-
-        <div class="flex items-center justify-end gap-2">
+        <div class="flex justify-end gap-2 border-t border-border pt-3">
           <button
             type="button"
-            onclick={() => (showNodeForm = false)}
-            class="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted hover:text-ink"
+            class="btn btn-secondary btn-sm"
+            disabled={validatingNode || !nodeBaseUrl.trim()}
+            onclick={validateCustomNode}
           >
-            Cancel
+            {validatingNode ? 'Validating…' : 'Validate Endpoint'}
           </button>
-          <button
-            type="submit"
-            disabled={nodeSaving}
-            class="rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
-          >
-            {nodeSaving ? 'Saving…' : editingNodeId ? 'Save Node' : 'Create Node'}
+          <button type="submit" class="btn btn-primary btn-sm" disabled={savingNode}>
+            {savingNode ? 'Saving…' : 'Create Node'}
           </button>
         </div>
       </form>
     {/if}
 
-    <!-- Custom Nodes Table -->
-    <section class="overflow-hidden rounded-lg border border-border bg-panel">
-      {#if loading}
-        <div class="space-y-2 p-4">
-          <div class="h-10 animate-pulse rounded bg-elevated"></div>
-        </div>
-      {:else if nodes.length === 0}
-        <div class="px-4 py-10 text-center">
-          <p class="text-sm font-medium text-ink">No custom provider nodes</p>
-          <p class="mt-1 text-xs text-muted">
-            Register self-hosted vLLM, LiteLLM, or custom OpenAI/Anthropic-compatible endpoints, then bind API keys in Connections.
-          </p>
-          <button
-            type="button"
-            onclick={openNewNode}
-            class="mt-4 inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
-          >
-            <Icon name="plus" size={14} />
-            <span>Add Custom Node</span>
-          </button>
+    <section class="sheet overflow-hidden">
+      {#if nodes.length === 0}
+        <div class="px-6 py-10 text-center text-sm text-subtle">
+          No custom provider nodes configured. Add any OpenAI or Anthropic compatible base URL here.
         </div>
       {:else}
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-xs">
-            <thead class="border-b border-border bg-elevated/60 text-subtle">
-              <tr>
-                <th class="px-4 py-2.5 font-medium">Name</th>
-                <th class="px-4 py-2.5 font-medium">Prefix</th>
-                <th class="px-4 py-2.5 font-medium">Protocol</th>
-                <th class="px-4 py-2.5 font-medium">Base URL</th>
-                <th class="px-4 py-2.5 text-right font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-border">
-              {#each nodes as node (node.id)}
-                <tr class="hover:bg-elevated/40">
-                  <td class="px-4 py-3 font-medium text-ink">{node.name}</td>
-                  <td class="px-4 py-3 font-mono text-accent">{node.prefix}/</td>
-                  <td class="px-4 py-3">
-                    <span class="rounded bg-elevated px-2 py-0.5 font-mono text-[11px] text-muted">
-                      {node.type}{node.apiType ? `:${node.apiType}` : ''}
-                    </span>
-                  </td>
-                  <td class="px-4 py-3 font-mono text-muted">{node.baseUrl}</td>
-                  <td class="px-4 py-3 text-right">
-                    {#if confirmDeleteNodeId === node.id}
-                      <div class="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onclick={() => removeNode(node.id)}
-                          class="rounded bg-danger px-2 py-1 text-[11px] font-medium text-white"
-                        >
-                          Delete
-                        </button>
-                        <button
-                          type="button"
-                          onclick={() => (confirmDeleteNodeId = null)}
-                          class="rounded border border-border px-2 py-1 text-[11px] text-muted hover:text-ink"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    {:else}
-                      <div class="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onclick={() => openEditNode(node)}
-                          class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-border-strong hover:text-ink"
-                          aria-label={`Edit ${node.name}`}
-                        >
-                          <Icon name="edit" size={13} />
-                        </button>
-                        <button
-                          type="button"
-                          onclick={() => (confirmDeleteNodeId = node.id)}
-                          class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-danger hover:text-danger"
-                          aria-label={`Delete ${node.name}`}
-                        >
-                          <Icon name="trash" size={13} />
-                        </button>
-                      </div>
-                    {/if}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
+        <div class="divide-y divide-border">
+          {#each nodes as node (node.id)}
+            <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
+              <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                  <span class="font-semibold text-ink">{node.name}</span>
+                  <span class="pill pill-accent font-mono">{node.prefix}/*</span>
+                  <span class="pill pill-neutral font-mono">{node.type}</span>
+                </div>
+                <code class="mt-0.5 block truncate font-mono text-[11px] text-subtle">
+                  {node.baseUrl}
+                </code>
+              </div>
+              <button
+                type="button"
+                class="btn btn-danger btn-sm"
+                onclick={() => removeNode(node)}
+              >
+                <Icon name="trash" size={13} />
+                <span>Delete</span>
+              </button>
+            </div>
+          {/each}
         </div>
       {/if}
     </section>
   {:else}
-    <!-- Proxy Pools Tab -->
-    {#if showPoolForm}
-      <form onsubmit={savePool} class="space-y-4 rounded-lg border border-border-strong bg-panel p-4">
-        <div class="flex items-center justify-between">
-          <h2 class="text-sm font-semibold text-ink">
-            {editingPoolId ? 'Edit Proxy Pool' : 'Add Proxy Pool'}
-          </h2>
-          <button type="button" onclick={() => (showPoolForm = false)} class="text-subtle hover:text-ink">
-            <Icon name="x" size={16} />
-          </button>
-        </div>
+    <div class="flex items-center justify-between">
+      <button
+        type="button"
+        class="btn btn-primary btn-sm"
+        onclick={() => (showAddPool = !showAddPool)}
+      >
+        <Icon name="plus" size={14} />
+        <span>Add Proxy Pool</span>
+      </button>
+      <button type="button" class="btn btn-secondary btn-sm" onclick={load}>
+        <Icon name="refresh" size={14} />
+        <span>Refresh</span>
+      </button>
+    </div>
 
-        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+    {#if showAddPool}
+      <form class="sheet space-y-4 p-5" onsubmit={createPool}>
+        <h2 class="text-sm font-semibold text-ink">New Outbound Proxy Pool</h2>
+        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <div>
-            <label for="pool-name" class="mb-1 block text-xs font-medium text-muted">Name</label>
-            <input
-              id="pool-name"
-              type="text"
-              required
-              bind:value={poolName}
-              placeholder="e.g. US Residential Proxy"
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-            />
+            <label class="label" for="pool-name">Pool Name</label>
+            <input id="pool-name" class="field" placeholder="EU Egress" bind:value={poolName} required />
           </div>
           <div>
-            <label for="pool-type" class="mb-1 block text-xs font-medium text-muted">Type</label>
-            <select
-              id="pool-type"
-              bind:value={poolType}
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-            >
+            <label class="label" for="pool-type">Type</label>
+            <select id="pool-type" class="field" bind:value={poolType}>
               <option value="http">HTTP / HTTPS / SOCKS</option>
-              <option value="cloudflare">Cloudflare Relay</option>
-              <option value="vercel">Vercel Relay</option>
-              <option value="deno">Deno Relay</option>
-              <option value="netlify">Netlify Relay</option>
+              <option value="cloudflare">Cloudflare Worker</option>
+              <option value="vercel">Vercel Edge</option>
+              <option value="deno">Deno Deploy</option>
+              <option value="netlify">Netlify Edge</option>
             </select>
           </div>
           <div>
-            <label for="pool-url" class="mb-1 block text-xs font-medium text-muted">Proxy / Relay URL</label>
-            <input
-              id="pool-url"
-              type="url"
-              required
-              bind:value={poolUrl}
-              placeholder="http://127.0.0.1:7890"
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
-            />
+            <label class="label" for="pool-noproxy">NO_PROXY (optional)</label>
+            <input id="pool-noproxy" class="field font-mono" placeholder="localhost,127.0.0.1" bind:value={poolNoProxy} />
           </div>
           <div class="sm:col-span-2">
-            <label for="pool-noproxy" class="mb-1 block text-xs font-medium text-muted">No-Proxy Hosts</label>
+            <label class="label" for="pool-url">Proxy URL</label>
             <input
-              id="pool-noproxy"
-              type="text"
-              bind:value={poolNoProxy}
-              placeholder="localhost,127.0.0.1"
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink"
+              id="pool-url"
+              class="field font-mono"
+              placeholder="http://user:pass@proxy.example:8080"
+              bind:value={poolUrl}
+              required
             />
           </div>
-          <div class="flex items-end pb-2">
-            <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-muted">
-              <input type="checkbox" bind:checked={poolStrict} class="rounded border-border" />
-              <span>Strict proxy (never leak direct IP)</span>
-            </label>
+          <div>
+            <Toggle bind:checked={poolStrict} label="Strict proxy (fail closed)" />
           </div>
         </div>
-
-        <div class="flex justify-end gap-2">
-          <button type="button" onclick={() => (showPoolForm = false)} class="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted hover:text-ink">Cancel</button>
-          <button type="submit" disabled={poolSaving} class="rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50">
-            {poolSaving ? 'Saving…' : editingPoolId ? 'Save Pool' : 'Create Pool'}
+        <div class="flex justify-end gap-2 border-t border-border pt-3">
+          <button type="button" class="btn btn-secondary btn-sm" onclick={() => (showAddPool = false)}>
+            Cancel
+          </button>
+          <button type="submit" class="btn btn-primary btn-sm" disabled={savingPool}>
+            {savingPool ? 'Creating…' : 'Create Pool'}
           </button>
         </div>
       </form>
     {/if}
 
-    <section class="overflow-hidden rounded-lg border border-border bg-panel">
-      {#if pools.length === 0}
-        <div class="px-4 py-10 text-center">
-          <p class="text-sm font-medium text-ink">No proxy pools configured</p>
-          <p class="mt-1 text-xs text-muted">
-            Create reusable HTTP/SOCKS or edge relay proxy pools and bind them to provider connections.
-          </p>
-          <button
-            type="button"
-            onclick={openNewPool}
-            class="mt-4 inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
-          >
-            <Icon name="plus" size={14} />
-            <span>Add Proxy Pool</span>
-          </button>
+    <section class="sheet overflow-hidden">
+      {#if proxyPools.length === 0}
+        <div class="px-6 py-10 text-center text-sm text-subtle">
+          No proxy pools defined. Bind pools to connections or configure a global proxy in Settings.
         </div>
       {:else}
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-xs">
-            <thead class="border-b border-border bg-elevated/60 text-subtle">
-              <tr>
-                <th class="px-4 py-2.5 font-medium">Pool</th>
-                <th class="px-4 py-2.5 font-medium">Type</th>
-                <th class="px-4 py-2.5 font-medium">URL</th>
-                <th class="px-4 py-2.5 text-right font-medium">Bound</th>
-                <th class="px-4 py-2.5 font-medium">Status</th>
-                <th class="px-4 py-2.5 text-right font-medium">Actions</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-border">
-              {#each pools as pool (pool.id)}
-                <tr class="hover:bg-elevated/40">
-                  <td class="px-4 py-3">
-                    <div class="font-medium text-ink">{pool.name}</div>
-                    {#if pool.strictProxy}
-                      <span class="mt-0.5 inline-block rounded border border-warning/40 px-1.5 py-0.5 text-[10px] text-warning">strict</span>
-                    {/if}
-                  </td>
-                  <td class="px-4 py-3 font-mono text-muted">{pool.type}</td>
-                  <td class="px-4 py-3 font-mono text-muted">{pool.proxyUrl}</td>
-                  <td class="px-4 py-3 text-right font-mono text-muted tabular-nums">{pool.boundConnectionCount ?? 0}</td>
-                  <td class="px-4 py-3">
-                    <span
-                      class="rounded-full border px-2 py-0.5 text-[11px] font-medium"
-                      class:border-success={pool.isActive}
-                      class:text-success={pool.isActive}
-                      class:border-border={!pool.isActive}
-                      class:text-subtle={!pool.isActive}
-                    >
-                      {pool.testStatus || (pool.isActive ? 'active' : 'disabled')}
-                    </span>
-                  </td>
-                  <td class="px-4 py-3 text-right">
-                    {#if confirmDeletePoolId === pool.id}
-                      <div class="inline-flex items-center gap-1.5">
-                        <button type="button" onclick={() => removePool(pool.id)} class="rounded bg-danger px-2 py-1 text-[11px] font-medium text-white">Delete</button>
-                        <button type="button" onclick={() => (confirmDeletePoolId = null)} class="rounded border border-border px-2 py-1 text-[11px] text-muted">Cancel</button>
-                      </div>
-                    {:else}
-                      <div class="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          disabled={testingPoolId === pool.id}
-                          onclick={() => runPoolTest(pool)}
-                          class="inline-flex h-7 items-center rounded border border-border px-2 text-[11px] font-medium text-muted hover:text-ink disabled:opacity-50"
-                        >
-                          {testingPoolId === pool.id ? 'Testing…' : 'Test'}
-                        </button>
-                        <button type="button" onclick={() => openEditPool(pool)} class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:text-ink" aria-label={`Edit ${pool.name}`}>
-                          <Icon name="edit" size={13} />
-                        </button>
-                        <button type="button" onclick={() => (confirmDeletePoolId = pool.id)} class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-danger hover:text-danger" aria-label={`Delete ${pool.name}`}>
-                          <Icon name="trash" size={13} />
-                        </button>
-                      </div>
-                    {/if}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
+        <div class="divide-y divide-border">
+          {#each proxyPools as pool (pool.id)}
+            <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-semibold text-ink">{pool.name}</span>
+                  <span class="pill pill-neutral font-mono uppercase">{pool.type}</span>
+                  <StatusPill
+                    status={pool.testStatus === 'active'
+                      ? 'operational'
+                      : pool.testStatus === 'error'
+                        ? 'degraded'
+                        : 'catalog'}
+                    label={pool.testStatus || 'untested'}
+                  />
+                  {#if pool.boundConnectionCount}
+                    <span class="text-subtle tnum">{pool.boundConnectionCount} bound</span>
+                  {/if}
+                </div>
+                <code class="mt-0.5 block truncate font-mono text-[11px] text-subtle">
+                  {pool.proxyUrl}
+                </code>
+                {#if pool.lastTestedAt}
+                  <div class="mt-0.5 text-[11px] text-subtle">
+                    Last tested {formatTimestamp(pool.lastTestedAt)}
+                  </div>
+                {/if}
+              </div>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  disabled={testingPoolId === pool.id}
+                  onclick={() => testPool(pool)}
+                >
+                  {testingPoolId === pool.id ? 'Testing…' : 'Test'}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-danger btn-sm"
+                  onclick={() => removePool(pool)}
+                >
+                  <Icon name="trash" size={13} />
+                </button>
+              </div>
+            </div>
+          {/each}
         </div>
       {/if}
     </section>

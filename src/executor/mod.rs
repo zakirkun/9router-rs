@@ -3,6 +3,8 @@
 pub mod bedrock;
 pub mod default;
 pub mod http;
+pub mod providers;
+pub mod refresh_lock;
 
 pub use default::{
     is_antigravity_prompt_rejection, move_system_instruction_to_contents, refresh_with_retry,
@@ -97,9 +99,23 @@ pub struct ParsedUpstreamError {
 
 /// `parseUpstreamError(response)`: extract JSON `.error.message | .message | .error` or raw text.
 pub async fn parse_upstream_error(response: reqwest::Response) -> ParsedUpstreamError {
-    let status = response.status().as_u16();
+    let mut status = response.status().as_u16();
     let body_text = response.text().await.unwrap_or_default();
     let mut resets_at_ms = None;
+
+    if let Some((cb_status, cb_msg, cb_reset)) =
+        crate::executor::providers::parse_codebuddy_error(&body_text)
+    {
+        return ParsedUpstreamError {
+            status_code: cb_status,
+            message: cb_msg,
+            resets_at_ms: cb_reset,
+        };
+    }
+
+    if crate::executor::providers::is_minimax_quota_error(status, &body_text) {
+        status = 429;
+    }
 
     let message = if let Ok(json) = serde_json::from_str::<Value>(&body_text) {
         if let Some(ts) = json

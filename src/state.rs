@@ -7,6 +7,7 @@ use crate::db::Db;
 use crate::executor::HttpClients;
 use crate::routing::combo::ComboRotationState;
 use crate::routing::credentials::CredentialSelector;
+use crate::telemetry::LiveEventHub;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -20,6 +21,7 @@ pub struct AppState {
     pub login_limiter: Arc<LoginLimiter>,
     pub credentials: Arc<CredentialSelector>,
     pub combo_rotation: Arc<ComboRotationState>,
+    pub live_events: Arc<LiveEventHub>,
     pub shutdown_notify: Arc<Notify>,
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
@@ -35,6 +37,7 @@ impl AppState {
             login_limiter: Arc::new(LoginLimiter::new()),
             credentials: Arc::new(CredentialSelector::new()),
             combo_rotation: Arc::new(ComboRotationState::new()),
+            live_events: Arc::new(LiveEventHub::new()),
             shutdown_notify: Arc::new(Notify::new()),
             started_at: chrono::Utc::now(),
         }

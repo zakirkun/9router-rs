@@ -232,6 +232,64 @@ impl KeyAccessContext {
         }
     }
 
+    /// `enforceKeyAccessProvider(ctx, provider)` for search/fetch/media endpoints.
+    pub async fn enforce_provider(
+        &mut self,
+        db: &Db,
+        provider: &str,
+    ) -> Result<Option<Response>, DbError> {
+        if let Some(resp) = self.denied.take() {
+            return Ok(Some(resp));
+        }
+        if !self.restricted {
+            return Ok(None);
+        }
+        let canonical = registry::resolve_provider_alias(provider).to_ascii_lowercase();
+        let sets = self.allow_sets(db).await?;
+        let allowed = sets.providers.contains(&canonical)
+            || sets
+                .models
+                .iter()
+                .any(|m| m.starts_with(&format!("{canonical}/")));
+        if allowed {
+            Ok(None)
+        } else {
+            Ok(Some(error_response(
+                403,
+                &key_access_denied_message(provider),
+                &[],
+            )))
+        }
+    }
+
+    /// `filterAdapterModels(ctx, models)` so restricted API keys never silently route
+    /// to disallowed capacity-adapter fallback models.
+    pub async fn filter_adapter_models(
+        &mut self,
+        db: &Db,
+        models: Vec<String>,
+    ) -> Result<Vec<String>, DbError> {
+        if !self.restricted {
+            return Ok(models);
+        }
+        let sets = self.allow_sets(db).await?.clone();
+        let mut out = Vec::new();
+        for m in models {
+            let info = get_model_info(db, &m).await?;
+            let ok = match info.provider {
+                None => sets.combos.contains(&m.to_ascii_lowercase()),
+                Some(p) => {
+                    sets.models.contains(&canonical_model(&p, &info.model))
+                        || sets.providers.contains(&p.to_ascii_lowercase())
+                }
+            };
+            if ok {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
     /// `filterModelsListForKey(ctx, list)` for `GET /v1/models`.
     pub async fn filter_models(
         &mut self,

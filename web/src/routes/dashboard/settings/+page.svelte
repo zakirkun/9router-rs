@@ -1,86 +1,93 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from '$lib/api';
+  import Icon from '$lib/components/Icon.svelte';
+  import Toggle from '$lib/components/Toggle.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
+  import type { GatewaySettings } from '$lib/types';
 
   let loading = $state(true);
   let saving = $state(false);
+  let settings = $state<GatewaySettings>({});
 
-  // Settings form state
+  // Bound settings state
   let requireLogin = $state(true);
   let requireApiKey = $state(false);
-  let ccFilterNaming = $state(true);
   let fallbackStrategy = $state('fill-first');
   let stickyRoundRobinLimit = $state(3);
-  let comboStrategy = $state('priority');
-  let comboStickyRoundRobinLimit = $state(3);
+  let comboStrategy = $state('fallback');
+  let ccFilterNaming = $state(false);
+  let capacityAdapterEnabled = $state(false);
+  let enableObservability = $state(false);
+  let observabilityMaxRecords = $state(1000);
+  let enableRequestLogs = $state(false);
   let customPromptEnabled = $state(false);
   let customPrompt = $state('');
   let outboundProxyEnabled = $state(false);
   let outboundProxyUrl = $state('');
   let outboundNoProxy = $state('');
-  let enableObservability = $state(false);
   let testingProxy = $state(false);
-  let hasPassword = $state(false);
 
-  // Database export/import state
-  let dbPassword = $state('');
-  let dbBusy = $state(false);
-
-  // Password change state
+  // Password rotation
   let currentPassword = $state('');
   let newPassword = $state('');
-  let confirmPassword = $state('');
-  let savingPassword = $state(false);
+  let changingPassword = $state(false);
+
+  // Database export / import
+  let dbPassword = $state('');
+  let dbBusy = $state(false);
+  let importJson = $state('');
 
   async function load() {
     loading = true;
     try {
       const s = await api.getSettings();
-      requireLogin = s.requireLogin !== false;
-      requireApiKey = Boolean(s.requireApiKey);
-      ccFilterNaming = s.ccFilterNaming !== false;
-      fallbackStrategy = String(s.fallbackStrategy || 'fill-first');
+      settings = s;
+      requireLogin = s.requireLogin ?? true;
+      requireApiKey = s.requireApiKey ?? false;
+      fallbackStrategy = String(s.fallbackStrategy ?? 'fill-first');
       stickyRoundRobinLimit = Number(s.stickyRoundRobinLimit ?? 3);
-      comboStrategy = String(s.comboStrategy || 'priority');
-      comboStickyRoundRobinLimit = Number(s.comboStickyRoundRobinLimit ?? 3);
-      customPromptEnabled = Boolean(s.customPromptEnabled);
-      customPrompt = String(s.customPrompt || '');
-      outboundProxyEnabled = Boolean(s.outboundProxyEnabled);
-      outboundProxyUrl = String(s.outboundProxyUrl || '');
-      outboundNoProxy = String(s.outboundNoProxy || '');
+      comboStrategy = String(s.comboStrategy ?? 'fallback');
+      ccFilterNaming = Boolean(s.ccFilterNaming);
+      capacityAdapterEnabled = Boolean(s.capacityAdapterEnabled);
       enableObservability = Boolean(s.enableObservability);
-      hasPassword = Boolean(s.hasPassword);
-    } catch (e) {
-      toasts.error(e instanceof Error ? e.message : 'Failed to load settings');
+      observabilityMaxRecords = Number(s.observabilityMaxRecords ?? 1000);
+      enableRequestLogs = Boolean(s.enableRequestLogs);
+      customPromptEnabled = Boolean(s.customPromptEnabled);
+      customPrompt = String(s.customPrompt ?? '');
+      outboundProxyEnabled = Boolean(s.outboundProxyEnabled);
+      outboundProxyUrl = String(s.outboundProxyUrl ?? '');
+      outboundNoProxy = String(s.outboundNoProxy ?? '');
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to load settings');
     } finally {
       loading = false;
     }
   }
 
-  onMount(load);
-
   async function saveSettings(e: SubmitEvent) {
     e.preventDefault();
-    if (saving) return;
     saving = true;
     try {
       await api.patchSettings({
         requireLogin,
         requireApiKey,
-        ccFilterNaming,
         fallbackStrategy,
-        stickyRoundRobinLimit: Math.max(1, Number(stickyRoundRobinLimit) || 3),
+        stickyRoundRobinLimit: Number(stickyRoundRobinLimit) || 3,
         comboStrategy,
-        comboStickyRoundRobinLimit: Math.max(1, Number(comboStickyRoundRobinLimit) || 3),
+        ccFilterNaming,
+        capacityAdapterEnabled,
+        enableObservability,
+        observabilityMaxRecords: Number(observabilityMaxRecords) || 1000,
+        enableRequestLogs,
         customPromptEnabled,
         customPrompt,
         outboundProxyEnabled,
         outboundProxyUrl: outboundProxyUrl.trim(),
-        outboundNoProxy: outboundNoProxy.trim(),
-        enableObservability
+        outboundNoProxy: outboundNoProxy.trim()
       });
-      toasts.success('Settings saved');
+      toasts.success('Gateway settings saved');
+      await load();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to save settings');
     } finally {
@@ -88,15 +95,17 @@
     }
   }
 
-  async function runOutboundProxyTest() {
-    if (testingProxy || !outboundProxyUrl.trim()) return;
+  async function testGlobalProxy() {
+    if (!outboundProxyUrl.trim()) return;
     testingProxy = true;
     try {
       const res = await api.testOutboundProxy(outboundProxyUrl.trim());
       if (res.ok) {
-        toasts.success(`Proxy reachable (HTTP ${res.status}, ${res.elapsedMs ?? 0}ms)`);
+        toasts.success(
+          `Outbound proxy reachable (HTTP ${res.status}${res.elapsedMs ? ` · ${res.elapsedMs}ms` : ''})`
+        );
       } else {
-        toasts.error(res.error || `Proxy failed (HTTP ${res.status})`);
+        toasts.error(res.error || `Proxy test failed (${res.status})`);
       }
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Proxy test failed');
@@ -105,400 +114,348 @@
     }
   }
 
-  async function handleExportDb() {
-    if (dbBusy) return;
+  async function rotatePassword(e: SubmitEvent) {
+    e.preventDefault();
+    if (!newPassword.trim()) return;
+    changingPassword = true;
+    try {
+      await api.patchSettings({
+        currentPassword: currentPassword || undefined,
+        newPassword: newPassword.trim()
+      });
+      toasts.success('Dashboard password updated');
+      currentPassword = '';
+      newPassword = '';
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to update password');
+    } finally {
+      changingPassword = false;
+    }
+  }
+
+  async function exportDb() {
+    if (!dbPassword.trim()) {
+      toasts.error('Enter your dashboard password to export the database');
+      return;
+    }
     dbBusy = true;
     try {
-      const data = await api.exportDatabase(dbPassword);
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const dump = await api.exportDatabase(dbPassword);
+      const blob = new Blob([JSON.stringify(dump, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `9router-backup-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      toasts.success('Database exported');
+      toasts.success('Database backup downloaded');
     } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Database export failed');
+      toasts.error(err instanceof Error ? err.message : 'Export failed');
     } finally {
       dbBusy = false;
     }
   }
 
-  async function handleImportDbFile(e: Event) {
-    const input = e.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    if (!file) return;
+  async function importDb(e: SubmitEvent) {
+    e.preventDefault();
+    if (!dbPassword.trim() || !importJson.trim()) return;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(importJson) as Record<string, unknown>;
+    } catch {
+      toasts.error('Invalid backup JSON');
+      return;
+    }
     dbBusy = true;
     try {
-      const text = await file.text();
-      const payload = JSON.parse(text) as Record<string, unknown>;
-      await api.importDatabase(dbPassword, payload);
-      toasts.success('Database restored successfully');
+      await api.importDatabase(dbPassword, parsed);
+      toasts.success('Database backup imported cleanly');
+      importJson = '';
       await load();
     } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Database import failed');
+      toasts.error(err instanceof Error ? err.message : 'Import failed');
     } finally {
-      input.value = '';
       dbBusy = false;
     }
   }
 
-  async function savePassword(e: SubmitEvent) {
-    e.preventDefault();
-    if (savingPassword) return;
-    if (newPassword.length < 4) {
-      toasts.error('New password must be at least 4 characters');
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      toasts.error('New password confirmation does not match');
-      return;
-    }
-    savingPassword = true;
-    try {
-      await api.patchSettings({
-        currentPassword,
-        newPassword
-      });
-      currentPassword = '';
-      newPassword = '';
-      confirmPassword = '';
-      hasPassword = true;
-      toasts.success('Dashboard password updated');
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to update password');
-    } finally {
-      savingPassword = false;
-    }
-  }
+  onMount(load);
 </script>
 
-<div class="space-y-6">
-  <div>
-    <h1 class="text-xl font-semibold tracking-tight text-ink">Settings</h1>
-    <p class="mt-0.5 text-sm text-muted">
-      Authentication policy, account rotation strategy, custom prompt injection, and password management.
-    </p>
+<svelte:head>
+  <title>Settings · 9Router</title>
+</svelte:head>
+
+<div class="space-y-5">
+  <div class="flex flex-wrap items-end justify-between gap-3">
+    <div>
+      <h1 class="text-xl font-semibold tracking-tight text-ink">Gateway Settings</h1>
+      <p class="mt-0.5 text-sm text-ink-secondary">
+        Configure routing policies, authentication gates, outbound proxy, observability, and SQLite
+        backups.
+      </p>
+    </div>
+    <button type="button" class="btn btn-secondary btn-sm" disabled={loading} onclick={load}>
+      <Icon name="refresh" size={14} class={loading ? 'animate-spin' : ''} />
+      <span>Reload</span>
+    </button>
   </div>
 
   {#if loading}
-    <div class="space-y-3">
-      <div class="h-40 animate-pulse rounded-lg bg-elevated"></div>
-      <div class="h-40 animate-pulse rounded-lg bg-elevated"></div>
-    </div>
+    <div class="sheet p-10 text-center text-sm text-subtle">Loading settings…</div>
   {:else}
-    <form onsubmit={saveSettings} class="space-y-5">
-      <!-- Security & Access -->
-      <section class="rounded-lg border border-border bg-panel p-5">
-        <h2 class="text-sm font-semibold text-ink">Access & Gateway Behavior</h2>
-        <div class="mt-4 divide-y divide-border">
-          <label class="flex cursor-pointer items-start justify-between gap-4 py-3 first:pt-0">
-            <div>
-              <div class="text-sm font-medium text-ink">Require dashboard login</div>
-              <div class="text-xs text-muted">
-                Protect management API routes and dashboard views with session cookie authentication.
-              </div>
-            </div>
-            <input type="checkbox" bind:checked={requireLogin} class="mt-1 h-4 w-4 rounded" />
-          </label>
-
-          <label class="flex cursor-pointer items-start justify-between gap-4 py-3">
-            <div>
-              <div class="text-sm font-medium text-ink">Require API key for local requests</div>
-              <div class="text-xs text-muted">
-                Enforce client API keys even when requests originate from loopback (<code class="font-mono">127.0.0.1</code>). Remote requests always require a valid key.
-              </div>
-            </div>
-            <input type="checkbox" bind:checked={requireApiKey} class="mt-1 h-4 w-4 rounded" />
-          </label>
-
-          <label class="flex cursor-pointer items-start justify-between gap-4 py-3 last:pb-0">
-            <div>
-              <div class="text-sm font-medium text-ink">Filter Claude Code naming probes</div>
-              <div class="text-xs text-muted">
-                Intercept synthetic Claude Code title/topic suggestion probes locally to avoid upstream token spend.
-              </div>
-            </div>
-            <input type="checkbox" bind:checked={ccFilterNaming} class="mt-1 h-4 w-4 rounded" />
-          </label>
+    <form class="space-y-5" onsubmit={saveSettings}>
+      <!-- Access & Routing -->
+      <section class="sheet overflow-hidden">
+        <div class="border-b border-border bg-rail/60 px-4 py-3">
+          <h2 class="text-sm font-semibold text-ink">Access &amp; Routing Policy</h2>
         </div>
-      </section>
-
-      <!-- Routing & Rotation -->
-      <section class="rounded-lg border border-border bg-panel p-5">
-        <h2 class="text-sm font-semibold text-ink">Routing & Rotation</h2>
-        <div class="mt-4 grid gap-4 sm:grid-cols-2">
-          <div>
-            <label for="fallback-strategy" class="mb-1 block text-xs font-medium text-muted">
-              Account Selection Strategy
-            </label>
-            <select
-              id="fallback-strategy"
-              bind:value={fallbackStrategy}
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-            >
-              <option value="fill-first">Fill-first (priority order)</option>
-              <option value="round-robin">Sticky round-robin</option>
-            </select>
-          </div>
-
-          <div>
-            <label for="sticky-limit" class="mb-1 block text-xs font-medium text-muted">
-              Account Sticky Request Limit
-            </label>
-            <input
-              id="sticky-limit"
-              type="number"
-              min="1"
-              max="1000"
-              bind:value={stickyRoundRobinLimit}
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink tabular-nums"
-            />
-          </div>
-
-          <div>
-            <label for="combo-strategy" class="mb-1 block text-xs font-medium text-muted">
-              Combo Routing Strategy
-            </label>
-            <select
-              id="combo-strategy"
-              bind:value={comboStrategy}
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-            >
-              <option value="priority">Priority failover</option>
-              <option value="round-robin">Sticky round-robin across seats</option>
-            </select>
-          </div>
-
-          <div>
-            <label for="combo-sticky-limit" class="mb-1 block text-xs font-medium text-muted">
-              Combo Sticky Request Limit
-            </label>
-            <input
-              id="combo-sticky-limit"
-              type="number"
-              min="1"
-              max="1000"
-              bind:value={comboStickyRoundRobinLimit}
-              class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-sm text-ink tabular-nums"
-            />
-          </div>
-        </div>
-      </section>
-
-      <!-- Global Outbound Proxy & Observability -->
-      <section class="rounded-lg border border-border bg-panel p-5 space-y-4">
-        <div class="flex items-center justify-between">
-          <div>
-            <h2 class="text-sm font-semibold text-ink">Global Outbound Proxy</h2>
-            <p class="mt-0.5 text-xs text-muted">
-              Route upstream provider requests through a global HTTP/HTTPS/SOCKS proxy (compatible with existing 9router SQLite settings).
-            </p>
-          </div>
-          <input
-            type="checkbox"
-            bind:checked={outboundProxyEnabled}
-            aria-label="Enable global outbound proxy"
-            class="h-4 w-4 rounded"
+        <div class="grid gap-4 p-5 sm:grid-cols-2">
+          <Toggle
+            bind:checked={requireLogin}
+            label="Require dashboard sign-in"
+            description="Gate /dashboard and management APIs behind session JWT authentication"
           />
+          <Toggle
+            bind:checked={requireApiKey}
+            label="Require API key on local requests"
+            description="Enforce Bearer API keys even on loopback /v1/* calls"
+          />
+          <Toggle
+            bind:checked={capacityAdapterEnabled}
+            label="Capacity adapter"
+            description="Adaptively weight provider seats based on rolling throughput & 429 pressure"
+          />
+          <Toggle
+            bind:checked={ccFilterNaming}
+            label="Claude filter naming"
+            description="Normalize Claude-specific model aliases when serving Anthropic clients"
+          />
+
+          <div>
+            <label class="label" for="set-fallback">Account Fallback Strategy</label>
+            <select id="set-fallback" class="field" bind:value={fallbackStrategy}>
+              <option value="fill-first">Fill-First (priority order)</option>
+              <option value="round-robin">Round-Robin (balanced rotation)</option>
+            </select>
+          </div>
+          <div>
+            <label class="label" for="set-rr">Sticky Round-Robin Limit</label>
+            <input
+              id="set-rr"
+              type="number"
+              min="1"
+              class="field font-mono tnum"
+              bind:value={stickyRoundRobinLimit}
+            />
+          </div>
+          <div class="sm:col-span-2">
+            <label class="label" for="set-combo">Default Combo Strategy</label>
+            <select id="set-combo" class="field" bind:value={comboStrategy}>
+              <option value="fallback">Fallback (try in order on failure)</option>
+              <option value="round-robin">Round-Robin (rotate targets)</option>
+              <option value="smart">Smart (complexity-aware routing)</option>
+              <option value="fusion">Fusion (parallel fan-out synthesis)</option>
+            </select>
+          </div>
         </div>
-        {#if outboundProxyEnabled}
-          <div class="grid gap-3 sm:grid-cols-2">
+      </section>
+
+      <!-- Outbound Proxy -->
+      <section class="sheet overflow-hidden">
+        <div class="border-b border-border bg-rail/60 px-4 py-3">
+          <h2 class="text-sm font-semibold text-ink">Global Outbound Proxy</h2>
+        </div>
+        <div class="space-y-4 p-5">
+          <Toggle
+            bind:checked={outboundProxyEnabled}
+            label="Route upstream provider calls through global proxy"
+            description="Supports HTTP, HTTPS, and SOCKS5 proxies with hot-reload into reqwest pools"
+          />
+          <div class="grid gap-4 sm:grid-cols-2">
             <div>
-              <label for="global-proxy-url" class="mb-1 block text-xs font-medium text-muted">Proxy URL</label>
+              <label class="label" for="set-proxy-url">Proxy URL</label>
               <div class="flex gap-2">
                 <input
-                  id="global-proxy-url"
-                  type="url"
-                  bind:value={outboundProxyUrl}
+                  id="set-proxy-url"
+                  class="field font-mono"
                   placeholder="http://127.0.0.1:7890"
-                  class="flex-1 rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-xs text-ink"
+                  bind:value={outboundProxyUrl}
                 />
                 <button
                   type="button"
+                  class="btn btn-secondary shrink-0"
                   disabled={testingProxy || !outboundProxyUrl.trim()}
-                  onclick={runOutboundProxyTest}
-                  class="rounded-md border border-border bg-elevated px-3 py-2 text-xs font-medium text-ink hover:border-border-strong disabled:opacity-50"
+                  onclick={testGlobalProxy}
                 >
                   {testingProxy ? 'Testing…' : 'Test'}
                 </button>
               </div>
             </div>
             <div>
-              <label for="global-no-proxy" class="mb-1 block text-xs font-medium text-muted">No-Proxy Hosts</label>
+              <label class="label" for="set-no-proxy">NO_PROXY bypass list</label>
               <input
-                id="global-no-proxy"
-                type="text"
+                id="set-no-proxy"
+                class="field font-mono"
+                placeholder="localhost,127.0.0.1,.internal"
                 bind:value={outboundNoProxy}
-                placeholder="localhost,127.0.0.1"
-                class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-xs text-ink"
               />
             </div>
           </div>
-        {/if}
-
-        <div class="border-t border-border pt-3">
-          <label class="flex cursor-pointer items-start justify-between gap-4">
-            <div>
-              <div class="text-sm font-medium text-ink">Store request metadata details</div>
-              <div class="text-xs text-muted">
-                Record request latency and provider metadata in the SQLite <code class="font-mono">requestDetails</code> table.
-              </div>
-            </div>
-            <input type="checkbox" bind:checked={enableObservability} class="mt-1 h-4 w-4 rounded" />
-          </label>
         </div>
       </section>
 
-      <!-- Custom System Prompt -->
-      <section class="rounded-lg border border-border bg-panel p-5">
-        <div class="flex items-center justify-between">
-          <div>
-            <h2 class="text-sm font-semibold text-ink">Global Custom Prompt</h2>
-            <p class="mt-0.5 text-xs text-muted">
-              Optionally prepend system instructions across outgoing chat requests.
-            </p>
-          </div>
-          <input
-            type="checkbox"
-            bind:checked={customPromptEnabled}
-            aria-label="Enable global custom prompt"
-            class="h-4 w-4 rounded"
-          />
+      <!-- Observability & Custom Prompt -->
+      <section class="sheet overflow-hidden">
+        <div class="border-b border-border bg-rail/60 px-4 py-3">
+          <h2 class="text-sm font-semibold text-ink">Observability &amp; System Prompt</h2>
         </div>
-        {#if customPromptEnabled}
-          <textarea
-            rows="4"
-            bind:value={customPrompt}
-            placeholder="System instructions to prepend…"
-            class="mt-3 w-full rounded-md border border-border bg-canvas p-2.5 font-mono text-xs text-ink"
-          ></textarea>
-        {/if}
+        <div class="space-y-4 p-5">
+          <div class="grid gap-4 sm:grid-cols-2">
+            <Toggle
+              bind:checked={enableObservability}
+              label="Capture request details in SQLite"
+              description="Stores sanitized routing metadata visible in Usage → Request Details"
+            />
+            <Toggle
+              bind:checked={enableRequestLogs}
+              label="Structured request logs"
+              description="Emit verbose tracing spans for upstream requests"
+            />
+          </div>
+          {#if enableObservability}
+            <div class="max-w-xs">
+              <label class="label" for="set-obs-max">Max retained observability rows</label>
+              <input
+                id="set-obs-max"
+                type="number"
+                min="10"
+                class="field font-mono tnum"
+                bind:value={observabilityMaxRecords}
+              />
+            </div>
+          {/if}
+
+          <Toggle
+            bind:checked={customPromptEnabled}
+            label="Inject global custom system prompt"
+            description="Prepends custom instructions across proxied chat completions"
+          />
+          {#if customPromptEnabled}
+            <div>
+              <label class="label" for="set-prompt">System Prompt Text</label>
+              <textarea
+                id="set-prompt"
+                rows="3"
+                class="field font-mono text-xs"
+                bind:value={customPrompt}
+              ></textarea>
+            </div>
+          {/if}
+        </div>
       </section>
 
       <div class="flex justify-end">
-        <button
-          type="submit"
-          disabled={saving}
-          class="rounded-md bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
-        >
-          {saving ? 'Saving…' : 'Save Settings'}
+        <button type="submit" class="btn btn-primary" disabled={saving}>
+          <Icon name="check" size={14} />
+          <span>{saving ? 'Saving…' : 'Save All Settings'}</span>
         </button>
       </div>
     </form>
 
-    <!-- Password Rotation -->
-    <form onsubmit={savePassword} class="rounded-lg border border-border bg-panel p-5">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 class="text-sm font-semibold text-ink">Dashboard Password</h2>
-          <p class="mt-0.5 text-xs text-muted">
-            {hasPassword
-              ? 'Stored securely with bcrypt. Enter your current password to rotate it.'
-              : 'Currently using the default password. Set a custom password before enabling remote access.'}
-          </p>
+    <!-- Security & Backup Band -->
+    <div class="grid gap-5 lg:grid-cols-2">
+      <form class="sheet overflow-hidden" onsubmit={rotatePassword}>
+        <div class="border-b border-border bg-rail/60 px-4 py-3">
+          <h2 class="text-sm font-semibold text-ink">Rotate Dashboard Password</h2>
         </div>
-        {#if !hasPassword}
-          <span class="rounded border border-warning/40 px-2 py-0.5 text-[11px] text-warning">
-            Default password active
-          </span>
-        {/if}
-      </div>
+        <div class="space-y-3 p-5">
+          {#if settings.hasPassword}
+            <div>
+              <label class="label" for="pwd-cur">Current Password</label>
+              <input
+                id="pwd-cur"
+                type="password"
+                class="field"
+                autocomplete="current-password"
+                bind:value={currentPassword}
+                required
+              />
+            </div>
+          {/if}
+          <div>
+            <label class="label" for="pwd-new">New Password</label>
+            <input
+              id="pwd-new"
+              type="password"
+              class="field"
+              autocomplete="new-password"
+              placeholder="Minimum 6 characters"
+              bind:value={newPassword}
+              required
+            />
+          </div>
+          <div class="pt-1">
+            <button
+              type="submit"
+              class="btn btn-secondary btn-sm"
+              disabled={changingPassword || !newPassword.trim()}
+            >
+              <Icon name="lock" size={13} />
+              <span>{changingPassword ? 'Updating…' : 'Update Password'}</span>
+            </button>
+          </div>
+        </div>
+      </form>
 
-      <div class="mt-4 grid gap-3 sm:grid-cols-3">
-        <div>
-          <label for="pw-current" class="mb-1 block text-xs font-medium text-muted">
-            Current Password
-          </label>
-          <input
-            id="pw-current"
-            type="password"
-            required={hasPassword}
-            bind:value={currentPassword}
-            placeholder={hasPassword ? 'Current password' : 'Default: 123456'}
-            class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-          />
+      <section class="sheet overflow-hidden">
+        <div class="border-b border-border bg-rail/60 px-4 py-3">
+          <h2 class="text-sm font-semibold text-ink">Database Backup &amp; Restore</h2>
         </div>
-        <div>
-          <label for="pw-new" class="mb-1 block text-xs font-medium text-muted">
-            New Password
-          </label>
-          <input
-            id="pw-new"
-            type="password"
-            required
-            minlength="4"
-            bind:value={newPassword}
-            placeholder="New password"
-            class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-          />
-        </div>
-        <div>
-          <label for="pw-confirm" class="mb-1 block text-xs font-medium text-muted">
-            Confirm New Password
-          </label>
-          <input
-            id="pw-confirm"
-            type="password"
-            required
-            minlength="4"
-            bind:value={confirmPassword}
-            placeholder="Repeat new password"
-            class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-          />
-        </div>
-      </div>
+        <div class="space-y-3 p-5">
+          <div>
+            <label class="label" for="db-pwd">Confirm Dashboard Password</label>
+            <div class="flex gap-2">
+              <input
+                id="db-pwd"
+                type="password"
+                class="field"
+                placeholder="Required for export/import"
+                bind:value={dbPassword}
+              />
+              <button
+                type="button"
+                class="btn btn-secondary shrink-0"
+                disabled={dbBusy || !dbPassword.trim()}
+                onclick={exportDb}
+              >
+                <Icon name="download" size={13} />
+                <span>Export</span>
+              </button>
+            </div>
+          </div>
 
-      <div class="mt-4 flex justify-end">
-        <button
-          type="submit"
-          disabled={savingPassword}
-          class="rounded-md border border-border-strong bg-elevated px-4 py-2 text-xs font-medium text-ink hover:bg-border disabled:opacity-50"
-        >
-          {savingPassword ? 'Updating…' : 'Update Password'}
-        </button>
-      </div>
-    </form>
-
-    <!-- Database Backup & Restore -->
-    <section class="rounded-lg border border-border bg-panel p-5">
-      <h2 class="text-sm font-semibold text-ink">Database Backup & Migration</h2>
-      <p class="mt-0.5 text-xs text-muted">
-        Export or restore a JSON snapshot compatible with both JS 9router and Rust ninerouter SQLite databases.
-      </p>
-      <div class="mt-4 flex flex-wrap items-end gap-3">
-        <div class="min-w-56 flex-1">
-          <label for="db-password" class="mb-1 block text-xs font-medium text-muted">
-            Dashboard Password (required for export/import)
-          </label>
-          <input
-            id="db-password"
-            type="password"
-            bind:value={dbPassword}
-            placeholder={hasPassword ? 'Enter dashboard password' : 'Default: 123456'}
-            class="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm text-ink"
-          />
+          <form class="space-y-2" onsubmit={importDb}>
+            <label class="label" for="db-import">Restore JSON Snapshot</label>
+            <textarea
+              id="db-import"
+              rows="3"
+              class="field font-mono text-xs"
+              placeholder="Paste exported 9router JSON backup"
+              bind:value={importJson}
+            ></textarea>
+            <button
+              type="submit"
+              class="btn btn-danger btn-sm"
+              disabled={dbBusy || !dbPassword.trim() || !importJson.trim()}
+            >
+              <Icon name="upload" size={13} />
+              <span>{dbBusy ? 'Working…' : 'Import Snapshot'}</span>
+            </button>
+          </form>
         </div>
-        <button
-          type="button"
-          disabled={dbBusy}
-          onclick={handleExportDb}
-          class="rounded-md border border-border-strong bg-elevated px-3.5 py-2 text-xs font-medium text-ink hover:bg-border disabled:opacity-50"
-        >
-          Export JSON
-        </button>
-        <label class="inline-flex cursor-pointer items-center rounded-md bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accent-hover">
-          <span>Import JSON</span>
-          <input
-            type="file"
-            accept="application/json,.json"
-            disabled={dbBusy}
-            onchange={handleImportDbFile}
-            class="sr-only"
-          />
-        </label>
-      </div>
-    </section>
+      </section>
+    </div>
   {/if}
 </div>

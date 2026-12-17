@@ -217,6 +217,11 @@ pub fn entry(provider_id: &str) -> Option<&'static RegistryEntry> {
     REGISTRY.entries.iter().find(|e| e.id == provider_id)
 }
 
+/// All registered built-in provider IDs.
+pub fn provider_ids() -> Vec<&'static str> {
+    REGISTRY.entries.iter().map(|e| e.id.as_str()).collect()
+}
+
 /// `provider.startsWith("openai-compatible-")`.
 pub fn is_openai_compatible(provider: &str) -> bool {
     provider.starts_with("openai-compatible-")

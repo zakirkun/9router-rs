@@ -242,7 +242,7 @@ pub fn transform_bedrock_request(provider: &str, mut body: Value) -> Value {
         obj.remove("model");
         obj.remove("stream");
         obj.remove("stream_options");
-        if !is_bedrock_xai(provider) && !obj.contains_key("anthropic_version") {
+        if !is_bedrock_xai(provider) {
             obj.insert("anthropic_version".into(), json!(BEDROCK_ANTHROPIC_VERSION));
         }
     }
@@ -725,6 +725,30 @@ impl EventStreamToSseDecoder {
                 return Err(err_msg.to_string());
             }
 
+            if self.wire_format == Format::Kiro {
+                let ev_type = frame
+                    .headers
+                    .get(":event-type")
+                    .cloned()
+                    .unwrap_or_default();
+                let mut obj = match frame.payload {
+                    Some(Value::Object(m)) => m,
+                    Some(other) => {
+                        let mut m = serde_json::Map::new();
+                        m.insert("payload".into(), other);
+                        m
+                    }
+                    None => serde_json::Map::new(),
+                };
+                if !ev_type.is_empty() {
+                    obj.insert("_eventType".into(), json!(ev_type));
+                }
+                if let Ok(line) = serde_json::to_string(&Value::Object(obj)) {
+                    out.extend_from_slice(format!("data: {line}\n\n").as_bytes());
+                }
+                continue;
+            }
+
             if let Some(b64) = frame
                 .payload
                 .as_ref()
@@ -767,6 +791,8 @@ impl EventStreamToSseDecoder {
         }
         if self.wire_format == Format::OpenAi {
             Ok(b"data: [DONE]\n\n".to_vec())
+        } else if self.wire_format == Format::Kiro {
+            Ok(b"data: {\"_eventType\":\"messageStopEvent\"}\n\ndata: [DONE]\n\n".to_vec())
         } else {
             Ok(Vec::new())
         }

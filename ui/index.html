@@ -1,41 +1,65 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
 	<head>
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
-		<title>9Router Gateway</title>
-		<link href="/_app/immutable/entry/start.B81qOb1S.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/Cp28pn7V.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/CbQ_TH-Q.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/DtAfV6na.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/BsrE0DUr.js" rel="modulepreload">
-		<link href="/_app/immutable/entry/app.Sq8uDYme.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/6swugB6t.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/Bli271N9.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/BV5mNLSd.js" rel="modulepreload">
-		<link href="/_app/immutable/nodes/0.D_2I9xiI.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/nlgE4Op0.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/CmNdASjC.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/BwAk8Kzw.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/BC5DfD-S.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/Cpew7za5.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/Vwik7Mj3.js" rel="modulepreload">
+		<meta
+			name="description"
+			content="9Router — High-performance Rust AI gateway with real-time model status, multi-provider routing, combos, and protocol translation."
+		/>
+		<link
+			rel="icon"
+			type="image/svg+xml"
+			href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f5c73'/%3E%3Cpath d='M9 12.5a3.5 3.5 0 1 1 7 0 3.5 3.5 0 0 1-7 0Zm0 7h14M16 12.5h7M21 9.5l2.5 3-2.5 3' stroke='%23f6f5f1' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E"
+		/>
+		<title>9Router — Model Status & Gateway</title>
+		<script>
+			(function () {
+				try {
+					var saved = localStorage.getItem('9router_theme');
+					var dark =
+						saved === 'dark' ||
+						(saved !== 'light' &&
+							window.matchMedia &&
+							window.matchMedia('(prefers-color-scheme: dark)').matches);
+					document.documentElement.classList.toggle('dark', dark);
+					document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+				} catch (e) {}
+			})();
+		</script>
+		<link href="/_app/immutable/entry/start.BhTEmCFx.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/D8jcu5Vb.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CK0aL-eX.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DfX0P1YA.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/G3UhWHDk.js" rel="modulepreload">
+		<link href="/_app/immutable/entry/app.BI-0zMKp.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/D_sspHFO.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DjCmuNHi.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BlkZF-dj.js" rel="modulepreload">
+		<link href="/_app/immutable/nodes/0.ZFIwGgrl.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/B1P4BbAP.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BEvhH4MA.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/beXBasDV.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DQU-cMen.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/C2q19xZV.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CANUu_aV.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CrFPFokq.js" rel="modulepreload">
 		
-		<link href="/_app/immutable/assets/0.xsSmfvJo.css" rel="stylesheet">
+		<link href="/_app/immutable/assets/0.Dx6orhoS.css" rel="stylesheet">
 	</head>
-	<body data-sveltekit-preload-data="hover" class="bg-canvas text-ink antialiased selection:bg-accent/25 selection:text-ink">
+	<body data-sveltekit-preload-data="hover" class="bg-canvas text-ink antialiased">
 		<div style="display: contents">
 			<script>
 				{
-					__sveltekit_1rq16j9 = {
+					__sveltekit_1mruixe = {
 						base: ""
 					};
 
 					const element = document.currentScript.parentElement;
 
 					Promise.all([
-						import("/_app/immutable/entry/start.B81qOb1S.js"),
-						import("/_app/immutable/entry/app.Sq8uDYme.js")
+						import("/_app/immutable/entry/start.BhTEmCFx.js"),
+						import("/_app/immutable/entry/app.BI-0zMKp.js")
 					]).then(([kit, app]) => {
 						kit.start(app, element);
 					});

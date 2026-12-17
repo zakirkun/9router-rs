@@ -154,7 +154,7 @@ impl Settings {
         self.0.get(key)
     }
 
-    fn bool_key(&self, key: &str) -> bool {
+    pub fn bool_key(&self, key: &str) -> bool {
         crate::translator::concerns::truthy(self.0.get(key))
     }
 

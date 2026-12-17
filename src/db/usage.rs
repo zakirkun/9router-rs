@@ -271,12 +271,20 @@ impl Db {
                 "SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens FROM usageHistory ORDER BY id DESC LIMIT ?1",
             )?;
             let rows = stmt.query_map([limit], |r| {
+                let raw_key = r.get::<_, Option<String>>(4)?;
+                let masked_key = raw_key.as_deref().map(|k| {
+                    if k.len() <= 12 {
+                        "***".to_string()
+                    } else {
+                        format!("{}...{}", &k[..6], &k[k.len() - 4..])
+                    }
+                });
                 Ok(json!({
                     "timestamp": r.get::<_, String>(0)?,
                     "provider": r.get::<_, Option<String>>(1)?,
                     "model": r.get::<_, Option<String>>(2)?,
                     "connectionId": r.get::<_, Option<String>>(3)?,
-                    "apiKey": r.get::<_, Option<String>>(4)?,
+                    "apiKeyMasked": masked_key,
                     "endpoint": r.get::<_, Option<String>>(5)?,
                     "promptTokens": r.get::<_, i64>(6)?,
                     "completionTokens": r.get::<_, i64>(7)?,

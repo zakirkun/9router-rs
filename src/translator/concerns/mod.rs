@@ -5,12 +5,16 @@
 
 pub mod claude_message;
 pub mod client;
+pub mod codex_schema;
 pub mod finish_reason;
+pub mod modality;
 pub mod params;
+pub mod prefetch;
 pub mod reasoning;
 pub mod thinking;
 pub mod tool_call;
 pub mod usage;
+pub mod web_tools;
 
 use crate::translator::schema::{openai_block, DEFAULT_MAX_TOKENS, DEFAULT_MIN_TOKENS};
 use serde_json::{json, Map, Value};

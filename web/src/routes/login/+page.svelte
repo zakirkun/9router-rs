@@ -1,50 +1,33 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
   import { goto } from '$app/navigation';
+  import { onMount } from 'svelte';
   import { api, ApiError } from '$lib/api';
-  import { theme } from '$lib/stores/theme.svelte';
+  import BrandMark from '$lib/components/BrandMark.svelte';
   import Icon from '$lib/components/Icon.svelte';
+  import LocaleMenu from '$lib/components/LocaleMenu.svelte';
+  import { i18n } from '$lib/stores/i18n.svelte';
+  import { theme } from '$lib/stores/theme.svelte';
+  import { toasts } from '$lib/stores/toast.svelte';
+  import type { AuthStatus } from '$lib/types';
 
   let password = $state('');
   let showPassword = $state(false);
-  let submitting = $state(false);
+  let loading = $state(false);
   let checking = $state(true);
-  let errorMsg = $state<string | null>(null);
-  let mustChangeNotice = $state(false);
+  let error = $state('');
   let lockoutSeconds = $state(0);
-  let version = $state('');
-  let timer: ReturnType<typeof setInterval> | null = null;
-
-  function startCountdown(secs: number) {
-    if (timer) clearInterval(timer);
-    lockoutSeconds = Math.max(0, Math.ceil(secs));
-    if (lockoutSeconds <= 0) return;
-    timer = setInterval(() => {
-      lockoutSeconds = Math.max(0, lockoutSeconds - 1);
-      if (lockoutSeconds <= 0 && timer) {
-        clearInterval(timer);
-        timer = null;
-      }
-    }, 1000);
-  }
-
-  onDestroy(() => {
-    if (timer) clearInterval(timer);
-  });
+  let authStatus = $state<AuthStatus | null>(null);
 
   onMount(async () => {
     try {
-      const [status, ver] = await Promise.all([
-        api.authStatus(),
-        api.version().catch(() => null)
-      ]);
-      if (ver) version = ver.currentVersion;
-      if (!status.requireLogin || status.authenticated) {
+      const status = await api.authStatus();
+      authStatus = status;
+      if (status.authenticated || !status.requireLogin) {
         await goto('/dashboard', { replaceState: true });
         return;
       }
     } catch {
-      // Allow manual attempt even if precheck failed
+      // Fall through to form
     } finally {
       checking = false;
     }
@@ -52,127 +35,150 @@
 
   async function handleSubmit(e: SubmitEvent) {
     e.preventDefault();
-    if (submitting || lockoutSeconds > 0) return;
-    errorMsg = null;
-    mustChangeNotice = false;
-    submitting = true;
+    if (!password.trim() || loading) return;
+    loading = true;
+    error = '';
+    lockoutSeconds = 0;
+
     try {
       const res = await api.login(password);
-      if (res.success) {
-        await goto('/dashboard', { replaceState: true });
+      if (res.mustChangePassword) {
+        toasts.info('Signed in with the default password — rotate it in Settings.');
+      } else {
+        toasts.success('Signed in to 9Router');
       }
+      await goto('/dashboard', { replaceState: true });
     } catch (err) {
       if (err instanceof ApiError) {
-        errorMsg = err.message;
-        if (err.status === 403 && err.body.mustChangePassword === true) {
-          mustChangeNotice = true;
-        }
-        if (err.status === 429 && typeof err.body.retryAfter === 'number') {
-          startCountdown(err.body.retryAfter);
-        }
+        error = err.message;
+        const retryAfter = Number(err.body.retryAfter ?? 0);
+        if (retryAfter > 0) lockoutSeconds = retryAfter;
       } else {
-        errorMsg = err instanceof Error ? err.message : 'Login failed';
+        error = 'Unable to reach 9Router gateway';
       }
     } finally {
-      submitting = false;
+      loading = false;
     }
   }
 </script>
 
-<div class="relative flex min-h-screen flex-col items-center justify-center bg-canvas px-4 py-10">
-  <button
-    type="button"
-    onclick={() => theme.toggle()}
-    class="absolute top-4 right-4 inline-flex h-9 w-9 items-center justify-center rounded-md border border-border bg-panel text-muted transition-colors hover:border-border-strong hover:text-ink"
-    aria-label="Toggle color theme"
-  >
-    <Icon name={theme.mode === 'dark' ? 'sun' : 'moon'} size={16} />
-  </button>
+<svelte:head>
+  <title>Sign In · 9Router</title>
+</svelte:head>
 
-  <div class="w-full max-w-sm rounded-lg border border-border bg-panel p-6">
-    <div class="flex items-center gap-3">
-      <div class="flex h-9 w-9 items-center justify-center rounded-md bg-accent/15 font-mono text-sm font-semibold text-accent">
-        9R
-      </div>
-      <div>
-        <h1 class="text-base font-semibold text-ink">9Router Gateway</h1>
-        <p class="text-xs text-muted">Sign in to manage providers, combos & keys</p>
+<div class="flex min-h-screen flex-col bg-canvas text-ink">
+  <header class="border-b border-border bg-rail">
+    <div class="mx-auto flex h-14 max-w-5xl items-center justify-between px-4 sm:px-6">
+      <a href="/" class="flex items-center gap-2.5">
+        <BrandMark size={26} />
+        <span class="text-sm font-semibold tracking-tight text-ink">9Router</span>
+      </a>
+      <div class="flex items-center gap-2">
+        <a href="/" class="btn btn-secondary btn-sm h-8">
+          <Icon name="radio" size={13} class="text-accent" />
+          <span>{i18n.t('nav.publicStatus')}</span>
+        </a>
+        <LocaleMenu />
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm h-8 w-8 px-0"
+          onclick={() => theme.toggle()}
+          aria-label="Toggle color theme"
+        >
+          <Icon name={theme.mode === 'dark' ? 'sun' : 'moon'} size={15} />
+        </button>
       </div>
     </div>
+  </header>
 
-    {#if checking}
-      <div class="mt-6 space-y-3">
-        <div class="h-9 w-full animate-pulse rounded-md bg-elevated"></div>
-        <div class="h-9 w-full animate-pulse rounded-md bg-elevated"></div>
-      </div>
-    {:else}
-      <form class="mt-6 space-y-4" onsubmit={handleSubmit}>
-        <div>
-          <label for="dashboard-password" class="mb-1.5 block text-xs font-medium text-muted">
-            Dashboard password
-          </label>
-          <div class="relative">
-            <input
-              id="dashboard-password"
-              type={showPassword ? 'text' : 'password'}
-              bind:value={password}
-              autocomplete="current-password"
-              required
-              disabled={submitting || lockoutSeconds > 0}
-              placeholder="Enter password"
-              class="w-full rounded-md border border-border bg-canvas py-2 pr-9 pl-3 text-sm text-ink placeholder:text-subtle focus:border-accent disabled:opacity-50"
-            />
-            <button
-              type="button"
-              onclick={() => (showPassword = !showPassword)}
-              class="absolute top-1/2 right-2.5 -translate-y-1/2 text-subtle transition-colors hover:text-ink"
-              aria-label={showPassword ? 'Hide password' : 'Show password'}
-            >
-              <Icon name={showPassword ? 'eye-off' : 'eye'} size={15} />
-            </button>
+  <main class="flex flex-1 items-center justify-center px-4 py-10">
+    <div class="w-full max-w-sm">
+      <div class="sheet overflow-hidden">
+        <div class="border-b border-border bg-rail/60 px-6 py-5">
+          <div class="flex items-center gap-3">
+            <BrandMark size={34} />
+            <div>
+              <h1 class="text-base font-semibold tracking-tight text-ink">Operator Sign In</h1>
+              <p class="text-xs text-subtle">Authenticate to manage providers, combos &amp; keys</p>
+            </div>
           </div>
         </div>
 
-        {#if errorMsg}
-          <div
-            class="rounded-md border px-3 py-2.5 text-xs leading-relaxed"
-            class:border-warning={mustChangeNotice}
-            class:text-warning={mustChangeNotice}
-            class:border-danger={!mustChangeNotice}
-            class:text-danger={!mustChangeNotice}
-            role="alert"
-          >
-            <p>{errorMsg}</p>
-            {#if lockoutSeconds > 0}
-              <p class="mt-1 font-mono tabular-nums">
-                Retry available in {lockoutSeconds}s
-              </p>
-            {/if}
-          </div>
-        {/if}
-
-        <button
-          type="submit"
-          disabled={submitting || lockoutSeconds > 0 || !password}
-          class="flex w-full items-center justify-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <Icon name="lock" size={14} />
-          {#if submitting}
-            Signing in…
-          {:else if lockoutSeconds > 0}
-            Locked ({lockoutSeconds}s)
+        <div class="p-6">
+          {#if checking}
+            <div class="flex items-center justify-center gap-2 py-8 text-sm text-subtle">
+              <span
+                class="h-4 w-4 animate-spin rounded-full border-2 border-accent border-t-transparent"
+              ></span>
+              <span>Checking session…</span>
+            </div>
           {:else}
-            Sign in
-          {/if}
-        </button>
-      </form>
-    {/if}
+            <form class="space-y-4" onsubmit={handleSubmit}>
+              <div>
+                <label class="label" for="login-password">Dashboard Password</label>
+                <div class="relative">
+                  <input
+                    id="login-password"
+                    type={showPassword ? 'text' : 'password'}
+                    class="field pr-10"
+                    placeholder="Enter administrator password"
+                    autocomplete="current-password"
+                    bind:value={password}
+                    required
+                  />
+                  <button
+                    type="button"
+                    class="absolute top-1/2 right-2.5 -translate-y-1/2 text-subtle transition-colors hover:text-ink"
+                    onclick={() => (showPassword = !showPassword)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    <Icon name={showPassword ? 'eye-off' : 'eye'} size={15} />
+                  </button>
+                </div>
+              </div>
 
-    <div class="mt-5 flex items-center justify-between border-t border-border pt-4 text-xs text-subtle">
-      <span>Rust Gateway</span>
-      {#if version}
-        <span class="font-mono tabular-nums">v{version}</span>
-      {/if}
+              {#if error}
+                <div
+                  role="alert"
+                  class="flex items-start gap-2 rounded-lg border border-danger/35 bg-danger-soft px-3 py-2.5 text-xs text-danger"
+                >
+                  <Icon name="alert" size={14} class="mt-0.5 shrink-0" />
+                  <div>
+                    <p>{error}</p>
+                    {#if lockoutSeconds > 0}
+                      <p class="mt-1 font-mono opacity-85 tnum">
+                        Try again in {lockoutSeconds}s
+                      </p>
+                    {/if}
+                  </div>
+                </div>
+              {/if}
+
+              <button
+                type="submit"
+                class="btn btn-primary w-full py-2.5"
+                disabled={loading || !password.trim()}
+              >
+                <Icon name="lock" size={14} />
+                <span>{loading ? 'Signing in…' : i18n.t('nav.signIn')}</span>
+              </button>
+            </form>
+
+            {#if authStatus && !authStatus.hasPassword}
+              <div class="mt-4 rounded-lg border border-border bg-panel-subtle px-3 py-2.5 text-xs text-subtle">
+                First-time setup uses <code class="font-mono font-semibold text-ink">123456</code>
+                (or <code class="font-mono text-ink">INITIAL_PASSWORD</code>) on loopback. Change it
+                in <strong class="text-ink">Settings</strong> before exposing remotely.
+              </div>
+            {/if}
+          {/if}
+        </div>
+      </div>
+
+      <p class="mt-4 text-center text-xs text-subtle">
+        Looking for live uptime &amp; routable models?
+        <a href="/" class="font-medium text-accent hover:underline">View Public Model Status</a>
+      </p>
     </div>
-  </div>
+  </main>
 </div>

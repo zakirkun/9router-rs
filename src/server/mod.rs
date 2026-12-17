@@ -6,7 +6,9 @@ pub mod guard;
 pub mod peer;
 pub mod static_ui;
 
-use crate::handlers::{chat, count_tokens, embeddings, gemini_native, media, models};
+use crate::handlers::{
+    chat, count_tokens, embeddings, gemini_native, media, media_adapters, models, systemone, video,
+};
 use crate::state::AppState;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
@@ -84,10 +86,43 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/web/fetch", post(media::handle_web_fetch))
         .route("/v1/search", post(media::handle_web_search))
         .route("/api/v1/search", post(media::handle_web_search))
-        // Root /v1 alias (used by some OpenAI-compatible clients)
-        .route("/v1", post(chat::handle_chat))
-        .route("/v1/v1", post(chat::handle_chat))
-        .route("/api/v1", post(chat::handle_chat))
+        .route("/v1/audio/voices", get(media_adapters::handle_audio_voices))
+        .route(
+            "/api/v1/audio/voices",
+            get(media_adapters::handle_audio_voices),
+        )
+        // System One decision/extraction API
+        .route("/v1/systemone", post(systemone::handle_systemone))
+        .route("/api/v1/systemone", post(systemone::handle_systemone))
+        .route("/systemone", post(systemone::handle_systemone))
+        // Video Generation API
+        .route(
+            "/v1/videos/generations",
+            post(video::handle_video_generations),
+        )
+        .route(
+            "/api/v1/videos/generations",
+            post(video::handle_video_generations),
+        )
+        .route("/v1/videos/edits", post(video::handle_video_edits))
+        .route("/api/v1/videos/edits", post(video::handle_video_edits))
+        .route(
+            "/v1/videos/extensions",
+            post(video::handle_video_extensions),
+        )
+        .route(
+            "/api/v1/videos/extensions",
+            post(video::handle_video_extensions),
+        )
+        .route("/v1/videos/{id}", get(video::handle_video_get))
+        .route("/api/v1/videos/{id}", get(video::handle_video_get))
+        // Root /v1 alias (`GET` lists models per reference `api/v1/route.js`; `POST` routes chat)
+        .route("/v1", get(models::handle_models).post(chat::handle_chat))
+        .route("/v1/v1", get(models::handle_models).post(chat::handle_chat))
+        .route(
+            "/api/v1",
+            get(models::handle_models).post(chat::handle_chat),
+        )
         // Models (list, info, single-model lookup)
         .route("/v1/models", get(models::handle_models))
         .route("/v1/v1/models", get(models::handle_models))
@@ -101,8 +136,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/v1/embeddings", post(embeddings::handle_embeddings))
         .route("/api/v1/embeddings", post(embeddings::handle_embeddings))
         // Gemini native `/v1beta/models/*`
-        .route("/v1beta/models", get(models::handle_models))
-        .route("/api/v1beta/models", get(models::handle_models))
+        .route("/v1beta/models", get(models::handle_gemini_models))
+        .route("/api/v1beta/models", get(models::handle_gemini_models))
         .route(
             "/v1beta/models/{*path}",
             post(gemini_native::handle_gemini_native),
@@ -113,19 +148,52 @@ pub fn build_router(state: AppState) -> Router {
         );
 
     let api_routes = Router::new()
-        // Public health / bootstrap / version
+        // Public health / bootstrap / version / status board
         .route("/api/health", get(api::misc::health))
         .route("/api/init", get(api::misc::init))
         .route("/api/version", get(api::misc::version))
+        .route("/api/public/status", get(api::status::public_status))
+        // Media Provider TTS catalog routes
+        .route(
+            "/api/media-providers/tts/voices",
+            get(media_adapters::handle_audio_voices),
+        )
+        .route(
+            "/api/media-providers/tts/edge-voices",
+            get(media_adapters::handle_edge_tts_voices),
+        )
+        .route(
+            "/api/media-providers/tts/elevenlabs-voices",
+            get(media_adapters::handle_elevenlabs_voices),
+        )
+        .route(
+            "/api/media-providers/tts/elevenlabs-models",
+            get(media_adapters::handle_elevenlabs_models),
+        )
+        .route(
+            "/api/media-providers/tts/local-voices",
+            get(media_adapters::handle_local_tts_voices),
+        )
+        .route(
+            "/api/media-providers/tts/providers",
+            get(media_adapters::handle_tts_providers),
+        )
         .route(
             "/api/settings/require-login",
             get(api::settings::get_require_login),
         )
-        // Auth
+        // Auth + Enterprise SSO (OIDC & SAML 2.0)
         .route("/api/auth/login", post(api::auth::login))
         .route("/api/auth/logout", post(api::auth::logout))
         .route("/api/auth/status", get(api::auth::status))
         .route("/api/auth/reset-password", post(api::auth::reset_password))
+        .route("/api/auth/oidc/start", get(api::sso::oidc_start))
+        .route("/api/auth/oidc/callback", get(api::sso::oidc_callback))
+        .route("/api/auth/oidc/test", post(api::sso::oidc_test))
+        .route("/api/auth/saml/start", get(api::sso::saml_start))
+        .route("/api/auth/saml/acs", post(api::sso::saml_acs))
+        .route("/api/auth/saml/metadata", get(api::sso::saml_metadata))
+        .route("/api/auth/saml/test", post(api::sso::saml_test))
         // Settings, database export/import & proxy test
         .route(
             "/api/settings",
@@ -139,9 +207,13 @@ pub fn build_router(state: AppState) -> Router {
             "/api/settings/proxy-test",
             post(api::proxy_pools::test_outbound_proxy),
         )
-        // Shutdown
+        // Shutdown & Update
         .route("/api/shutdown", post(api::misc::shutdown))
         .route("/api/version/shutdown", post(api::misc::shutdown))
+        .route(
+            "/api/version/update",
+            post(api::aux_services::version_update),
+        )
         // Pricing
         .route(
             "/api/pricing",
@@ -149,10 +221,26 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(api::pricing::patch_pricing)
                 .delete(api::pricing::delete_pricing),
         )
-        // Proxy pools
+        // Proxy pools + serverless relay deployers (static paths before {id})
         .route(
             "/api/proxy-pools",
             get(api::proxy_pools::list_proxy_pools).post(api::proxy_pools::create_proxy_pool),
+        )
+        .route(
+            "/api/proxy-pools/cloudflare-deploy",
+            post(api::proxy_deploy::cloudflare_deploy),
+        )
+        .route(
+            "/api/proxy-pools/deno-deploy",
+            post(api::proxy_deploy::deno_deploy),
+        )
+        .route(
+            "/api/proxy-pools/netlify-deploy",
+            post(api::proxy_deploy::netlify_deploy),
+        )
+        .route(
+            "/api/proxy-pools/vercel-deploy",
+            post(api::proxy_deploy::vercel_deploy),
         )
         .route(
             "/api/proxy-pools/{id}",
@@ -190,7 +278,15 @@ pub fn build_router(state: AppState) -> Router {
                 .put(api::combos::update_combo)
                 .delete(api::combos::delete_combo),
         )
-        // Models management (aliases, custom, disabled, availability, live test)
+        // Models management (catalog, catalog-sync, aliases, custom, disabled, availability, kind-dispatched live test)
+        .route(
+            "/api/models",
+            get(api::models_mgmt::list_all_models_catalog).put(api::models_mgmt::put_models_alias),
+        )
+        .route(
+            "/api/models/catalog-sync",
+            get(api::models_mgmt::catalog_sync_get).post(api::models_mgmt::catalog_sync_post),
+        )
         .route(
             "/api/models/alias",
             get(api::misc::get_aliases)
@@ -213,18 +309,38 @@ pub fn build_router(state: AppState) -> Router {
             "/api/models/availability",
             get(api::availability::get_availability).post(api::availability::post_availability),
         )
-        .route("/api/models/test", post(api::availability::test_model))
-        // Translator live debugger
+        .route(
+            "/api/models/test",
+            post(api::providers_ext::test_model_by_kind),
+        )
+        // Translator live debugger, console logs, stage files & live send
         .route(
             "/api/translator/translate",
             post(api::translator::translate_step),
         )
+        .route(
+            "/api/translator/console-logs",
+            get(api::translator::get_console_logs).delete(api::translator::clear_console_logs),
+        )
+        .route(
+            "/api/translator/console-logs/stream",
+            get(api::translator::stream_console_logs),
+        )
+        .route(
+            "/api/translator/load",
+            get(api::translator::load_stage_file),
+        )
+        .route(
+            "/api/translator/save",
+            post(api::translator::save_stage_file),
+        )
+        .route("/api/translator/send", post(api::translator::send_live))
         // Locale
         .route(
             "/api/locale",
             get(api::misc::get_locale).post(api::misc::set_locale),
         )
-        // OAuth / token import endpoints
+        // Static OAuth / token import endpoints + local auto-imports (before dynamic {provider}/{action})
         .route(
             "/api/oauth/import",
             post(api::oauth_import::generic_oauth_import),
@@ -238,6 +354,10 @@ pub fn build_router(state: AppState) -> Router {
             post(api::oauth_import::codex_bulk_import),
         )
         .route(
+            "/api/oauth/grok-cli/bulk-import",
+            post(api::oauth_import::grok_cli_bulk_import),
+        )
+        .route(
             "/api/oauth/kiro/api-key",
             post(api::oauth_import::kiro_api_key),
         )
@@ -246,8 +366,20 @@ pub fn build_router(state: AppState) -> Router {
             post(api::oauth_import::kiro_import),
         )
         .route(
+            "/api/oauth/kiro/import-cli-proxy",
+            post(api::oauth_import::kiro_import_cli_proxy),
+        )
+        .route(
+            "/api/oauth/kiro/social-authorize",
+            get(api::oauth_import::kiro_social_authorize),
+        )
+        .route(
+            "/api/oauth/kiro/social-exchange",
+            post(api::oauth_import::kiro_social_exchange),
+        )
+        .route(
             "/api/oauth/cursor/import",
-            post(api::oauth_import::cursor_import),
+            get(api::oauth_import::cursor_import_get).post(api::oauth_import::cursor_import),
         )
         .route(
             "/api/oauth/iflow/cookie",
@@ -255,10 +387,43 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/oauth/gitlab/pat", post(api::oauth_import::gitlab_pat))
         .route("/api/oauth/zed/import", post(api::oauth_import::zed_import))
+        .route(
+            "/api/oauth/xiaomi-mimo/api-key",
+            post(api::oauth_import::xiaomi_mimo_api_key),
+        )
+        .route(
+            "/api/oauth/xiaomi-mimo/login/start",
+            post(api::oauth_import::xiaomi_mimo_login_start),
+        )
+        .route(
+            "/api/oauth/xiaomi-mimo/login/status",
+            get(api::oauth_import::xiaomi_mimo_login_status),
+        )
+        .route(
+            "/api/oauth/{provider}/auto-import",
+            get(api::oauth_import::local_auto_import),
+        )
+        // Dynamic interactive OAuth engine (`authorize`, `exchange`, `device-code`, `poll`, `start-proxy`, ...)
+        .route(
+            "/api/oauth/{provider}/{action}",
+            get(api::oauth_engine::oauth_action_get).post(api::oauth_engine::oauth_action_post),
+        )
         // Provider connections (static paths before {id})
         .route(
             "/api/providers",
             get(api::providers::list_providers).post(api::providers::create_provider),
+        )
+        .route(
+            "/api/providers/client",
+            get(api::providers_ext::list_client_providers),
+        )
+        .route(
+            "/api/providers/kilo/free-models",
+            get(api::providers_ext::kilo_free_models),
+        )
+        .route(
+            "/api/providers/suggested-models",
+            get(api::providers_ext::suggested_models),
         )
         .route(
             "/api/providers/validate",
@@ -273,10 +438,22 @@ pub fn build_router(state: AppState) -> Router {
             post(api::providers::reorder_providers),
         )
         .route(
+            "/api/providers/web-login",
+            post(api::aux_services::providers_web_login),
+        )
+        .route(
             "/api/providers/{id}",
             get(api::providers::get_provider)
                 .put(api::providers::update_provider)
                 .delete(api::providers::delete_provider),
+        )
+        .route(
+            "/api/providers/{id}/models",
+            get(api::providers_ext::provider_models_live),
+        )
+        .route(
+            "/api/providers/{id}/test-models",
+            post(api::providers_ext::test_provider_models),
         )
         .route(
             "/api/providers/{id}/test",
@@ -300,23 +477,138 @@ pub fn build_router(state: AppState) -> Router {
             "/api/provider-nodes/{id}",
             put(api::nodes::update_node).delete(api::nodes::delete_node),
         )
-        // Usage & observability
+        // Usage, live quotas & observability (static paths before {connection_id})
         .route("/api/usage/history", get(api::misc::usage_history))
         .route("/api/usage/stats", get(api::misc::usage_stats))
         .route("/api/usage/chart", get(api::misc::usage_chart))
         .route("/api/usage/providers", get(api::misc::usage_providers))
-        .route("/api/usage/stream", get(api::misc::usage_stream))
+        .route("/api/usage/stream", get(api::usage_live::usage_stream_live))
+        .route("/api/usage/logs", get(api::usage_live::usage_live_logs))
+        .route(
+            "/api/usage/request-logs",
+            get(api::usage_live::usage_live_logs),
+        )
         .route(
             "/api/usage/request-details",
             get(api::misc::usage_request_details),
         )
         .route(
+            "/api/usage/{connection_id}",
+            get(api::usage_live::connection_usage),
+        )
+        .route(
             "/api/usage/{connection_id}/claude-reset",
-            post(api::misc::reset_connection_usage_state),
+            post(api::usage_live::claude_reset),
         )
         .route(
             "/api/usage/{connection_id}/codex-reset-credits",
-            post(api::misc::reset_connection_usage_state),
+            get(api::usage_live::codex_reset_credits_get)
+                .post(api::usage_live::codex_reset_credits_post),
+        )
+        // CLI tools settings, profiles, Cowork MCP registry & Antigravity MITM (static before {slug})
+        .route(
+            "/api/cli-tools/all-statuses",
+            get(api::cli_tools::all_statuses),
+        )
+        .route(
+            "/api/cli-tools/codex-profiles",
+            get(api::cli_tools::codex_profiles_get)
+                .post(api::cli_tools::codex_profiles_post)
+                .delete(api::cli_tools::codex_profiles_delete),
+        )
+        .route(
+            "/api/cli-tools/hermes-profiles",
+            get(api::cli_tools::hermes_profiles_get),
+        )
+        .route(
+            "/api/cli-tools/cowork-mcp-registry",
+            get(api::cli_tools::cowork_mcp_registry),
+        )
+        .route(
+            "/api/cli-tools/cowork-mcp-tools",
+            post(api::cli_tools::cowork_mcp_tools),
+        )
+        .route(
+            "/api/cli-tools/antigravity-mitm",
+            get(api::cli_tools::antigravity_mitm_get)
+                .post(api::cli_tools::antigravity_mitm_post)
+                .delete(api::cli_tools::antigravity_mitm_delete),
+        )
+        .route(
+            "/api/cli-tools/antigravity-mitm/alias",
+            get(api::cli_tools::antigravity_mitm_alias_get)
+                .put(api::cli_tools::antigravity_mitm_alias_put)
+                .delete(api::cli_tools::antigravity_mitm_alias_delete),
+        )
+        .route(
+            "/api/cli-tools/{slug}",
+            get(api::cli_tools::cli_tool_settings_get)
+                .post(api::cli_tools::cli_tool_settings_post)
+                .patch(api::cli_tools::cli_tool_settings_post)
+                .delete(api::cli_tools::cli_tool_settings_delete),
+        )
+        // Local-only MCP stdio-to-SSE bridge
+        .route("/api/mcp/{plugin}/sse", get(api::mcp::mcp_sse))
+        .route("/api/mcp/{plugin}/message", post(api::mcp::mcp_message))
+        // Tunnel & Tailscale manager
+        .route("/api/tunnel/status", get(api::aux_services::tunnel_status))
+        .route("/api/tunnel/enable", post(api::aux_services::tunnel_enable))
+        .route(
+            "/api/tunnel/disable",
+            post(api::aux_services::tunnel_disable),
+        )
+        .route(
+            "/api/tunnel/tailscale-check",
+            get(api::aux_services::tailscale_check),
+        )
+        .route(
+            "/api/tunnel/tailscale-enable",
+            post(api::aux_services::tailscale_enable),
+        )
+        .route(
+            "/api/tunnel/tailscale-disable",
+            post(api::aux_services::tailscale_disable),
+        )
+        .route(
+            "/api/tunnel/tailscale-install",
+            post(api::aux_services::tailscale_install),
+        )
+        // Headroom proxy manager
+        .route(
+            "/api/headroom/status",
+            get(api::aux_services::headroom_status),
+        )
+        .route(
+            "/api/headroom/start",
+            post(api::aux_services::headroom_start),
+        )
+        .route("/api/headroom/stop", post(api::aux_services::headroom_stop))
+        .route(
+            "/api/headroom/restart",
+            post(api::aux_services::headroom_restart),
+        )
+        .route(
+            "/api/headroom/extras",
+            get(api::aux_services::headroom_extras).post(api::aux_services::headroom_extras),
+        )
+        .route(
+            "/api/headroom/proxy/{*path}",
+            any(api::aux_services::headroom_proxy),
+        )
+        // pxpipe manager
+        .route("/api/pxpipe/status", get(api::aux_services::pxpipe_status))
+        .route("/api/pxpipe/health", get(api::aux_services::pxpipe_health))
+        .route("/api/pxpipe/stats", get(api::aux_services::pxpipe_stats))
+        .route("/api/pxpipe/logs", get(api::aux_services::pxpipe_logs))
+        .route(
+            "/api/pxpipe/install",
+            post(api::aux_services::pxpipe_action),
+        )
+        .route("/api/pxpipe/start", post(api::aux_services::pxpipe_action))
+        .route("/api/pxpipe/stop", post(api::aux_services::pxpipe_action))
+        .route(
+            "/api/pxpipe/restart",
+            post(api::aux_services::pxpipe_action),
         );
 
     let cors = CorsLayer::new()

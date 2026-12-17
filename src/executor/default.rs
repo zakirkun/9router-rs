@@ -91,11 +91,35 @@ fn resolve_retry_entry(transport: &Transport, status: u16) -> RetryEntry {
 }
 
 /// Refreshed OAuth credential fields returned by `refresh_credentials`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RefreshedCredentials {
     pub access_token: Option<Secret>,
     pub refresh_token: Option<Secret>,
     pub expires_in: Option<i64>,
+    pub copilot_token: Option<Secret>,
+    pub copilot_token_expires_at: Option<String>,
+    pub id_token: Option<Secret>,
+    pub api_key: Option<Secret>,
+    pub psd_updates: Map<String, Value>,
+    /// True when the upstream IdP returned a non-retryable error (e.g. `invalid_grant`).
+    pub unrecoverable: bool,
+}
+
+impl RefreshedCredentials {
+    /// True when at least one usable token field was refreshed.
+    pub fn has_credential_update(&self) -> bool {
+        !self.unrecoverable
+            && (self.access_token.is_some()
+                || self.copilot_token.is_some()
+                || self.api_key.is_some())
+    }
+
+    pub fn unrecoverable() -> Self {
+        Self {
+            unrecoverable: true,
+            ..Default::default()
+        }
+    }
 }
 
 /// Provider executor handling all standard HTTP providers and compatible nodes.
@@ -222,7 +246,12 @@ impl<'a> DefaultExecutor<'a> {
             ));
         }
         if self.provider == "vertex" || self.provider == "vertex-partner" {
-            let uses_oauth = credentials.access_token_str().is_some();
+            let sa_json =
+                crate::executor::providers::parse_vertex_sa_json(credentials.api_key_str());
+            let adc_json =
+                crate::executor::providers::parse_vertex_adc_json(credentials.api_key_str());
+            let uses_oauth =
+                sa_json.is_some() || adc_json.is_some() || credentials.access_token_str().is_some();
             let raw_key = if uses_oauth {
                 None
             } else {
@@ -230,10 +259,15 @@ impl<'a> DefaultExecutor<'a> {
                     .api_key_str()
                     .filter(|k| !k.trim().starts_with('{'))
             };
-            let project_id = credentials
-                .project_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
+            let project_id = sa_json
+                .as_ref()
+                .map(|s| s.project_id.as_str())
+                .or_else(|| {
+                    adc_json
+                        .as_ref()
+                        .and_then(|a| a.quota_project_id.as_deref())
+                })
+                .or_else(|| credentials.project_id.as_deref().filter(|s| !s.is_empty()))
                 .or_else(|| credentials.psd_str("projectId").filter(|s| !s.is_empty()));
             if self.provider == "vertex-partner" {
                 let Some(pid) = project_id else {
@@ -280,17 +314,47 @@ impl<'a> DefaultExecutor<'a> {
             }
             return Ok(url);
         }
-        if self.provider == "gemini-cli" {
-            let base =
-                self.get_base_urls().into_iter().next().unwrap_or_else(|| {
-                    "https://cloudcode-pa.googleapis.com/v1internal".to_string()
+        if self.provider == "gemini-cli" || self.provider == "antigravity" {
+            let base_urls = self.get_base_urls();
+            let raw_base = base_urls
+                .get(url_index)
+                .or_else(|| base_urls.first())
+                .map(|s| s.trim_end_matches('/').to_string())
+                .unwrap_or_else(|| {
+                    if self.provider == "antigravity" {
+                        "https://daily-cloudcode-pa.sandbox.googleapis.com".to_string()
+                    } else {
+                        "https://cloudcode-pa.googleapis.com/v1internal".to_string()
+                    }
                 });
+            let base = if raw_base.ends_with("/v1internal") {
+                raw_base
+            } else {
+                format!("{raw_base}/v1internal")
+            };
             let action = if stream {
                 "streamGenerateContent?alt=sse"
             } else {
                 "generateContent"
             };
             return Ok(format!("{base}:{action}"));
+        }
+        if self.provider == "kimi"
+            && crate::executor::providers::is_kimi_platform_api_key(credentials)
+        {
+            return Ok(if self.transport.wire_format() == Format::Claude {
+                "https://api.moonshot.ai/anthropic/v1/messages".to_string()
+            } else {
+                "https://api.moonshot.ai/v1/chat/completions".to_string()
+            });
+        }
+        if self.provider == "codex" && credentials.raw_headers.contains_key("x-9router-compact") {
+            let base_urls = self.get_base_urls();
+            let base = base_urls
+                .first()
+                .map(|s| s.trim_end_matches('/'))
+                .unwrap_or("https://chatgpt.com/backend-api/codex/responses");
+            return Ok(format!("{base}/compact"));
         }
         let base_urls = self.get_base_urls();
         let raw_url = base_urls
@@ -354,7 +418,7 @@ impl<'a> DefaultExecutor<'a> {
             }
         }
         strip_unsupported_params(self.provider, model, &mut transformed);
-        if self.provider == "gemini-cli" {
+        if self.provider == "gemini-cli" || self.provider == "antigravity" {
             let already_wrapped =
                 transformed.get("request").is_some() && transformed.get("model").is_some();
             if !already_wrapped {
@@ -376,6 +440,9 @@ impl<'a> DefaultExecutor<'a> {
             }
         }
         if self.provider == "github" {
+            if !crate::executor::providers::is_copilot_claude_model(model) {
+                crate::executor::providers::sanitize_copilot_chat_messages(&mut transformed);
+            }
             if let Some(obj) = transformed.as_object_mut() {
                 let lower = model.to_ascii_lowercase();
                 let needs_max_comp = lower.contains("gpt-5")
@@ -394,6 +461,39 @@ impl<'a> DefaultExecutor<'a> {
         }
         if self.provider == "codex" {
             normalize_codex_request_body(&mut transformed);
+            crate::translator::concerns::codex_schema::normalize_codex_tools(&mut transformed);
+        }
+        if self.provider == "codebuddy-cn" || self.provider == "codebuddy-intl" {
+            crate::executor::providers::transform_codebuddy_request(&mut transformed);
+        }
+        if self.provider == "iflow" && stream {
+            if let Some(obj) = transformed.as_object_mut() {
+                if obj.contains_key("messages") && !obj.contains_key("stream_options") {
+                    obj.insert("stream_options".into(), json!({ "include_usage": true }));
+                }
+            }
+        }
+        if self.provider == "mistral" {
+            crate::executor::providers::apply_mistral_vibe_metadata(&mut transformed);
+        }
+        if self.provider == "mimo-free" {
+            crate::executor::providers::apply_mimo_free_marker(&mut transformed);
+        }
+        if self.provider == "google-ai-plan" {
+            transformed = crate::executor::providers::transform_google_ai_plan_body(
+                model,
+                &transformed,
+                stream,
+            );
+        }
+        if self.provider == "commandcode" {
+            if let Some(obj) = transformed.as_object_mut() {
+                if let Some(p) = obj.get_mut("params").and_then(Value::as_object_mut) {
+                    p.insert("stream".into(), Value::Bool(true));
+                } else {
+                    obj.insert("stream".into(), Value::Bool(true));
+                }
+            }
         }
         transformed = inject_reasoning_content(self.provider, &self.transport, model, transformed);
         finalize_claude_request(
@@ -467,6 +567,11 @@ impl<'a> DefaultExecutor<'a> {
                 .as_ref()
                 .map(Secret::expose)
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    credentials
+                        .psd_str("copilotToken")
+                        .filter(|s| !s.is_empty())
+                })
                 .or_else(|| credentials.access_token_str());
             if let Some(t) = tok {
                 headers.insert("Authorization".to_string(), format!("Bearer {t}"));
@@ -477,6 +582,21 @@ impl<'a> DefaultExecutor<'a> {
             headers
                 .entry("openai-intent".to_string())
                 .or_insert_with(|| "conversation-panel".to_string());
+            headers
+                .entry("editor-version".to_string())
+                .or_insert_with(|| "vscode/1.99.0".to_string());
+            headers
+                .entry("editor-plugin-version".to_string())
+                .or_insert_with(|| "copilot-chat/0.26.7".to_string());
+            headers
+                .entry("user-agent".to_string())
+                .or_insert_with(|| "GitHubCopilotChat/0.26.7".to_string());
+            headers
+                .entry("x-github-api-version".to_string())
+                .or_insert_with(|| "2025-04-01".to_string());
+            headers
+                .entry("x-vscode-user-agent-library-version".to_string())
+                .or_insert_with(|| "electron-fetch".to_string());
             headers
                 .entry("X-Initiator".to_string())
                 .or_insert_with(|| "user".to_string());
@@ -491,16 +611,70 @@ impl<'a> DefaultExecutor<'a> {
             headers
                 .entry("User-Agent".to_string())
                 .or_insert_with(|| format!("GeminiCLI/0.1.0/{model} (linux; x64)"));
+        } else if self.provider == "antigravity" {
+            if let Some(t) = credentials.access_token_str() {
+                headers.insert("Authorization".to_string(), format!("Bearer {t}"));
+            }
+            headers
+                .entry("User-Agent".to_string())
+                .or_insert_with(|| "antigravity/1.15.8 linux/amd64".to_string());
+            headers
+                .entry("X-Goog-Api-Client".to_string())
+                .or_insert_with(|| "google-cloud-sdk vscode_cloudshelleditor/0.1".to_string());
         } else if self.provider == "vertex" || self.provider == "vertex-partner" {
             if let Some(t) = credentials.access_token_str() {
                 headers.insert("Authorization".to_string(), format!("Bearer {t}"));
             } else {
                 remove_header_ci(&mut headers, "authorization");
             }
-        } else if self.provider == "codex" {
-            headers
-                .entry("originator".to_string())
-                .or_insert_with(|| "codex_cli_rs".to_string());
+        } else if self.provider == "codex" || self.provider == "grok-cli" {
+            if self.provider == "codex" {
+                headers
+                    .entry("originator".to_string())
+                    .or_insert_with(|| "codex_cli_rs".to_string());
+            }
+            let mut dummy_body = body.clone();
+            crate::executor::providers::apply_codex_and_grok_cli(
+                self.provider,
+                &mut headers,
+                &mut dummy_body,
+                credentials,
+            );
+        } else if self.provider == "iflow" {
+            crate::executor::providers::apply_iflow_headers(&mut headers, credentials);
+        } else if self.provider == "commandcode" {
+            crate::executor::providers::apply_commandcode_headers(&mut headers, body, credentials);
+        } else if self.provider == "kiro" {
+            let url_hint = self.get_base_urls().first().cloned().unwrap_or_default();
+            crate::executor::providers::apply_kiro_headers(&mut headers, &url_hint, credentials);
+        } else if matches!(self.provider, "opencode" | "opencode-go" | "opencode-zen") {
+            let mut dummy = body.clone();
+            crate::executor::providers::apply_opencode_request(
+                self.provider,
+                &mut headers,
+                &mut dummy,
+            );
+        } else if self.provider == "trae" {
+            if let Some(tok) = credentials.access_token_str() {
+                headers.insert("Authorization".into(), format!("Cloud-IDE-JWT {tok}"));
+            }
+            headers.insert("X-Trae-Client-Type".into(), "web".into());
+            headers.insert("Referer".into(), "https://solo.trae.ai/".into());
+        } else if self.provider == "mimo-free" {
+            headers.insert("X-Mimo-Source".into(), "mimocode-cli-free".into());
+        } else if self.provider == "google-ai-plan" {
+            // Billing fence: only OAuth bearer, never API key or DPoP proof
+            remove_header_ci(&mut headers, "x-goog-api-key");
+            remove_header_ci(&mut headers, "x-goog-user-project");
+            remove_header_ci(&mut headers, "dpop");
+        } else if self.provider == "cursor" {
+            let mid = credentials
+                .psd_str("machineId")
+                .unwrap_or("9router-cursor-machine");
+            headers.insert(
+                "x-cursor-checksum".into(),
+                crate::executor::providers::build_cursor_checksum(mid),
+            );
         }
 
         // Anthropic beta flags + Claude request headers
@@ -629,6 +803,107 @@ impl<'a> DefaultExecutor<'a> {
             return self
                 .execute_bedrock(clients, timeout, model, body, stream, credentials)
                 .await;
+        }
+
+        // Pre-flight credential minting / bootstrap for Vertex SA/ADC and MiMo Free
+        let mut owned_creds: Option<Credentials> = None;
+        if self.provider == "vertex" || self.provider == "vertex-partner" {
+            if let Some(sa) =
+                crate::executor::providers::parse_vertex_sa_json(credentials.api_key_str())
+            {
+                if let Some(refreshed) =
+                    crate::executor::providers::mint_vertex_sa_token(clients, &sa).await
+                {
+                    let mut c = credentials.clone();
+                    c.access_token = refreshed.access_token;
+                    if c.project_id.is_none() {
+                        c.project_id = Some(sa.project_id);
+                    }
+                    owned_creds = Some(c);
+                }
+            } else if let Some(adc) =
+                crate::executor::providers::parse_vertex_adc_json(credentials.api_key_str())
+            {
+                if let Some(refreshed) = crate::executor::providers::refresh_google_oauth_token(
+                    clients,
+                    &adc.refresh_token,
+                    &adc.client_id,
+                    &adc.client_secret,
+                )
+                .await
+                {
+                    let mut c = credentials.clone();
+                    c.access_token = refreshed.access_token;
+                    if c.project_id.is_none() {
+                        c.project_id = adc.quota_project_id;
+                    }
+                    owned_creds = Some(c);
+                }
+            }
+        } else if self.provider == "mimo-free" && credentials.access_token_str().is_none() {
+            if let Some(jwt) = crate::executor::providers::bootstrap_mimo_free_jwt(clients).await {
+                let mut c = credentials.clone();
+                c.access_token = Some(Secret::new(jwt));
+                owned_creds = Some(c);
+            }
+        }
+        let credentials = owned_creds.as_ref().unwrap_or(credentials);
+
+        // GitHub Copilot Claude `/v1/messages` native routing (`github.js`)
+        if self.provider == "github" && crate::executor::providers::is_copilot_claude_model(model) {
+            let mut ctx = crate::translator::RequestCtx::new(Some("github"));
+            if let Ok(claude_body) =
+                crate::translator::request::openai_to_claude::openai_to_claude_request(
+                    model,
+                    body.clone(),
+                    stream,
+                    &mut ctx,
+                )
+            {
+                let msg_url = "https://api.githubcopilot.com/v1/messages".to_string();
+                let mut headers = self.build_headers(
+                    credentials,
+                    stream,
+                    model,
+                    &claude_body,
+                    provider_overrides,
+                );
+                headers.insert("anthropic-version".into(), ANTHROPIC_API_VERSION.into());
+                let body_bytes = serde_json::to_vec(&claude_body)?;
+                let client = clients
+                    .client_for(&msg_url, Some(credentials))
+                    .map_err(ExecutorError::Proxy)?;
+                let mut hmap = HeaderMap::new();
+                for (k, v) in &headers {
+                    if let (Ok(hn), Ok(hv)) = (
+                        HeaderName::try_from(k.as_str()),
+                        HeaderValue::try_from(v.as_str()),
+                    ) {
+                        hmap.insert(hn, hv);
+                    }
+                }
+                if let Ok(Ok(response)) = tokio::time::timeout(
+                    timeout,
+                    client.post(&msg_url).headers(hmap).body(body_bytes).send(),
+                )
+                .await
+                {
+                    return Ok(ExecuteResponse {
+                        response,
+                        url: msg_url,
+                        headers,
+                        transformed_body: claude_body,
+                        response_format: Some(Format::Claude),
+                    });
+                }
+            }
+        }
+
+        // Apply OpenCode free-tier fingerprint tools directly on outgoing body
+        let mut body = body;
+        if self.provider == "opencode" {
+            let _ =
+                crate::translator::concerns::web_tools::apply_opencode_fingerprint_tools(&mut body);
         }
 
         let mut last_error: Option<ExecutorError> = None;
@@ -873,6 +1148,36 @@ impl<'a> DefaultExecutor<'a> {
         if self.provider == "github" {
             return self.refresh_github_copilot(clients, credentials).await;
         }
+        if matches!(
+            self.provider,
+            "vertex"
+                | "vertex-partner"
+                | "codex"
+                | "chatgpt"
+                | "codebuddy-cn"
+                | "codebuddy-intl"
+                | "trae"
+                | "minimax-code"
+                | "minimax-code-global"
+                | "opencode-go"
+                | "opencode-zen"
+                | "nous"
+        ) {
+            return crate::executor::providers::refresh_provider_specific(
+                self.provider,
+                clients,
+                credentials,
+            )
+            .await;
+        }
+        if self.provider == "kiro" {
+            if let Some(res) =
+                crate::executor::providers::refresh_provider_specific("kiro", clients, credentials)
+                    .await
+            {
+                return Some(res);
+            }
+        }
         let refresh_token = credentials
             .refresh_token
             .as_ref()
@@ -883,7 +1188,7 @@ impl<'a> DefaultExecutor<'a> {
             "kiro" => self.refresh_kiro(clients, refresh_token).await,
             "cline" | "clinepass" => self.refresh_cline(clients, refresh_token).await,
             "kimi" | "kimi-coding" => self.refresh_kimi(clients, credentials, refresh_token).await,
-            "kilocode" => None,
+            "kilocode" | "zed" | "windsurf" => None,
             _ => self.refresh_from_grant(clients, refresh_token).await,
         }
     }
@@ -893,35 +1198,110 @@ impl<'a> DefaultExecutor<'a> {
         clients: &HttpClients,
         credentials: &Credentials,
     ) -> Option<RefreshedCredentials> {
-        let gh_token = credentials.access_token_str()?;
+        let mut gh_token = credentials.access_token_str()?.to_string();
+        let mut new_gh_access: Option<Secret> = None;
+        let mut new_gh_refresh: Option<Secret> = None;
+
         let url = "https://api.github.com/copilot_internal/v2/token";
         let client = clients.client_for(url, Some(credentials)).ok()?;
-        let resp = tokio::time::timeout(
-            Duration::from_secs(20),
+
+        let exchange = |tok: &str| {
             client
                 .get(url)
-                .header("Authorization", format!("token {gh_token}"))
+                .header("Authorization", format!("token {tok}"))
                 .header("Accept", "application/json")
-                .header("User-Agent", "GithubCopilot/1.0")
-                .send(),
-        )
-        .await
-        .ok()?
-        .ok()?;
+                .header("Editor-Version", "vscode/1.99.0")
+                .header("Editor-Plugin-Version", "copilot-chat/0.26.7")
+                .header("User-Agent", "GitHubCopilotChat/0.26.7")
+                .header("x-github-api-version", "2025-04-01")
+                .send()
+        };
+
+        let mut resp = tokio::time::timeout(Duration::from_secs(20), exchange(&gh_token))
+            .await
+            .ok()?
+            .ok()?;
+
+        // Stage 2 fallback: if the GitHub OAuth token itself expired and we have a refresh token, refresh GitHub first.
+        if resp.status().as_u16() == 401 {
+            if let Some(rt) = credentials.refresh_token.as_ref().filter(|s| !s.is_empty()) {
+                if let Some(cid) = self.oauth_client_id(registry::oauth_config("github")) {
+                    let gh_refresh_url = "https://github.com/login/oauth/access_token";
+                    if let Ok(gh_client) = clients.client_for(gh_refresh_url, Some(credentials)) {
+                        if let Ok(Ok(r2)) = tokio::time::timeout(
+                            Duration::from_secs(20),
+                            gh_client
+                                .post(gh_refresh_url)
+                                .header("Accept", "application/json")
+                                .form(&[
+                                    ("client_id", cid.as_str()),
+                                    ("grant_type", "refresh_token"),
+                                    ("refresh_token", rt.expose()),
+                                ])
+                                .send(),
+                        )
+                        .await
+                        {
+                            if r2.status().is_success() {
+                                if let Ok(v) = r2.json::<Value>().await {
+                                    if let Some(at) = v.get("access_token").and_then(Value::as_str)
+                                    {
+                                        gh_token = at.to_string();
+                                        new_gh_access = Some(Secret::new(at));
+                                        if let Some(nrt) =
+                                            v.get("refresh_token").and_then(Value::as_str)
+                                        {
+                                            new_gh_refresh = Some(Secret::new(nrt));
+                                        }
+                                        if let Ok(Ok(retry)) = tokio::time::timeout(
+                                            Duration::from_secs(20),
+                                            exchange(&gh_token),
+                                        )
+                                        .await
+                                        {
+                                            resp = retry;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if crate::executor::refresh_lock::is_unrecoverable_refresh_error(status, &body) {
+                return Some(RefreshedCredentials::unrecoverable());
+            }
             return None;
         }
         let data: Value = resp.json().await.ok()?;
         let token = data.get("token").and_then(Value::as_str)?;
         let now = chrono::Utc::now().timestamp();
-        let expires_in = data
-            .get("expires_at")
-            .and_then(Value::as_i64)
-            .map(|exp| (exp - now).max(60));
+        let exp_secs = data.get("expires_at").and_then(Value::as_i64);
+        let expires_in = exp_secs.map(|exp| (exp - now).max(60));
+        let exp_iso = exp_secs
+            .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+
+        let mut psd_updates = Map::new();
+        psd_updates.insert("copilotToken".into(), json!(token));
+        if let Some(ref iso) = exp_iso {
+            psd_updates.insert("copilotTokenExpiresAt".into(), json!(iso));
+        }
+
+        // Preserve durable GitHub OAuth `access_token` (only update it if stage-2 refreshed it).
         Some(RefreshedCredentials {
-            access_token: Some(Secret::new(token)),
-            refresh_token: credentials.refresh_token.clone(),
+            access_token: new_gh_access,
+            refresh_token: new_gh_refresh,
             expires_in,
+            copilot_token: Some(Secret::new(token)),
+            copilot_token_expires_at: exp_iso,
+            psd_updates,
+            ..Default::default()
         })
     }
 
@@ -930,31 +1310,48 @@ impl<'a> DefaultExecutor<'a> {
         clients: &HttpClients,
         refresh_token: &str,
     ) -> Option<RefreshedCredentials> {
-        let oauth = registry::oauth_config(self.provider)?;
-        let refresh = oauth.get("refresh")?.as_object()?;
-        let token_url = oauth.get("tokenUrl").and_then(Value::as_str)?;
-        let encoding = refresh
-            .get("encoding")
+        let oauth = registry::oauth_config(self.provider);
+        let refresh = oauth
+            .and_then(|o| o.get("refresh"))
+            .and_then(Value::as_object);
+        let token_url = oauth
+            .and_then(|o| o.get("tokenUrl"))
             .and_then(Value::as_str)
-            .unwrap_or("form");
-        let client_id = self.oauth_client_id(Some(oauth));
+            .or(self.transport.token_url.as_deref())
+            .or(match self.provider {
+                "antigravity" | "gemini-cli" | "gemini" => {
+                    Some("https://oauth2.googleapis.com/token")
+                }
+                "codex" | "chatgpt" => Some("https://auth.openai.com/oauth/token"),
+                "claude" => Some("https://console.anthropic.com/v1/oauth/token"),
+                _ => None,
+            })?;
+        let encoding = if self.provider == "codex" {
+            "json"
+        } else {
+            refresh
+                .and_then(|r| r.get("encoding"))
+                .and_then(Value::as_str)
+                .unwrap_or("form")
+        };
+        let client_id = self.oauth_client_id(oauth);
         let mut params = Map::new();
         params.insert("grant_type".into(), json!("refresh_token"));
         params.insert("refresh_token".into(), json!(refresh_token));
         if let Some(cid) = client_id {
             params.insert("client_id".into(), json!(cid));
         }
-        if self.provider == "gemini" {
+        if matches!(self.provider, "gemini" | "gemini-cli" | "antigravity") {
             if let Some(cs) = self.oauth_client_secret() {
                 params.insert("client_secret".into(), json!(cs));
             }
         }
-        if let Some(scope) = refresh.get("scope").and_then(Value::as_str) {
+        if let Some(scope) = refresh.and_then(|r| r.get("scope")).and_then(Value::as_str) {
             params.insert("scope".into(), json!(scope));
         }
 
         let client = clients.client_for(token_url, None).ok()?;
-        let req = if encoding == "json" {
+        let mut req = if encoding == "json" {
             client
                 .post(token_url)
                 .header("Accept", "application/json")
@@ -969,14 +1366,26 @@ impl<'a> DefaultExecutor<'a> {
                 .header("Accept", "application/json")
                 .form(&form)
         };
+        if matches!(self.provider, "opencode-go" | "opencode-zen" | "opencode") {
+            req = req.header("User-Agent", "opencode/1.0");
+        }
         let resp = tokio::time::timeout(Duration::from_secs(20), req.send())
             .await
             .ok()?
             .ok()?;
+        let status = resp.status().as_u16();
         if !resp.status().is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            if crate::executor::refresh_lock::is_unrecoverable_refresh_error(status, &body) {
+                return Some(RefreshedCredentials::unrecoverable());
+            }
             return None;
         }
         let tokens: Value = resp.json().await.ok()?;
+        let mut psd_updates = Map::new();
+        if let Some(org_id) = tokens.get("org_id").and_then(Value::as_str) {
+            psd_updates.insert("orgId".into(), json!(org_id));
+        }
         Some(RefreshedCredentials {
             access_token: tokens
                 .get("access_token")
@@ -989,6 +1398,12 @@ impl<'a> DefaultExecutor<'a> {
                     .unwrap_or(refresh_token),
             )),
             expires_in: tokens.get("expires_in").and_then(Value::as_i64),
+            id_token: tokens
+                .get("id_token")
+                .and_then(Value::as_str)
+                .map(Secret::new),
+            psd_updates,
+            ..Default::default()
         })
     }
 
@@ -1035,6 +1450,7 @@ impl<'a> DefaultExecutor<'a> {
                     .unwrap_or(refresh_token),
             )),
             expires_in: tokens.get("expires_in").and_then(Value::as_i64),
+            ..Default::default()
         })
     }
 
@@ -1057,6 +1473,11 @@ impl<'a> DefaultExecutor<'a> {
         .ok()?
         .ok()?;
         if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if crate::executor::refresh_lock::is_unrecoverable_refresh_error(status, &body) {
+                return Some(RefreshedCredentials::unrecoverable());
+            }
             return None;
         }
         let tokens: Value = resp.json().await.ok()?;
@@ -1072,6 +1493,7 @@ impl<'a> DefaultExecutor<'a> {
                     .unwrap_or(refresh_token),
             )),
             expires_in: tokens.get("expiresIn").and_then(Value::as_i64),
+            ..Default::default()
         })
     }
 
@@ -1120,6 +1542,7 @@ impl<'a> DefaultExecutor<'a> {
                     .unwrap_or(refresh_token),
             )),
             expires_in,
+            ..Default::default()
         })
     }
 
@@ -1163,31 +1586,69 @@ impl<'a> DefaultExecutor<'a> {
                     .unwrap_or(refresh_token),
             )),
             expires_in: tokens.get("expires_in").and_then(Value::as_i64),
+            ..Default::default()
         })
     }
 }
 
-/// `refreshWithRetry`: up to `max_retries` attempts with linear 1s/2s backoff.
+/// `refreshWithRetry`: serialized per connection, 10s dedup cache, stops immediately
+/// on unrecoverable IdP errors (`invalid_grant`, `refresh_token_reused`).
 pub async fn refresh_with_retry(
     executor: &DefaultExecutor<'_>,
     clients: &HttpClients,
     credentials: &mut Credentials,
     max_retries: usize,
 ) -> Option<RefreshedCredentials> {
+    let dedup_key = credentials
+        .refresh_token
+        .as_ref()
+        .map(Secret::expose)
+        .or_else(|| credentials.access_token_str())
+        .unwrap_or("")
+        .to_string();
+
+    let lock = credentials
+        .connection_id
+        .as_deref()
+        .map(crate::executor::refresh_lock::connection_refresh_lock);
+    let _guard = match lock.as_ref() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
+
+    if let Some(cached) =
+        crate::executor::refresh_lock::get_dedup_cached(executor.provider, &dedup_key)
+    {
+        return Some(cached);
+    }
+
     for attempt in 0..max_retries {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
         }
         if let Some(res) = executor.refresh_credentials(clients, credentials).await {
-            if let Some(rt) = &res.refresh_token {
-                if credentials.refresh_token.as_ref().map(Secret::expose) != Some(rt.expose()) {
-                    if let Some(at) = &res.access_token {
-                        credentials.access_token = Some(at.clone());
-                    }
-                    credentials.refresh_token = Some(rt.clone());
-                }
+            if res.unrecoverable {
+                tracing::warn!(
+                    provider = %executor.provider,
+                    "OAuth refresh returned unrecoverable error; stopping retries"
+                );
+                return None;
             }
-            if res.access_token.is_some() {
+            if let Some(rt) = &res.refresh_token {
+                credentials.refresh_token = Some(rt.clone());
+            }
+            if let Some(at) = &res.access_token {
+                credentials.access_token = Some(at.clone());
+            }
+            if let Some(ct) = &res.copilot_token {
+                credentials.copilot_token = Some(ct.clone());
+            }
+            if res.has_credential_update() {
+                crate::executor::refresh_lock::put_dedup_cached(
+                    executor.provider,
+                    &dedup_key,
+                    &res,
+                );
                 return Some(res);
             }
         }

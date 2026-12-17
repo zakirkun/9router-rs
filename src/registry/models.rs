@@ -59,6 +59,15 @@ pub fn normalize_model_id(model: &str) -> String {
 
 const DOT_VERSION_PROVIDERS: &[&str] = &["kr", "kiro"];
 
+/// `PROVIDER_MODELS[alias]` slice (empty if unknown).
+pub fn models_for_provider(alias: &str) -> &'static [ModelEntry] {
+    REGISTRY
+        .provider_models
+        .get(alias)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
 /// `findModel(models, modelId, aliasOrId)`.
 pub fn find_model<'a>(alias: &str, model_id: &str) -> Option<&'a ModelEntry> {
     let models = REGISTRY.provider_models.get(alias)?;

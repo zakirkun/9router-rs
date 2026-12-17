@@ -6,9 +6,7 @@ use crate::error::{error_response, unavailable_response, upstream_response_heade
 use crate::formats::detect_format_by_endpoint;
 use crate::handlers::bypass::handle_bypass_request;
 use crate::handlers::chat_core::{handle_chat_core, ChatCoreArgs, ChatCoreResult};
-use crate::routing::capacity_adapter::{
-    augment_models_with_capacity_adapter, detect_required_capabilities, maybe_strip_for_adapter,
-};
+use crate::routing::capacity_adapter::{detect_required_capabilities, maybe_strip_for_adapter};
 use crate::routing::combo::{
     extract_prompt_state, handle_combo_chat_with_options, handle_fusion_chat,
     normalize_sticky_limit, order_models_by_choice, parse_smart_route_answer, ComboOptions,
@@ -71,7 +69,11 @@ pub async fn handle_chat_body(
     let api_key = extract_client_api_key(headers, query);
     let settings = state.db.get_settings().await.unwrap_or_default();
 
-    if settings.require_api_key() {
+    let require_key = state
+        .config
+        .require_api_key_env
+        .unwrap_or_else(|| settings.require_api_key());
+    if require_key {
         let Some(ref key) = api_key else {
             return error_response(401, "Missing API key", &[]);
         };
@@ -150,6 +152,9 @@ pub async fn handle_chat_body(
         }
     }
 
+    // Apply RTK tool-result compression, Caveman/Ponytail/CustomPromptPairs & REA Allow
+    crate::rtk::apply_request_modifiers(&mut body, &settings, headers);
+
     let raw_headers = header_map_to_raw(headers);
     let session_id = raw_headers
         .get("x-session-id")
@@ -171,43 +176,80 @@ pub async fn handle_chat_body(
     };
 
     let required_caps = detect_required_capabilities(&body);
+    let is_ollama_chat = endpoint.ends_with("/api/chat");
 
-    if let Ok(Some(combo_models)) = get_combo_models(&state.db, &original_model).await {
-        return run_combo(state, &body, &original_model, &combo_models, &req_ctx, 0).await;
-    }
-
-    // Capacity adapter for single-model requests when required hard modality is unsupported
-    if !required_caps.is_empty() {
+    let resp = if let Ok(Some(combo_models)) = get_combo_models(&state.db, &original_model).await {
+        run_combo(
+            state,
+            &body,
+            &original_model,
+            &combo_models,
+            &req_ctx,
+            &mut key_ctx,
+            0,
+        )
+        .await
+    } else if !required_caps.is_empty() {
+        // Capacity adapter for single-model requests when required hard modality is unsupported
         let single_list = vec![original_model.clone()];
-        let (augmented, adapter_models) =
-            augment_models_with_capacity_adapter(&single_list, &required_caps, &settings);
-        if !adapter_models.is_empty() {
-            let adapters = Arc::new(adapter_models);
+        let aug = crate::routing::capacity_adapter::augment_models_with_capacity_adapter_detailed(
+            &single_list,
+            &required_caps,
+            &settings,
+        );
+        let allowed_adapters = if let Some(ctx) = key_ctx.as_mut() {
+            ctx.filter_adapter_models(&state.db, aug.adapter_models)
+                .await
+                .unwrap_or_default()
+        } else {
+            aug.adapter_models
+        };
+        if !allowed_adapters.is_empty() {
+            let mut augmented = allowed_adapters.clone();
+            augmented.push(original_model.clone());
+            let adapters = Arc::new(allowed_adapters);
             let req_ref = &req_ctx;
             let body_for_seats = body.clone();
-            return handle_combo_chat_with_options(
+            handle_combo_chat_with_options(
                 &state.combo_rotation,
                 ComboOptions {
                     combo_name: "__capacity_adapter__",
                     models: &augmented,
-                    strategy: "fallback",
+                    strategy: if aug.use_round_robin {
+                        "round-robin"
+                    } else {
+                        "fallback"
+                    },
                     sticky_limit: 1,
                     auto_switch: false,
                     request_body: Some(&body),
-                    preordered_models: Some(augmented.clone()),
+                    preordered_models: if aug.use_round_robin {
+                        None
+                    } else {
+                        Some(augmented.clone())
+                    },
                     smart_session_id: None,
                     active_sticky_model: None,
+                    empty_peek_deadline: state.config.empty_peek_deadline,
                 },
                 move |seat_model| {
                     let b = maybe_strip_for_adapter(body_for_seats.clone(), &seat_model, &adapters);
                     handle_single_model_chat(state, b, seat_model, req_ref, 1)
                 },
             )
-            .await;
+            .await
+        } else {
+            handle_single_model_chat(state, body, original_model.clone(), &req_ctx, 0).await
         }
-    }
+    } else {
+        handle_single_model_chat(state, body, original_model.clone(), &req_ctx, 0).await
+    };
 
-    handle_single_model_chat(state, body, original_model, &req_ctx, 0).await
+    if is_ollama_chat {
+        crate::stream::transform_response_to_ollama(resp, &original_model).await
+    } else {
+        resp
+    }
 }
 
 struct ChatRequestMeta {
@@ -224,6 +266,7 @@ fn run_combo<'a>(
     combo_name: &'a str,
     combo_models: &'a [String],
     meta: &'a ChatRequestMeta,
+    key_ctx: &'a mut Option<crate::routing::key_access::KeyAccessContext>,
     depth: usize,
 ) -> Pin<Box<dyn Future<Output = Response> + Send + 'a>> {
     Box::pin(async move {
@@ -259,20 +302,26 @@ fn run_combo<'a>(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let mut tuning = FusionTuning::default();
-            if let Some(mp) = combo_cfg
-                .and_then(|o| o.get("minPanel"))
+            let ft = combo_cfg
+                .and_then(|o| o.get("fusionTuning"))
+                .and_then(Value::as_object);
+            if let Some(mp) = ft
+                .and_then(|f| f.get("minPanel"))
+                .or_else(|| combo_cfg.and_then(|o| o.get("minPanel")))
                 .and_then(Value::as_u64)
             {
                 tuning.min_panel = (mp as usize).max(2);
             }
-            if let Some(gr) = combo_cfg
-                .and_then(|o| o.get("stragglerGraceMs"))
+            if let Some(gr) = ft
+                .and_then(|f| f.get("stragglerGraceMs"))
+                .or_else(|| combo_cfg.and_then(|o| o.get("stragglerGraceMs")))
                 .and_then(Value::as_u64)
             {
                 tuning.straggler_grace_ms = gr;
             }
-            if let Some(to) = combo_cfg
-                .and_then(|o| o.get("panelHardTimeoutMs"))
+            if let Some(to) = ft
+                .and_then(|f| f.get("panelHardTimeoutMs"))
+                .or_else(|| combo_cfg.and_then(|o| o.get("panelHardTimeoutMs")))
                 .and_then(Value::as_u64)
             {
                 tuning.panel_hard_timeout_ms = to;
@@ -292,8 +341,20 @@ fn run_combo<'a>(
 
         // Capacity adapter augmentation if combo lacks a required hard modality
         let required_caps = detect_required_capabilities(body);
-        let (effective_models, adapter_models) =
-            augment_models_with_capacity_adapter(combo_models, &required_caps, &settings);
+        let aug = crate::routing::capacity_adapter::augment_models_with_capacity_adapter_detailed(
+            combo_models,
+            &required_caps,
+            &settings,
+        );
+        let adapter_models = if let Some(ctx) = key_ctx.as_mut() {
+            ctx.filter_adapter_models(&state.db, aug.adapter_models)
+                .await
+                .unwrap_or_default()
+        } else {
+            aug.adapter_models
+        };
+        let mut effective_models = adapter_models.clone();
+        effective_models.extend(combo_models.iter().cloned());
 
         // Smart strategy: resolve router model choice with session stickiness
         let mut preordered_models: Option<Vec<String>> = None;
@@ -400,6 +461,7 @@ fn run_combo<'a>(
                 preordered_models,
                 smart_session_id: meta.session_id.as_deref(),
                 active_sticky_model: active_sticky_model.as_deref(),
+                empty_peek_deadline: state.config.empty_peek_deadline,
             },
             move |seat_model| {
                 let b = maybe_strip_for_adapter(body.clone(), &seat_model, &adapters);
@@ -422,6 +484,63 @@ async fn resolve_smart_choice(
     if prompt_state.is_empty() || candidates.len() <= 1 {
         return None;
     }
+
+    // Native System One routing when `router_model` is a System One decision model (`opencode/clef`, etc.)
+    if let Ok(info) = get_model_info(&state.db, router_model).await {
+        if let Some(prov) = info.provider {
+            if crate::handlers::systemone::is_systemone_model(&prov, &info.model) {
+                if let Ok(CredentialLookup::Found(creds)) = state
+                    .credentials
+                    .get_provider_credentials(&state.db, &prov, &HashSet::new(), Some(&info.model))
+                    .await
+                {
+                    let so_body = json!({
+                        "model": info.model,
+                        "state": prompt_state,
+                        "questions": {
+                            "model": {
+                                "type": "select",
+                                "options": candidates,
+                                "description": "Select the best model for this user request"
+                            }
+                        }
+                    });
+                    if let Ok(Ok((ans, _))) = tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        crate::handlers::systemone::execute_systemone_call(
+                            state,
+                            &prov,
+                            &info.model,
+                            &so_body,
+                            &creds,
+                        ),
+                    )
+                    .await
+                    {
+                        if let Some(choice_str) = ans
+                            .pointer("/answers/model")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .or_else(|| v.get("value").and_then(Value::as_str))
+                                    .or_else(|| v.get("answer").and_then(Value::as_str))
+                            })
+                            .filter(|s| candidates.iter().any(|c| c == s))
+                        {
+                            let conf = ans
+                                .pointer("/answers/model/confidence")
+                                .and_then(Value::as_f64);
+                            return Some(crate::routing::combo::SmartRouteChoice {
+                                choice: choice_str.to_string(),
+                                confidence: conf,
+                                probabilities: Default::default(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let list_str = candidates.join(", ");
     let router_body = json!({
         "model": router_model,
@@ -476,7 +595,17 @@ fn handle_single_model_chat<'a>(
 
         let Some(provider) = model_info.provider else {
             if let Ok(Some(nested_models)) = get_combo_models(&state.db, &model_str).await {
-                return run_combo(state, &body, &model_str, &nested_models, meta, depth).await;
+                let mut nested_key = None;
+                return run_combo(
+                    state,
+                    &body,
+                    &model_str,
+                    &nested_models,
+                    meta,
+                    &mut nested_key,
+                    depth,
+                )
+                .await;
             }
             return error_response(400, "Invalid model format", &[]);
         };

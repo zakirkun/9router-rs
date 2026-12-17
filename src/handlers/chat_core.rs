@@ -22,11 +22,15 @@ use crate::routing::credentials::clear_account_error;
 use crate::state::AppState;
 use crate::stream::pipe::{pipe_eventstream_response, pipe_sse_response};
 use crate::stream::transform::{SseTransformer, StreamMode, StreamTransformConfig};
+use crate::telemetry::{write_translator_stage_log, LiveRequestLog};
 use crate::translator::concerns::client::{detect_client_tool, is_native_passthrough};
+use crate::translator::concerns::modality::strip_unsupported_modalities;
+use crate::translator::concerns::prefetch::prefetch_remote_images;
 use crate::translator::concerns::thinking::{apply_thinking, strip_thinking_suffix};
 use crate::translator::concerns::tool_call::{
     default_claude_tool_type, should_default_claude_tool_type,
 };
+use crate::translator::concerns::web_tools::unwrap_cline_envelope;
 use crate::translator::formats::claude::{
     anchor_claude_cache, build_thinking_recovery_body, decloak_tool_names,
     normalize_claude_passthrough, remember_claude_signatures, store_claude_thinking,
@@ -281,6 +285,19 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
 
     let started = std::time::Instant::now();
     let capture_details = enable_observability || state.config.enable_request_logs;
+    let settings_obs = state.db.get_settings().await.unwrap_or_default();
+    let max_detail_records: usize = settings_obs
+        .get("observabilityMaxRecords")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .map(|n| n as usize)
+        .unwrap_or(state.config.observability_max_records);
+    let max_detail_bytes: usize = settings_obs
+        .get("observabilityMaxJsonSize")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .map(|n| n as usize)
+        .unwrap_or(state.config.observability_max_json_size);
     let req_headers_snapshot: Map<String, Value> = if capture_details {
         raw_headers
             .iter()
@@ -291,6 +308,13 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
     };
 
     let connection_id = credentials.connection_id.clone();
+    let pending_guard =
+        state
+            .live_events
+            .track_pending(&provider, &model, connection_id.as_deref(), &endpoint);
+    if state.config.enable_request_logs {
+        write_translator_stage_log(&state.config.data_dir, "1_req_client.json", &body);
+    }
     let source_format = source_format_override.unwrap_or_else(|| detect_format(&body));
     let session_seed = capture_session_id(
         &body,
@@ -390,6 +414,15 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
 
     credentials.raw_headers = raw_headers;
     let passthrough = is_native_passthrough(client_tool.as_deref(), &provider);
+
+    if !passthrough {
+        let caps = registry::capabilities::get_capabilities_for_model(&provider, &upstream_model);
+        strip_unsupported_modalities(&mut body, source_format, &caps);
+        prefetch_remote_images(&state.http, &mut body, target_format).await;
+    }
+    if state.config.enable_request_logs {
+        write_translator_stage_log(&state.config.data_dir, "2_req_source.json", &body);
+    }
 
     let (mut translated_body, tool_name_map, custom_tool_names) = if passthrough {
         let mut b = body.clone();
@@ -492,6 +525,14 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
         anchor_claude_cache(&mut translated_body);
     }
 
+    if state.config.enable_request_logs {
+        write_translator_stage_log(
+            &state.config.data_dir,
+            "4_req_target.json",
+            &translated_body,
+        );
+    }
+
     let executor = DefaultExecutor::new(&provider);
     let exec_res = executor
         .execute(
@@ -527,7 +568,7 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
         if let Some(refreshed) =
             refresh_with_retry(&executor, &state.http, &mut credentials, 3).await
         {
-            if refreshed.access_token.is_some() {
+            if refreshed.has_credential_update() {
                 tracing::info!(provider = %provider, model = %model, "token refreshed");
                 apply_refreshed_credentials(&mut credentials, &refreshed);
                 if let Some(cid) = connection_id.as_deref() {
@@ -754,12 +795,67 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    let is_responses_upstream = provider_response_format == Format::OpenAiResponses
+        || matches!(provider.as_str(), "codex" | "chatgpt" | "grok-cli");
+    let looks_like_sse = upstream_ct.contains("text/event-stream")
+        || (is_responses_upstream && upstream_ct.is_empty());
+
     // Provider forced streaming (or Responses wire) while client requested JSON
     if !client_requested_streaming
         && (provider_requires_streaming || provider_response_format == Format::OpenAiResponses)
-        && upstream_ct.contains("text/event-stream")
+        && looks_like_sse
     {
-        let sse_text = exec_resp.response.text().await.unwrap_or_default();
+        let sse_text = match read_text_with_idle_timeout(
+            exec_resp.response,
+            state.config.responses_json_idle_timeout,
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(msg) => return error_result(504, msg, None, &upstream_headers),
+        };
+        // Preserve native Responses API payload verbatim when client requested Responses format
+        if source_format == Format::OpenAiResponses && is_responses_upstream {
+            if let Some(native_resp) =
+                crate::handlers::sse_to_json::extract_native_responses_json(&sse_text)
+            {
+                if let Some(err) = native_resp.get("error") {
+                    let status = err
+                        .get("status")
+                        .and_then(Value::as_u64)
+                        .filter(|&s| (400..=599).contains(&s))
+                        .map(|s| s as u16)
+                        .unwrap_or(502);
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Upstream Responses stream failed")
+                        .to_string();
+                    return error_result(status, msg, None, &upstream_headers);
+                }
+                return finalize_non_streaming_body(
+                    state,
+                    NonStreamFinalize {
+                        response_body: native_resp,
+                        provider,
+                        model,
+                        source_format,
+                        target_format: Format::OpenAiResponses,
+                        connection_id,
+                        api_key,
+                        endpoint,
+                        tool_name_map,
+                        custom_tool_names,
+                        upstream_headers,
+                        client_tool,
+                        capture_details,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        req_headers: req_headers_snapshot,
+                        upstream_url: exec_resp.url,
+                    },
+                );
+            }
+        }
         return match parse_sse_to_openai_response(&sse_text, &model) {
             Some(parsed) => {
                 if let Some(err) = parsed.get("error") {
@@ -809,8 +905,16 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
 
     // True non-streaming response
     if !stream {
-        let response_body = if upstream_ct.contains("text/event-stream") {
-            let sse_text = exec_resp.response.text().await.unwrap_or_default();
+        let response_body = if looks_like_sse {
+            let sse_text = match read_text_with_idle_timeout(
+                exec_resp.response,
+                state.config.responses_json_idle_timeout,
+            )
+            .await
+            {
+                Ok(t) => t,
+                Err(msg) => return error_result(504, msg, None, &upstream_headers),
+            };
             match parse_sse_to_openai_response(&sse_text, &model) {
                 Some(parsed) => {
                     if let Some(err) = parsed.get("error") {
@@ -876,11 +980,17 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
     }
 
     // Streaming response — block HTML/text error pages masquerading as 200
-    let is_ollama_ndjson = upstream_ct.contains("application/x-ndjson")
-        && registry::transport(&provider).is_some_and(|t| t.wire_format() == Format::Ollama);
-    let is_aws_eventstream = upstream_ct.contains("application/vnd.amazon.eventstream");
+    let is_ndjson_wire = upstream_ct.contains("application/x-ndjson")
+        && (registry::transport(&provider)
+            .is_some_and(|t| matches!(t.wire_format(), Format::Ollama | Format::CommandCode))
+            || matches!(
+                provider_response_format,
+                Format::Ollama | Format::CommandCode
+            ));
+    let is_aws_eventstream = upstream_ct.contains("application/vnd.amazon.eventstream")
+        || (provider_response_format == Format::Kiro && upstream_ct.contains("eventstream"));
     if !upstream_ct.is_empty()
-        && !is_ollama_ndjson
+        && !is_ndjson_wire
         && !is_aws_eventstream
         && !upstream_ct.contains("text/event-stream")
         && !upstream_ct.contains("application/json")
@@ -917,17 +1027,31 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
         .unwrap_or(state.config.stream_stall_timeout);
 
     let db = state.db.clone();
+    let live_events = state.live_events.clone();
     let p_clone = provider.clone();
     let m_clone = model.clone();
     let cid_clone = connection_id.clone();
     let key_clone = api_key.clone();
     let ep_clone = endpoint.clone();
     let url_clone = exec_resp.url.clone();
-    let max_detail_records: usize = 500;
-    let max_detail_bytes: usize = 1024 * 1024;
 
     let on_complete = move |summary: crate::stream::transform::StreamSummary| {
+        let _active_guard = pending_guard;
+        let total_ms = started.elapsed().as_millis() as u64;
         let usage_json = Value::Object(summary.usage.clone().unwrap_or_default());
+        live_events.push_request_log(LiveRequestLog {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            provider: p_clone.clone(),
+            model: m_clone.clone(),
+            connection_id: cid_clone.clone(),
+            endpoint: ep_clone.clone(),
+            status: 200,
+            latency_ms: total_ms,
+            ttft_ms: summary.ttft_ms,
+            tokens: summary.usage.as_ref().map(|u| Value::Object(u.clone())),
+            error: None,
+        });
         if let Some(usage) = summary.usage {
             let db_u = db.clone();
             let rec = UsageEntry {
@@ -953,10 +1077,12 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
                 item.insert("connectionId".into(), json!(cid));
             }
             item.insert("status".into(), json!("success"));
-            item.insert(
-                "latency".into(),
-                json!({ "totalMs": started.elapsed().as_millis() as u64 }),
-            );
+            let mut lat = Map::new();
+            lat.insert("totalMs".into(), json!(total_ms));
+            if let Some(ttft) = summary.ttft_ms {
+                lat.insert("ttftMs".into(), json!(ttft));
+            }
+            item.insert("latency".into(), Value::Object(lat));
             item.insert("tokens".into(), usage_json);
             item.insert(
                 "request".into(),
@@ -1115,12 +1241,25 @@ struct DetailRecordArgs {
 }
 
 fn spawn_record_detail(state: &AppState, enabled: bool, args: DetailRecordArgs) {
+    state.live_events.push_request_log(LiveRequestLog {
+        id: uuid::Uuid::new_v4().to_string(),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        provider: args.provider.clone(),
+        model: args.model.clone(),
+        connection_id: args.connection_id.clone(),
+        endpoint: args.endpoint.clone(),
+        status: if args.status == "success" { 200 } else { 502 },
+        latency_ms: args.latency_ms,
+        ttft_ms: None,
+        tokens: Some(args.tokens.clone()),
+        error: args.error_message.clone(),
+    });
     if !enabled {
         return;
     }
     let db = state.db.clone();
-    let max_records: usize = 500;
-    let max_bytes: usize = 1024 * 1024;
+    let cfg_max_records = state.config.observability_max_records;
+    let cfg_max_bytes = state.config.observability_max_json_size;
     let mut item = Map::new();
     item.insert("provider".into(), json!(args.provider));
     item.insert("model".into(), json!(args.model));
@@ -1142,12 +1281,30 @@ fn spawn_record_detail(state: &AppState, enabled: bool, args: DetailRecordArgs) 
         item.insert("response".into(), json!({ "error": err }));
     }
     tokio::spawn(async move {
+        let settings = db.get_settings().await.unwrap_or_default();
+        let max_records = settings
+            .get("observabilityMaxRecords")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .map(|n| n as usize)
+            .unwrap_or(cfg_max_records);
+        let max_bytes = settings
+            .get("observabilityMaxJsonSize")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .map(|n| n as usize)
+            .unwrap_or(cfg_max_bytes);
         let _ = db.save_request_detail(item, max_records, max_bytes).await;
     });
 }
 
 fn finalize_non_streaming_body(state: &AppState, args: NonStreamFinalize) -> ChatCoreResult {
-    let decloaked = decloak_tool_names(args.response_body, args.tool_name_map.as_ref());
+    let raw_body = if matches!(args.provider.as_str(), "cline" | "clinepass") {
+        unwrap_cline_envelope(args.response_body)
+    } else {
+        args.response_body
+    };
+    let decloaked = decloak_tool_names(raw_body, args.tool_name_map.as_ref());
 
     // Capture signed Claude thinking blocks & signatures for subsequent tool turns
     if args.provider == "claude" {
@@ -1282,12 +1439,44 @@ fn finalize_non_streaming_body(state: &AppState, args: NonStreamFinalize) -> Cha
     ChatCoreResult::Success(json_response(200, &translated, &headers))
 }
 
+async fn read_text_with_idle_timeout(
+    mut response: reqwest::Response,
+    idle_timeout: std::time::Duration,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    loop {
+        match tokio::time::timeout(idle_timeout, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => buf.extend_from_slice(&chunk),
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(format!("Upstream stream read error: {e}")),
+            Err(_) => {
+                return Err(format!(
+                    "Upstream SSE idle timeout after {}ms",
+                    idle_timeout.as_millis()
+                ))
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn apply_refreshed_credentials(creds: &mut Credentials, r: &RefreshedCredentials) {
     if let Some(t) = &r.access_token {
         creds.access_token = Some(t.clone());
     }
     if let Some(t) = &r.refresh_token {
         creds.refresh_token = Some(t.clone());
+    }
+    if let Some(ct) = &r.copilot_token {
+        creds.copilot_token = Some(ct.clone());
+    }
+    if let Some(ak) = &r.api_key {
+        creds.api_key = Some(ak.clone());
+    }
+    if !r.psd_updates.is_empty() {
+        for (k, v) in &r.psd_updates {
+            creds.provider_specific_data.insert(k.clone(), v.clone());
+        }
     }
     if let Some(secs) = r.expires_in {
         let exp = chrono::Utc::now() + chrono::Duration::seconds(secs);
@@ -1306,6 +1495,23 @@ async fn persist_refreshed_credentials(
     }
     if let Some(t) = &r.refresh_token {
         patch.insert("refreshToken".into(), json!(t.expose()));
+    }
+    if let Some(t) = &r.id_token {
+        patch.insert("idToken".into(), json!(t.expose()));
+    }
+    if let Some(t) = &r.api_key {
+        patch.insert("apiKey".into(), json!(t.expose()));
+    }
+    if !r.psd_updates.is_empty() {
+        let mut merged_psd = db
+            .get_provider_connection_by_id(conn_id)
+            .await?
+            .map(|c| c.provider_specific_data())
+            .unwrap_or_default();
+        for (k, v) in &r.psd_updates {
+            merged_psd.insert(k.clone(), v.clone());
+        }
+        patch.insert("providerSpecificData".into(), Value::Object(merged_psd));
     }
     if let Some(secs) = r.expires_in {
         let exp = chrono::Utc::now() + chrono::Duration::seconds(secs);

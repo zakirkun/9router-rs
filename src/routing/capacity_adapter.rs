@@ -264,15 +264,23 @@ pub fn reorder_by_capabilities(models: &[String], required: &HashSet<String>) ->
     indexed.into_iter().map(|(_, _, m)| m.clone()).collect()
 }
 
+/// Per-modality capacity adapter rule (reference: `settings.capacityAdapter[modality]`).
+#[derive(Debug, Clone)]
+pub struct ModalityAdapterRule {
+    pub enabled: bool,
+    pub round_robin: bool,
+    pub models: Vec<String>,
+}
+
 /// Parsed `settings.capacityAdapter` configuration.
 #[derive(Debug, Clone)]
 pub struct CapacityAdapterConfig {
     pub enabled: bool,
     pub strategy: String,
-    pub vision: Vec<String>,
-    pub pdf: Vec<String>,
-    pub audio_input: Vec<String>,
-    pub video_input: Vec<String>,
+    pub vision: ModalityAdapterRule,
+    pub pdf: ModalityAdapterRule,
+    pub audio_input: ModalityAdapterRule,
+    pub video_input: ModalityAdapterRule,
 }
 
 fn migrate_model_list(val: Option<&Value>, default_model: &str) -> Vec<String> {
@@ -294,31 +302,174 @@ fn migrate_model_list(val: Option<&Value>, default_model: &str) -> Vec<String> {
     }
 }
 
-/// Parse `settings.capacityAdapter` with defaults matching `capacityAdapter.js`.
+fn parse_modality_rule(
+    raw_field: Option<&Value>,
+    top_enabled: Option<bool>,
+    top_round_robin: bool,
+    default_model: &str,
+) -> ModalityAdapterRule {
+    if let Some(obj) = raw_field.and_then(Value::as_object) {
+        let enabled = obj
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| top_enabled.unwrap_or(false));
+        let round_robin = obj
+            .get("roundRobin")
+            .and_then(Value::as_bool)
+            .unwrap_or(top_round_robin);
+        let models = migrate_model_list(obj.get("models"), default_model);
+        ModalityAdapterRule {
+            enabled,
+            round_robin,
+            models,
+        }
+    } else {
+        ModalityAdapterRule {
+            enabled: top_enabled.unwrap_or(false),
+            round_robin: top_round_robin,
+            models: migrate_model_list(raw_field, default_model),
+        }
+    }
+}
+
+/// Parse `settings.capacityAdapter` supporting BOTH reference nested per-modality objects
+/// (`{ vision: { enabled, roundRobin, models }, pdf: {...}, ... }`) and legacy flat schemas.
 pub fn get_capacity_adapter_config(settings: &Settings) -> CapacityAdapterConfig {
     let raw = settings.get("capacityAdapter").and_then(Value::as_object);
-    let enabled = raw
-        .and_then(|o| o.get("enabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let top_enabled = raw.and_then(|o| o.get("enabled")).and_then(Value::as_bool);
     let strategy = raw
         .and_then(|o| o.get("strategy"))
         .and_then(Value::as_str)
         .unwrap_or("fallback")
         .to_string();
+    let top_rr = strategy == "round-robin";
+
+    let vision = parse_modality_rule(
+        raw.and_then(|o| o.get("vision")),
+        top_enabled,
+        top_rr,
+        DEFAULT_ADAPTER_MODEL,
+    );
+    let pdf = parse_modality_rule(
+        raw.and_then(|o| o.get("pdf")),
+        top_enabled,
+        top_rr,
+        DEFAULT_ADAPTER_MODEL,
+    );
+    let audio_input = parse_modality_rule(
+        raw.and_then(|o| o.get("audioInput")),
+        top_enabled,
+        top_rr,
+        DEFAULT_ADAPTER_MODEL,
+    );
+    let video_input = parse_modality_rule(
+        raw.and_then(|o| o.get("videoInput")),
+        top_enabled,
+        top_rr,
+        DEFAULT_ADAPTER_MODEL,
+    );
+    let any_enabled = top_enabled.unwrap_or(false)
+        || vision.enabled
+        || pdf.enabled
+        || audio_input.enabled
+        || video_input.enabled;
+
     CapacityAdapterConfig {
-        enabled,
+        enabled: any_enabled,
         strategy,
-        vision: migrate_model_list(raw.and_then(|o| o.get("vision")), DEFAULT_ADAPTER_MODEL),
-        pdf: migrate_model_list(raw.and_then(|o| o.get("pdf")), DEFAULT_ADAPTER_MODEL),
-        audio_input: migrate_model_list(
-            raw.and_then(|o| o.get("audioInput")),
-            DEFAULT_ADAPTER_MODEL,
-        ),
-        video_input: migrate_model_list(
-            raw.and_then(|o| o.get("videoInput")),
-            DEFAULT_ADAPTER_MODEL,
-        ),
+        vision,
+        pdf,
+        audio_input,
+        video_input,
+    }
+}
+
+/// Outcome of capacity adapter augmentation.
+#[derive(Debug, Clone)]
+pub struct CapacityAugmentation {
+    pub models: Vec<String>,
+    pub adapter_models: Vec<String>,
+    pub use_round_robin: bool,
+}
+
+/// Augment `models` with capacity-adapter pool entries when NONE of `models` satisfy
+/// all required hard capabilities.
+pub fn augment_models_with_capacity_adapter_detailed(
+    models: &[String],
+    required: &HashSet<String>,
+    settings: &Settings,
+) -> CapacityAugmentation {
+    let cfg = get_capacity_adapter_config(settings);
+    if !cfg.enabled || required.is_empty() {
+        return CapacityAugmentation {
+            models: models.to_vec(),
+            adapter_models: Vec::new(),
+            use_round_robin: false,
+        };
+    }
+    let hard: Vec<&str> = required
+        .iter()
+        .map(String::as_str)
+        .filter(|c| is_hard_capability(c))
+        .collect();
+    if hard.is_empty() {
+        return CapacityAugmentation {
+            models: models.to_vec(),
+            adapter_models: Vec::new(),
+            use_round_robin: false,
+        };
+    }
+    let any_capable = models
+        .iter()
+        .any(|m| hard.iter().all(|c| model_has_capability(m, c)));
+    if any_capable {
+        return CapacityAugmentation {
+            models: models.to_vec(),
+            adapter_models: Vec::new(),
+            use_round_robin: false,
+        };
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    let mut use_round_robin = cfg.strategy == "round-robin";
+    for cap in &hard {
+        let rule = match *cap {
+            "vision" => &cfg.vision,
+            "pdf" => &cfg.pdf,
+            "audioInput" => &cfg.audio_input,
+            "videoInput" => &cfg.video_input,
+            _ => continue,
+        };
+        if !rule.enabled {
+            continue;
+        }
+        if rule.round_robin {
+            use_round_robin = true;
+        }
+        for m in &rule.models {
+            // Only pick adapter candidates that actually satisfy all required hard capabilities
+            if hard.iter().all(|c| model_has_capability(m, c))
+                && !candidates.contains(m)
+                && !models.contains(m)
+            {
+                candidates.push(m.clone());
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return CapacityAugmentation {
+            models: models.to_vec(),
+            adapter_models: Vec::new(),
+            use_round_robin: false,
+        };
+    }
+
+    let mut augmented = candidates.clone();
+    augmented.extend(models.iter().cloned());
+    CapacityAugmentation {
+        models: augmented,
+        adapter_models: candidates,
+        use_round_robin,
     }
 }
 
@@ -329,47 +480,8 @@ pub fn augment_models_with_capacity_adapter(
     required: &HashSet<String>,
     settings: &Settings,
 ) -> (Vec<String>, Vec<String>) {
-    let cfg = get_capacity_adapter_config(settings);
-    if !cfg.enabled || required.is_empty() {
-        return (models.to_vec(), Vec::new());
-    }
-    let hard: Vec<&str> = required
-        .iter()
-        .map(String::as_str)
-        .filter(|c| is_hard_capability(c))
-        .collect();
-    if hard.is_empty() {
-        return (models.to_vec(), Vec::new());
-    }
-    let any_capable = models
-        .iter()
-        .any(|m| hard.iter().all(|c| model_has_capability(m, c)));
-    if any_capable {
-        return (models.to_vec(), Vec::new());
-    }
-
-    let mut candidates: Vec<String> = Vec::new();
-    for cap in &hard {
-        let pool = match *cap {
-            "vision" => &cfg.vision,
-            "pdf" => &cfg.pdf,
-            "audioInput" => &cfg.audio_input,
-            "videoInput" => &cfg.video_input,
-            _ => continue,
-        };
-        for m in pool {
-            if !candidates.contains(m) && !models.contains(m) {
-                candidates.push(m.clone());
-            }
-        }
-    }
-    if candidates.is_empty() {
-        return (models.to_vec(), Vec::new());
-    }
-
-    let mut augmented = candidates.clone();
-    augmented.extend(models.iter().cloned());
-    (augmented, candidates)
+    let res = augment_models_with_capacity_adapter_detailed(models, required, settings);
+    (res.models, res.adapter_models)
 }
 
 fn value_char_len(v: &Value) -> usize {
@@ -390,9 +502,7 @@ fn value_char_len(v: &Value) -> usize {
 /// Trim middle conversation turns when routing to a smaller capacity-adapter model
 /// (`stripHistoryForContext`). Preserves system messages, up to 6 head turns, and the trailing user turn.
 pub fn strip_history_for_context(body: Value, context_window: Option<u64>) -> Value {
-    let Some(ctx_tokens) = context_window.filter(|&c| c > 0) else {
-        return body;
-    };
+    let ctx_tokens = context_window.filter(|&c| c > 0).unwrap_or(200_000);
     let budget_chars = ((ctx_tokens as f64) * CONTEXT_BUDGET_RATIO) as usize * CHARS_PER_TOKEN;
 
     let key = if body.get("messages").and_then(Value::as_array).is_some() {
@@ -437,10 +547,6 @@ pub fn strip_history_for_context(body: Value, context_window: Option<u64>) -> Va
 
     let mut total: usize =
         system_msgs.iter().map(msg_len).sum::<usize>() + tail.iter().map(msg_len).sum::<usize>();
-    let full_total = total + older.iter().map(msg_len).sum::<usize>();
-    if full_total <= budget_chars {
-        return body;
-    }
 
     let head_keep = older.len().min(HEAD_KEEP_TURNS);
     let mut head: Vec<Value> = older[..head_keep].to_vec();

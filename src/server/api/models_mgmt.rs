@@ -201,3 +201,132 @@ pub async fn enable_models(
         Err(_) => json_response(500, &json!({ "error": "Failed to enable models" }), &[]),
     }
 }
+
+/// `GET /api/models` — full enriched built-in + custom model catalog with aliases,
+/// thinking levels, capabilities, and disabled flags.
+pub async fn list_all_models_catalog(State(state): State<AppState>) -> Response {
+    let aliases = state.db.get_model_aliases().await.unwrap_or_default();
+    let custom = state.db.get_custom_models().await.unwrap_or_default();
+    let disabled = state.db.get_disabled_models().await.unwrap_or_default();
+    let mut catalog = Vec::new();
+    for prov_id in crate::registry::provider_ids() {
+        let alias = crate::registry::provider_alias(prov_id);
+        let disabled_set: std::collections::HashSet<String> = disabled
+            .get(&alias)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for m in crate::registry::models::models_for_provider(&alias) {
+            let caps = crate::registry::capabilities::get_capabilities_for_model(prov_id, &m.id);
+            let thinking = crate::registry::capabilities::get_thinking_levels(Some(prov_id), &m.id);
+            catalog.push(json!({
+                "id": m.id,
+                "name": m.name.as_deref().unwrap_or(&m.id),
+                "provider": prov_id,
+                "providerAlias": alias,
+                "type": m.model_type.as_deref().unwrap_or("llm"),
+                "disabled": disabled_set.contains(&m.id),
+                "thinkingLevels": thinking,
+                "capabilities": {
+                    "vision": caps.vision,
+                    "pdf": caps.pdf,
+                    "audioInput": caps.audio_input,
+                    "videoInput": caps.video_input,
+                    "tools": caps.tools,
+                    "reasoning": caps.reasoning,
+                    "contextLength": caps.context_length,
+                    "maxOutputTokens": caps.max_output_tokens,
+                },
+            }));
+        }
+    }
+    json_response(
+        200,
+        &json!({
+            "models": catalog,
+            "customModels": custom,
+            "aliases": aliases,
+            "disabled": disabled,
+        }),
+        &[],
+    )
+}
+
+/// `PUT /api/models` — set model alias with conflict detection against combos and existing aliases.
+pub async fn put_models_alias(State(state): State<AppState>, body_bytes: Bytes) -> Response {
+    let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
+        return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
+    };
+    let (Some(alias), Some(model)) = (
+        body.get("alias")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        body.get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) else {
+        return json_response(
+            400,
+            &json!({ "error": "alias and model are required" }),
+            &[],
+        );
+    };
+    if let Ok(combos) = state.db.get_combos().await {
+        if combos.iter().any(|c| c.name == alias) {
+            return json_response(
+                409,
+                &json!({ "error": format!("Alias '{alias}' conflicts with an existing combo") }),
+                &[],
+            );
+        }
+    }
+    match state
+        .db
+        .kv_set(crate::db::kv::scope::MODEL_ALIASES, alias, json!(model))
+        .await
+    {
+        Ok(()) => json_response(
+            200,
+            &json!({ "success": true, "alias": alias, "model": model }),
+            &[],
+        ),
+        Err(e) => json_response(500, &json!({ "error": e.to_string() }), &[]),
+    }
+}
+
+/// `GET /api/models/catalog-sync` — inspect local catalog sync metadata.
+pub async fn catalog_sync_get(State(state): State<AppState>) -> Response {
+    let meta = state
+        .db
+        .kv_get(crate::db::kv::scope::SETTINGS_META, "catalogSync")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({ "lastSyncedAt": Value::Null, "source": "embedded" }));
+    json_response(200, &json!({ "status": "ok", "sync": meta }), &[])
+}
+
+/// `POST /api/models/catalog-sync` — trigger on-demand catalog sync record update.
+pub async fn catalog_sync_post(State(state): State<AppState>) -> Response {
+    let now = crate::db::now_iso();
+    let val = json!({
+        "lastSyncedAt": now,
+        "providerCount": crate::registry::provider_ids().len(),
+        "source": "embedded",
+    });
+    let _ = state
+        .db
+        .kv_set(
+            crate::db::kv::scope::SETTINGS_META,
+            "catalogSync",
+            val.clone(),
+        )
+        .await;
+    json_response(200, &json!({ "success": true, "sync": val }), &[])
+}

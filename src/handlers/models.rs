@@ -466,19 +466,135 @@ pub async fn handle_model_info(
     )
 }
 
-/// `GET /v1/models/{*model}` — OpenAI single-model retrieval.
+/// `GET /v1beta/models` — Gemini-native models list schema
+/// (reference: `src/app/api/v1beta/models/route.js`).
+pub async fn handle_gemini_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let query = uri.query();
+    let list = build_models_list(&state, &[LLM_KIND]).await;
+    let filtered = match get_key_access_context(&state.db, &headers, query).await {
+        Ok(Some(mut ctx)) => ctx
+            .filter_models(&state.db, list.clone())
+            .await
+            .unwrap_or(list),
+        _ => list,
+    };
+    let models: Vec<Value> = filtered
+        .into_iter()
+        .filter_map(|m| {
+            let id = m.get("id").and_then(Value::as_str)?;
+            let ctx = m
+                .get("context_length")
+                .and_then(Value::as_i64)
+                .unwrap_or(1_048_576);
+            let max_out = m
+                .get("max_completion_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(65_536);
+            Some(json!({
+                "name": format!("models/{id}"),
+                "baseModelId": id,
+                "displayName": id,
+                "description": format!("9Router model {id}"),
+                "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
+                "inputTokenLimit": ctx,
+                "outputTokenLimit": max_out,
+            }))
+        })
+        .collect();
+    json_response(
+        200,
+        &json!({ "models": models }),
+        &[("access-control-allow-origin".to_string(), "*".to_string())],
+    )
+}
+
+/// `GET /v1/models/{*model}` — kind slug list (`/v1/models/{image|tts|stt|embedding|image-to-text|web}`)
+/// OR OpenAI single-model retrieval (404 when unknown).
 pub async fn handle_model_by_id(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     Path(model_id): Path<String>,
 ) -> Response {
     let trimmed = model_id.trim().trim_start_matches('/');
     if trimmed.is_empty() {
         return error_response(400, "Model ID is required", &[]);
     }
-    let info = build_single_model_info(&state, trimmed, None).await;
+
+    // Kind-filtered list slugs matching `src/app/api/v1/models/[...model]/route.js`
+    let kind_filter: Option<&[&str]> = match trimmed {
+        "image" | "images" => Some(&["image"]),
+        "tts" | "speech" => Some(&["tts"]),
+        "stt" | "transcriptions" => Some(&["stt"]),
+        "embedding" | "embeddings" => Some(&["embedding"]),
+        "image-to-text" | "imageToText" => Some(&["imageToText"]),
+        "web" | "search" => Some(&["webSearch", "webFetch"]),
+        "video" | "videos" => Some(&["video"]),
+        "systemone" => Some(&["systemone"]),
+        _ => None,
+    };
+    if let Some(kinds) = kind_filter {
+        let query = uri.query();
+        let list = build_models_list(&state, kinds).await;
+        let filtered = match get_key_access_context(&state.db, &headers, query).await {
+            Ok(Some(mut ctx)) => ctx
+                .filter_models(&state.db, list.clone())
+                .await
+                .unwrap_or(list),
+            _ => list,
+        };
+        return json_response(
+            200,
+            &json!({ "object": "list", "data": filtered }),
+            &[("access-control-allow-origin".to_string(), "*".to_string())],
+        );
+    }
+
+    // Verify model exists in catalog, combos, aliases, or custom models before returning 200
+    let known_combo = state
+        .db
+        .get_combo_by_name(trimmed)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    let known_alias = state
+        .db
+        .get_model_aliases()
+        .await
+        .ok()
+        .is_some_and(|a| a.contains_key(trimmed));
+    let info = get_model_info(&state.db, trimmed).await.ok();
+    let known_provider = info
+        .as_ref()
+        .and_then(|i| i.provider.as_deref())
+        .is_some_and(|p| {
+            registry::entry(p).is_some()
+                || registry::is_openai_compatible(p)
+                || registry::is_anthropic_compatible(p)
+        });
+    if !known_combo && !known_alias && !known_provider {
+        return json_response(
+            404,
+            &json!({
+                "error": {
+                    "message": format!("Model '{trimmed}' not found"),
+                    "type": "invalid_request_error",
+                    "code": "model_not_found"
+                }
+            }),
+            &[("access-control-allow-origin".to_string(), "*".to_string())],
+        );
+    }
+
+    let detail = build_single_model_info(&state, trimmed, None).await;
     json_response(
         200,
-        &info,
+        &detail,
         &[("access-control-allow-origin".to_string(), "*".to_string())],
     )
 }

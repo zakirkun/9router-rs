@@ -18,6 +18,8 @@ pub struct SessionClaims {
     pub exp: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "oidcSub")]
+    pub oidc_sub: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "oidcName")]
     pub oidc_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "oidcEmail")]
@@ -38,12 +40,29 @@ pub fn create_token(jwt_secret: &str) -> Result<String, jsonwebtoken::errors::Er
         iat: now,
         exp: now + SESSION_MAX_AGE_SECS,
         oidc: None,
+        oidc_sub: None,
         oidc_name: None,
         oidc_email: None,
         saml: None,
         saml_name: None,
         saml_email: None,
     };
+    encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(jwt_secret.as_bytes()),
+    )
+}
+
+/// Sign an HS256 dashboard JWT carrying OIDC or SAML identity claims.
+pub fn create_sso_token(
+    jwt_secret: &str,
+    mut claims: SessionClaims,
+) -> Result<String, jsonwebtoken::errors::Error> {
+    let now = chrono::Utc::now().timestamp();
+    claims.authenticated = true;
+    claims.iat = now;
+    claims.exp = now + SESSION_MAX_AGE_SECS;
     encode(
         &Header::new(Algorithm::HS256),
         &claims,

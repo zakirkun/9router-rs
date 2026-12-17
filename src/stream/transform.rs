@@ -68,6 +68,13 @@ pub struct SseTransformer {
     accumulated_thinking: String,
     ttft_ms: Option<i64>,
 
+    // Streaming Claude thinking-signature accumulator (reference: `claude.js` SSE tee)
+    model_name: String,
+    active_thinking_index: Option<i64>,
+    active_thinking_text: String,
+    active_thinking_sig: String,
+    captured_thinking_blocks: Vec<Value>,
+
     current_responses_event: Option<String>,
     responses_terminal_seen: bool,
     responses_done_sent: bool,
@@ -79,6 +86,7 @@ impl SseTransformer {
     pub fn new(cfg: StreamTransformConfig) -> Self {
         let lift_aliases = cfg.mode == StreamMode::Passthrough
             && registry::transport(&cfg.provider).is_some_and(|t| t.quirk("reasoningAliasFields"));
+        let model_name = cfg.model.clone();
         let state = if cfg.mode == StreamMode::Translate {
             let mut s = StreamState::new(cfg.source_format);
             s.provider = Some(cfg.provider.clone());
@@ -107,6 +115,11 @@ impl SseTransformer {
             accumulated_content: String::new(),
             accumulated_thinking: String::new(),
             ttft_ms: None,
+            model_name,
+            active_thinking_index: None,
+            active_thinking_text: String::new(),
+            active_thinking_sig: String::new(),
+            captured_thinking_blocks: Vec::new(),
             current_responses_event: None,
             responses_terminal_seen: false,
             responses_done_sent: false,
@@ -160,6 +173,7 @@ impl SseTransformer {
             if !self.stream_done_sent && !is_gemini {
                 out.push(Bytes::from_static(SSE_DONE.as_bytes()));
             }
+            self.flush_captured_claude_thinking();
             self.finalize_usage();
             return out;
         }
@@ -339,6 +353,7 @@ impl SseTransformer {
         }
 
         self.accumulate_text(&parsed);
+        self.tee_claude_thinking_event(&parsed);
 
         if let Some(extracted) = extract_usage(&parsed) {
             if let Some(st) = self.state.as_mut() {
@@ -424,6 +439,7 @@ impl SseTransformer {
                 };
 
                 let id_fixed = fix_invalid_id(&mut parsed);
+                self.tee_claude_thinking_event(&parsed);
                 let tc_id_fixed =
                     ensure_stream_tool_call_ids(&mut parsed, &mut self.seen_tool_call_ids);
                 let mut fields_modified = false;
@@ -591,7 +607,86 @@ impl SseTransformer {
         }
     }
 
+    fn tee_claude_thinking_event(&mut self, parsed: &Value) {
+        if self.provider != "claude" && self.target_format != Format::Claude {
+            return;
+        }
+        let ev_type = parsed.get("type").and_then(Value::as_str).unwrap_or("");
+        match ev_type {
+            "content_block_start" => {
+                let block_type = parsed
+                    .get("content_block")
+                    .and_then(|b| b.get("type"))
+                    .and_then(Value::as_str);
+                if block_type == Some("thinking") {
+                    self.active_thinking_index = parsed.get("index").and_then(Value::as_i64);
+                    self.active_thinking_text.clear();
+                    self.active_thinking_sig.clear();
+                }
+            }
+            "content_block_delta" => {
+                let idx = parsed.get("index").and_then(Value::as_i64);
+                if self.active_thinking_index.is_some() && idx == self.active_thinking_index {
+                    if let Some(delta) = parsed.get("delta") {
+                        if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
+                            self.active_thinking_text.push_str(t);
+                        }
+                        if let Some(s) = delta.get("signature").and_then(Value::as_str) {
+                            self.active_thinking_sig.push_str(s);
+                        }
+                    }
+                }
+            }
+            "content_block_stop" => {
+                let idx = parsed.get("index").and_then(Value::as_i64);
+                if self.active_thinking_index.is_some() && idx == self.active_thinking_index {
+                    if !self.active_thinking_sig.is_empty() {
+                        self.captured_thinking_blocks.push(json!({
+                            "type": "thinking",
+                            "thinking": self.active_thinking_text,
+                            "signature": self.active_thinking_sig,
+                        }));
+                    }
+                    self.active_thinking_index = None;
+                    self.active_thinking_text.clear();
+                    self.active_thinking_sig.clear();
+                }
+            }
+            "message_stop" => {
+                self.flush_captured_claude_thinking();
+            }
+            _ => {}
+        }
+    }
+
+    fn flush_captured_claude_thinking(&mut self) {
+        if !self.active_thinking_sig.is_empty() {
+            self.captured_thinking_blocks.push(json!({
+                "type": "thinking",
+                "thinking": std::mem::take(&mut self.active_thinking_text),
+                "signature": std::mem::take(&mut self.active_thinking_sig),
+            }));
+            self.active_thinking_index = None;
+        }
+        if self.captured_thinking_blocks.is_empty() {
+            return;
+        }
+        let blocks = std::mem::take(&mut self.captured_thinking_blocks);
+        crate::translator::formats::claude::remember_claude_signatures(
+            &blocks,
+            Some(&self.provider),
+            Some(&self.model_name),
+        );
+        crate::translator::formats::claude::store_claude_thinking(
+            &blocks,
+            Some(&self.provider),
+            Some(&self.model_name),
+            None,
+        );
+    }
+
     fn finalize_usage(&mut self) {
+        self.flush_captured_claude_thinking();
         if self.finalized {
             return;
         }

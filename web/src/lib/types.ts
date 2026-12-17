@@ -18,6 +18,74 @@ export interface VersionInfo {
   hasUpdate: boolean;
 }
 
+export type PublicModelStatusKind = 'operational' | 'cooldown' | 'degraded' | 'catalog';
+
+export interface PublicProviderStatus {
+  id: string;
+  alias: string;
+  name: string;
+  status: PublicModelStatusKind;
+  healthySlots: number;
+  cooldownSlots: number;
+  degradedSlots: number;
+  modelCount: number;
+}
+
+export interface PublicModelCapabilities {
+  vision: boolean;
+  pdf: boolean;
+  audioInput: boolean;
+  videoInput: boolean;
+  tools: boolean;
+  reasoning: boolean;
+}
+
+export interface PublicModelItem {
+  id: string;
+  shortId: string;
+  provider: string;
+  providerName: string;
+  ownedBy: string;
+  isCombo: boolean;
+  comboMembers: string[];
+  status: PublicModelStatusKind;
+  cooldownUntil: string | null;
+  remainingMs: number | null;
+  contextLength: number | null;
+  maxOutput: number | null;
+  capabilities: PublicModelCapabilities;
+}
+
+export interface PublicEndpointInfo {
+  protocol: string;
+  method: string;
+  path: string;
+}
+
+export interface PublicStatusResponse {
+  ok: boolean;
+  version: string;
+  engine: string;
+  startedAt: string;
+  uptimeSeconds: number;
+  gatewayStatus: 'operational' | 'partial' | 'degraded' | 'unconfigured';
+  configured: boolean;
+  requireLogin: boolean;
+  summary: {
+    totalModels: number;
+    operationalModels: number;
+    cooldownModels: number;
+    degradedModels: number;
+    catalogModels: number;
+    activeProviders: number;
+    catalogProviders: number;
+    totalCombos: number;
+  };
+  providers: PublicProviderStatus[];
+  models: PublicModelItem[];
+  endpoints: PublicEndpointInfo[];
+}
+
 export interface ProviderSpecificData {
   prefix?: string;
   apiType?: string;
@@ -67,6 +135,12 @@ export interface Combo {
   kind?: string | null;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface ComboPresetItem {
+  name: string;
+  models: string[];
+  exists: boolean;
 }
 
 export interface KeyAccess {
@@ -128,14 +202,24 @@ export interface UsageRecord {
   tokens?: Record<string, unknown>;
 }
 
+export interface UsageChartDay {
+  date: string;
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens?: number;
+  cost: number;
+}
+
 export interface GatewaySettings {
   requireLogin?: boolean;
   requireApiKey?: boolean;
   ccFilterNaming?: boolean;
   fallbackStrategy?: 'fill-first' | 'round-robin' | string;
   stickyRoundRobinLimit?: number;
-  comboStrategy?: 'fallback' | 'priority' | 'round-robin' | string;
+  comboStrategy?: 'fallback' | 'priority' | 'round-robin' | 'smart' | 'fusion' | string;
   comboStickyRoundRobinLimit?: number;
+  comboStrategies?: Record<string, string>;
   customPromptEnabled?: boolean;
   customPrompt?: string;
   outboundProxyEnabled?: boolean;
@@ -147,6 +231,8 @@ export interface GatewaySettings {
   enableRequestLogs?: boolean;
   enableTranslator?: boolean;
   oidcConfigured?: boolean;
+  capacityAdapterEnabled?: boolean;
+  locale?: string;
   [key: string]: unknown;
 }
 
@@ -196,4 +282,6 @@ export interface RequestDetailRow {
   model?: string | null;
   connectionId?: string | null;
   status?: string | null;
+  latency?: Record<string, unknown>;
+  tokens?: Record<string, unknown>;
 }

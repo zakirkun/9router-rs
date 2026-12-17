@@ -137,9 +137,12 @@ pub async fn create_provider(State(state): State<AppState>, body_bytes: Bytes) -
         .and_then(Value::as_str)
         .unwrap_or("");
     if auth_type_in != "oauth"
+        && auth_type_in != "cookie"
         && api_key.is_empty()
         && access_token.is_empty()
         && provider != "ollama-local"
+        && !registry::is_no_auth_provider(&provider)
+        && !crate::executor::bedrock::is_bedrock_provider(&provider)
     {
         return json_response(400, &json!({ "error": "API Key is required" }), &[]);
     }
@@ -206,6 +209,13 @@ pub async fn create_provider(State(state): State<AppState>, body_bytes: Bytes) -
     psd.insert("connectionProxyEnabled".into(), json!(proxy_enabled));
     psd.insert("connectionProxyUrl".into(), json!(proxy_url));
     psd.insert("connectionNoProxy".into(), json!(no_proxy));
+    if let Some(pool_id) = body.get("proxyPoolId") {
+        if pool_id.is_null() || pool_id.as_str().is_some_and(|s| s.trim().is_empty()) {
+            psd.remove("proxyPoolId");
+        } else if let Some(pid) = pool_id.as_str() {
+            psd.insert("proxyPoolId".into(), json!(pid.trim()));
+        }
+    }
 
     let allow_overwrite = body.get("id").is_some_and(|v| !v.is_null())
         || body.get("allowOverwrite") == Some(&Value::Bool(true))
@@ -587,44 +597,100 @@ async fn probe_connection(
     }
 }
 
-/// `GET /api/providers/{id}/overrides` — per-provider overrides stored in `settings.providerOverrides`.
+/// `GET /api/providers/{id}/overrides` — per-provider overrides stored in `settings.providerOverrides`
+/// with provider alias resolution and `builtinHeaders`.
 pub async fn get_provider_overrides(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Path(raw_id): Path<String>,
 ) -> Response {
+    let id = registry::resolve_provider_alias(&raw_id);
     let settings = state.db.get_settings().await.unwrap_or_default();
     let overrides = settings
         .provider_overrides(&id)
+        .or_else(|| settings.provider_overrides(&raw_id))
         .cloned()
         .map(Value::Object)
         .unwrap_or_else(|| json!({}));
-    json_response(200, &json!({ "provider": id, "overrides": overrides }), &[])
+    let builtin_headers: Map<String, Value> = registry::transport(&id)
+        .map(|t| {
+            t.headers
+                .iter()
+                .map(|(k, v)| (k.clone(), json!(v)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let headers_obj = overrides
+        .get("headers")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    json_response(
+        200,
+        &json!({
+            "provider": id,
+            "overrides": overrides,
+            "headers": headers_obj,
+            "builtinHeaders": Value::Object(builtin_headers),
+        }),
+        &[],
+    )
 }
 
-/// `PUT /api/providers/{id}/overrides` — update `settings.providerOverrides[id]`.
+const BLOCKED_OVERRIDE_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "upgrade",
+    "proxy-authorization",
+    "cookie",
+];
+
+/// `PUT /api/providers/{id}/overrides` — update `settings.providerOverrides[id]` with alias
+/// resolution and hop-by-hop/auth header blocklist validation.
 pub async fn update_provider_overrides(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Path(raw_id): Path<String>,
     body_bytes: Bytes,
 ) -> Response {
+    let id = registry::resolve_provider_alias(&raw_id);
     let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&body_bytes) else {
         return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
     };
+    let value = body
+        .get("overrides")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(body));
+    if let Some(hdrs) = value.get("headers").and_then(Value::as_object) {
+        for k in hdrs.keys() {
+            let lower = k.trim().to_ascii_lowercase();
+            if lower.is_empty() || BLOCKED_OVERRIDE_HEADERS.contains(&lower.as_str()) {
+                return json_response(
+                    400,
+                    &json!({ "error": format!("Header '{k}' is not allowed in overrides") }),
+                    &[],
+                );
+            }
+        }
+    }
     let settings = state.db.get_settings().await.unwrap_or_default();
     let mut all = settings
         .get("providerOverrides")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let value = body
-        .get("overrides")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(body));
     all.insert(id.clone(), value.clone());
     let mut patch = Map::new();
     patch.insert("providerOverrides".into(), Value::Object(all));
     match state.db.update_settings(patch).await {
-        Ok(_) => json_response(200, &json!({ "provider": id, "overrides": value }), &[]),
+        Ok(_) => json_response(
+            200,
+            &json!({
+                "provider": id,
+                "overrides": value,
+                "headers": value.get("headers").cloned().unwrap_or_else(|| json!({})),
+            }),
+            &[],
+        ),
         Err(e) => json_response(500, &json!({ "error": e.to_string() }), &[]),
     }
 }

@@ -173,6 +173,24 @@ impl Db {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         f(&mut guard)
     }
+
+    /// WAL-safe lightweight SQLite backup (`backupDbLite`) excluding heavy `requestDetails` rows.
+    pub async fn backup_db_lite(&self, dest_path: &Path) -> Result<(), DbError> {
+        let dest = dest_path.to_path_buf();
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        self.call(move |c| {
+            let _ = std::fs::remove_file(&dest);
+            let escaped = dest.to_string_lossy().replace('\'', "''");
+            c.execute(&format!("VACUUM INTO '{escaped}'"), [])?;
+            let copy = SqlConnection::open(&dest)?;
+            let _ = copy.execute("DELETE FROM requestDetails", []);
+            let _ = copy.execute("VACUUM", []);
+            Ok(())
+        })
+        .await
+    }
 }
 
 /// `parseJson(str, fallback)`.

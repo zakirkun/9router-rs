@@ -13,6 +13,7 @@ pub mod scope {
     pub const MITM_ALIAS: &str = "mitmAlias";
     pub const PRICING: &str = "pricing";
     pub const DISABLED_MODELS: &str = "disabledModels";
+    pub const SETTINGS_META: &str = "settingsMeta";
 }
 
 impl Db {
@@ -91,12 +92,23 @@ impl Db {
             .collect())
     }
 
+    /// `getMitmAliases()` → `{ tool: { sourceModel: targetModel } }`.
+    pub async fn get_mitm_aliases(&self) -> Result<Map<String, Value>, DbError> {
+        self.kv_get_all(scope::MITM_ALIAS).await
+    }
+
+    /// `setMitmAlias(tool, aliases)` (`kv` scope `mitmAlias`).
+    pub async fn set_mitm_alias(&self, tool: &str, value: Value) -> Result<(), DbError> {
+        self.kv_set(scope::MITM_ALIAS, tool, value).await
+    }
+
     /// `getDisabledModels()` → `{ providerAlias: [ids] }`.
     pub async fn get_disabled_models(&self) -> Result<Map<String, Value>, DbError> {
         self.kv_get_all(scope::DISABLED_MODELS).await
     }
 
-    /// `addCustomModel(entry)` (`kv` scope `customModels`, key = `providerAlias|id|type`).
+    /// `addCustomModel(entry)` (`kv` scope `customModels`, key = `providerAlias|id|type`),
+    /// merging over existing entry fields transactionally.
     pub async fn add_custom_model(&self, entry: Value) -> Result<Value, DbError> {
         let pa = entry
             .get("providerAlias")
@@ -117,9 +129,21 @@ impl Db {
             return Err(DbError::Invalid("providerAlias and id required".into()));
         }
         let key = format!("{pa}|{id}|{ty}");
-        self.kv_set(scope::CUSTOM_MODELS, &key, entry.clone())
+        let merged = if let Some(Value::Object(mut existing)) =
+            self.kv_get(scope::CUSTOM_MODELS, &key).await?
+        {
+            if let Value::Object(new_map) = entry {
+                for (k, v) in new_map {
+                    existing.insert(k, v);
+                }
+            }
+            Value::Object(existing)
+        } else {
+            entry
+        };
+        self.kv_set(scope::CUSTOM_MODELS, &key, merged.clone())
             .await?;
-        Ok(entry)
+        Ok(merged)
     }
 
     /// `deleteCustomModel({ providerAlias, id, type })`.

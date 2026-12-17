@@ -8,15 +8,19 @@ use crate::routing::fallback::check_fallback_error;
 use crate::routing::model::parse_model;
 use crate::translator::formats::claude::classify_claude_error;
 use crate::util::parse_iso_ms;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::response::Response;
-use futures_util::future::join_all;
+use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 
 pub const DEFAULT_SYSTEMONE_ROUTER_MODEL: &str = "oc/jev-1.13-free";
 pub const MAX_STATE_CHARS: usize = 2000;
@@ -412,6 +416,7 @@ pub struct ComboOptions<'a> {
     pub preordered_models: Option<Vec<String>>,
     pub smart_session_id: Option<&'a str>,
     pub active_sticky_model: Option<&'a str>,
+    pub empty_peek_deadline: Duration,
 }
 
 /// Execute a combo over `models` with `fallback` or `round-robin` strategy (`handleComboChat`).
@@ -439,10 +444,159 @@ where
             preordered_models: None,
             smart_session_id: None,
             active_sticky_model: None,
+            empty_peek_deadline: Duration::from_secs(45),
         },
         try_model,
     )
     .await
+}
+
+fn sse_chunk_has_usable_content(text: &str) -> bool {
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        let Some(rest) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = rest.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(payload) else {
+            continue;
+        };
+        // OpenAI chat delta
+        if let Some(delta) = v
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta"))
+        {
+            if delta
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                || delta
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            {
+                return true;
+            }
+        }
+        // Claude SSE delta
+        if let Some(delta) = v.get("delta") {
+            if delta
+                .get("text")
+                .or_else(|| delta.get("thinking"))
+                .or_else(|| delta.get("partial_json"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                return true;
+            }
+        }
+        if v.get("type").and_then(Value::as_str) == Some("content_block_start")
+            && v.get("content_block")
+                .and_then(|b| b.get("type"))
+                .and_then(Value::as_str)
+                == Some("tool_use")
+        {
+            return true;
+        }
+        // OpenAI Responses API deltas
+        if matches!(
+            v.get("type").and_then(Value::as_str),
+            Some(
+                "response.output_text.delta"
+                    | "response.function_call_arguments.delta"
+                    | "response.reasoning_summary_text.delta"
+                    | "response.content_part.added"
+            )
+        ) {
+            return true;
+        }
+        // Gemini candidates
+        if v.get("candidates")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(Value::as_array)
+            .is_some_and(|parts| !parts.is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Peek an SSE stream up to `deadline` for usable content (`peekStreamForContent` / `reconstructStream`).
+/// Returns `Ok(Response)` seamlessly replaying peeked bytes followed by remaining stream,
+/// or `Err(())` when the stream terminated with zero usable content.
+async fn peek_sse_stream_for_content(resp: Response, deadline: Duration) -> Result<Response, ()> {
+    let (parts, body) = resp.into_parts();
+    let mut stream = body.into_data_stream();
+    let mut buffered: Vec<Bytes> = Vec::new();
+    let mut text_acc = String::new();
+    let mut found_content = false;
+    let deadline_at = tokio::time::Instant::now() + deadline;
+
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline_at {
+            // Deadline elapsed without termination — forward live stream rather than falsely dropping
+            found_content = true;
+            break;
+        }
+        match tokio::time::timeout(deadline_at - now, stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                text_acc.push_str(&String::from_utf8_lossy(&chunk));
+                buffered.push(chunk);
+                if sse_chunk_has_usable_content(&text_acc) {
+                    found_content = true;
+                    break;
+                }
+                if text_acc.contains("data: [DONE]") {
+                    break;
+                }
+            }
+            Ok(Some(Err(_))) => break,
+            Ok(None) => break,
+            Err(_) => {
+                found_content = true;
+                break;
+            }
+        }
+    }
+
+    if !found_content {
+        return Err(());
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(32);
+    tokio::spawn(async move {
+        for chunk in buffered {
+            if tx.send(Ok(chunk)).await.is_err() {
+                return;
+            }
+        }
+        while let Some(item) = stream.next().await {
+            if let Ok(chunk) = item {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    return;
+                }
+            } else {
+                break;
+            }
+        }
+    });
+    Ok(Response::from_parts(
+        parts,
+        Body::from_stream(ReceiverStream::new(rx)),
+    ))
 }
 
 /// Full combo execution supporting capability auto-switching, smart pre-ordering, and stickiness clearing.
@@ -514,6 +668,24 @@ where
                     }
                 }
                 return Response::from_parts(parts, Body::from(bytes));
+            }
+            // Streaming SSE empty-content failover on non-final seat (`emptyFailover.js`)
+            if !is_last && ct.contains("text/event-stream") {
+                match peek_sse_stream_for_content(resp, opts.empty_peek_deadline).await {
+                    Ok(replayed) => return replayed,
+                    Err(()) => {
+                        tracing::warn!(combo = %opts.combo_name, model = %model_str, "200 empty SSE stream; advancing to next combo seat");
+                        if opts.strategy == "smart"
+                            && opts.active_sticky_model == Some(model_str.as_str())
+                        {
+                            rotation
+                                .clear_sticky_session(Some(opts.combo_name), opts.smart_session_id);
+                        }
+                        last_error = Some("Empty SSE stream".into());
+                        last_status = Some(200);
+                        continue;
+                    }
+                }
             }
             return resp;
         }
@@ -913,43 +1085,66 @@ where
     let panel_body = Value::Object(panel_obj);
 
     let hard_timeout = Duration::from_millis(tuning.panel_hard_timeout_ms.max(1_000));
+    let min_panel = tuning.min_panel.max(1).min(panel.len());
+    let grace = Duration::from_millis(tuning.straggler_grace_ms);
     tracing::info!(
         combo = %combo_name,
         panel_size = panel.len(),
+        min_panel,
+        straggler_grace_ms = tuning.straggler_grace_ms,
         judge = %judge,
         "running fusion panel fan-out"
     );
 
-    let futs = panel.iter().map(|m| {
+    let mut futs = FuturesUnordered::new();
+    for m in &panel {
         let b = panel_body.clone();
         let model_name = m.clone();
         let fut = call_model(b, model_name.clone());
-        async move {
-            match tokio::time::timeout(hard_timeout, fut).await {
-                Ok(resp) => Some((model_name, resp)),
-                Err(_) => None,
+        futs.push(async move {
+            let resp = fut.await;
+            if !resp.status().is_success() {
+                return None;
             }
-        }
-    });
-
-    let settled = join_all(futs).await;
-    let mut answers: Vec<(String, String)> = Vec::new();
-    for item in settled.into_iter().flatten() {
-        let (model_name, resp) = item;
-        if !resp.status().is_success() {
-            continue;
-        }
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .map(|c| c.to_bytes())
-            .unwrap_or_default();
-        if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .unwrap_or_default();
+            let parsed = serde_json::from_slice::<Value>(&bytes).ok()?;
             let text = extract_panel_text(&parsed);
-            if !text.trim().is_empty() {
-                answers.push((model_name, text));
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some((model_name, text))
             }
+        });
+    }
+
+    let hard_deadline = tokio::time::Instant::now() + hard_timeout;
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+    let mut answers: Vec<(String, String)> = Vec::new();
+
+    loop {
+        let active_deadline = match grace_deadline {
+            Some(gd) => gd.min(hard_deadline),
+            None => hard_deadline,
+        };
+        let now = tokio::time::Instant::now();
+        if now >= active_deadline {
+            break;
+        }
+        match tokio::time::timeout(active_deadline - now, futs.next()).await {
+            Ok(Some(Some(ans))) => {
+                answers.push(ans);
+                if answers.len() >= min_panel && grace_deadline.is_none() {
+                    grace_deadline = Some(tokio::time::Instant::now() + grace);
+                }
+            }
+            Ok(Some(None)) => {}
+            Ok(None) => break,
+            Err(_) => break,
         }
     }
 

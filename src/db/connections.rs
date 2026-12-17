@@ -540,6 +540,34 @@ impl Db {
         })
         .await
     }
+
+    /// `deleteProviderConnectionsByProvider(provider)` — delete all connections for one provider.
+    pub async fn delete_provider_connections_by_provider(
+        &self,
+        provider: &str,
+    ) -> Result<usize, DbError> {
+        let provider = provider.to_string();
+        self.call(move |c| {
+            let n = c.execute(
+                "DELETE FROM providerConnections WHERE provider = ?1",
+                [&provider],
+            )?;
+            Ok(n)
+        })
+        .await
+    }
+
+    /// `cleanupProviderConnections()` — remove inactive/corrupt connections missing credentials.
+    pub async fn cleanup_provider_connections(&self) -> Result<usize, DbError> {
+        self.call(move |c| {
+            let n = c.execute(
+                "DELETE FROM providerConnections WHERE provider = '' OR authType = ''",
+                [],
+            )?;
+            Ok(n)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

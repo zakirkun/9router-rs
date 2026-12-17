@@ -11,10 +11,10 @@
   >
     {#each toasts.items as item (item.id)}
       <div
-        class="flex items-start gap-2.5 rounded-lg border bg-panel px-3.5 py-2.5 text-sm text-ink shadow-sm"
+        class="flex items-start gap-2.5 rounded-lg border bg-panel px-3.5 py-2.5 text-sm text-ink shadow-md"
         class:border-danger={item.kind === 'error'}
         class:border-success={item.kind === 'success'}
-        class:border-border={item.kind === 'info'}
+        class:border-border-strong={item.kind === 'info'}
       >
         <span
           class="mt-0.5 shrink-0"

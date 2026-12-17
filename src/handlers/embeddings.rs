@@ -131,7 +131,27 @@ fn build_request(
             if let Some(tok) = creds.token() {
                 headers.insert("Authorization".to_string(), format!("Bearer {tok}"));
             }
-            let payload = build_openai_embed_body(model, input, encoding_format, dimensions, body);
+            if let Some(cfg_hdrs) = registry::entry(provider)
+                .and_then(|e| {
+                    e.extra
+                        .get("media")
+                        .and_then(|m| m.get("embeddingConfig"))
+                        .or_else(|| e.extra.get("embeddingConfig"))
+                })
+                .and_then(|c| c.get("headers"))
+                .and_then(Value::as_object)
+            {
+                for (k, v) in cfg_hdrs {
+                    if let Some(s) = v.as_str() {
+                        headers.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let mut payload =
+                build_openai_embed_body(model, input, encoding_format, dimensions, body);
+            if let Some(obj) = payload.as_object_mut() {
+                crate::handlers::media_adapters::apply_nvidia_embedding_defaults(provider, obj);
+            }
             Ok((url, headers, payload))
         }
         EmbeddingKind::Github => {
@@ -140,10 +160,16 @@ fn build_request(
                 .copilot_token
                 .as_ref()
                 .map(|s| s.expose())
+                .or_else(|| creds.psd_str("copilotToken"))
                 .or_else(|| creds.token());
             if let Some(t) = tok {
                 headers.insert("Authorization".to_string(), format!("Bearer {t}"));
             }
+            headers.insert("copilot-integration-id".into(), "vscode-chat".into());
+            headers.insert("editor-version".into(), "vscode/1.99.0".into());
+            headers.insert("editor-plugin-version".into(), "copilot-chat/0.26.7".into());
+            headers.insert("user-agent".into(), "GitHubCopilotChat/0.26.7".into());
+            headers.insert("x-github-api-version".into(), "2025-04-01".into());
             let payload = build_openai_embed_body(model, input, encoding_format, dimensions, body);
             Ok((url, headers, payload))
         }
@@ -178,9 +204,11 @@ fn build_request(
             Ok((url, headers, payload))
         }
         EmbeddingKind::OllamaLocal => {
+            let env_host = std::env::var("OLLAMA_HOST").ok();
             let raw = creds
                 .psd_str("baseUrl")
                 .or_else(|| creds.psd_str("host"))
+                .or(env_host.as_deref())
                 .unwrap_or("http://localhost:11434");
             let base = raw
                 .trim()

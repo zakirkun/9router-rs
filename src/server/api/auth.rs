@@ -77,6 +77,44 @@ pub async fn login(
         );
     }
 
+    // SSO-only lockout matching reference `src/app/api/auth/login/route.js`
+    let auth_mode = settings.str_key("authMode").unwrap_or("password");
+    let sso_type = settings.str_key("ssoType").unwrap_or("oidc");
+    let oidc_configured = settings
+        .str_key("oidcIssuerUrl")
+        .is_some_and(|s| !s.is_empty())
+        && settings
+            .str_key("oidcClientId")
+            .is_some_and(|s| !s.is_empty())
+        && settings
+            .str_key("oidcClientSecret")
+            .is_some_and(|s| !s.is_empty());
+    let saml_configured = settings
+        .str_key("samlEntryPoint")
+        .is_some_and(|s| !s.is_empty())
+        && settings
+            .str_key("samlIssuer")
+            .is_some_and(|s| !s.is_empty())
+        && settings.str_key("samlCert").is_some_and(|s| !s.is_empty());
+    if matches!(auth_mode, "sso" | "saml" | "oidc") {
+        let use_saml = auth_mode == "saml" || (auth_mode == "sso" && sso_type == "saml");
+        let use_oidc = auth_mode == "oidc" || (auth_mode == "sso" && sso_type == "oidc");
+        if use_saml && saml_configured {
+            return json_response(
+                403,
+                &json!({ "error": "Password login is disabled. Use SAML SSO sign in." }),
+                &[],
+            );
+        }
+        if use_oidc && oidc_configured {
+            return json_response(
+                403,
+                &json!({ "error": "Password login is disabled. Use OIDC sign in." }),
+                &[],
+            );
+        }
+    }
+
     let is_valid = verify_password(&state.config, &settings, password).await;
     if is_valid {
         state.login_limiter.record_success(&peer.client_ip);
@@ -161,6 +199,7 @@ pub async fn logout() -> Response {
         "oidc_state",
         "oidc_nonce",
         "oidc_code_verifier",
+        "saml_state",
     ] {
         if let Ok(hv) = HeaderValue::from_str(&build_clear_cookie(name)) {
             h.append(header::SET_COOKIE, hv);

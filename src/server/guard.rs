@@ -18,6 +18,7 @@ const PUBLIC_API_PATHS: &[&str] = &[
     "/api/health",
     "/api/init",
     "/api/locale",
+    "/api/public/status",
     "/api/auth/login",
     "/api/auth/logout",
     "/api/auth/status",
@@ -36,6 +37,7 @@ const PUBLIC_PREFIXES: &[&str] = &[
     "/api/chat",
     "/codex",
     "/responses",
+    "/systemone",
 ];
 
 const ALWAYS_PROTECTED: &[&str] = &[
@@ -43,8 +45,12 @@ const ALWAYS_PROTECTED: &[&str] = &[
     "/api/settings/database",
     "/api/version/shutdown",
     "/api/version/update",
+    "/api/auth/oidc/test",
+    "/api/auth/saml/test",
+    "/api/oauth/commandcode/auto-import",
     "/api/oauth/cursor/auto-import",
     "/api/oauth/kiro/auto-import",
+    "/api/oauth/xiaomi-mimo/auto-import",
     "/api/oauth/zed/auto-import",
     "/api/oauth/minimax-code/lease",
     "/api/oauth/minimax-code-global/lease",
@@ -60,8 +66,10 @@ const LOCAL_ONLY_PATHS: &[&str] = &[
     "/api/tunnel/tailscale-check",
     "/api/tunnel/enable",
     "/api/tunnel/disable",
+    "/api/oauth/commandcode/auto-import",
     "/api/oauth/cursor/auto-import",
     "/api/oauth/kiro/auto-import",
+    "/api/oauth/xiaomi-mimo/auto-import",
     "/api/oauth/zed/auto-import",
     "/api/oauth/minimax-code/lease",
     "/api/oauth/minimax-code-global/lease",
@@ -128,7 +136,7 @@ pub async fn dashboard_guard(
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
-    let peer = PeerInfo::from_request(&req);
+    let peer = PeerInfo::from_request_with_trust_proxy(&req, state.config.trust_proxy);
     req.extensions_mut().insert(peer.clone());
 
     // Always allow CORS preflight OPTIONS requests through to CORS handler.

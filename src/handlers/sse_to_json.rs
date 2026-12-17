@@ -743,6 +743,70 @@ pub fn parse_sse_to_openai_response(sse_text: &str, model: &str) -> Option<Value
     }
 }
 
+/// Extract the native Responses API JSON object from a `response.completed` or
+/// `response.incomplete` SSE stream verbatim (preserving `encrypted_content`,
+/// annotations, native item IDs, and output ordering when client format is `OpenAiResponses`).
+pub fn extract_native_responses_json(raw_sse: &str) -> Option<Value> {
+    let mut current_event: Option<String> = None;
+    let mut terminal_response: Option<Value> = None;
+    let mut stream_error: Option<Value> = None;
+
+    for raw_line in raw_sse.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            continue;
+        }
+        if let Some(ev) = trimmed.strip_prefix("event:") {
+            current_event = Some(ev.trim().to_string());
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = rest.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            current_event = None;
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
+            current_event = None;
+            continue;
+        };
+        let ev = current_event.take();
+        let ev_type = ev
+            .as_deref()
+            .or_else(|| parsed.get("type").and_then(Value::as_str));
+
+        if let Some(err) = parsed.get("error").filter(|v| truthy(Some(v))) {
+            stream_error = Some(err.clone());
+            continue;
+        }
+        if matches!(ev_type, Some("response.failed") | Some("error")) {
+            let err = parsed
+                .get("response")
+                .and_then(|r| r.get("error"))
+                .filter(|v| truthy(Some(v)))
+                .cloned()
+                .unwrap_or_else(|| json!({ "message": "Upstream Responses stream failed" }));
+            stream_error = Some(err);
+            continue;
+        }
+        if matches!(
+            ev_type,
+            Some("response.completed") | Some("response.incomplete")
+        ) {
+            if let Some(resp_obj) = parsed.get("response").filter(|v| v.is_object()) {
+                terminal_response = Some(resp_obj.clone());
+            }
+        }
+    }
+
+    if let Some(err) = stream_error {
+        return Some(json!({ "error": err }));
+    }
+    terminal_response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

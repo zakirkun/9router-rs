@@ -31,14 +31,60 @@ pub async fn init() -> Response {
     resp
 }
 
-/// `GET /api/version`.
-pub async fn version() -> Response {
+/// `GET /api/version` — returns current version and cached latest release check (offline-safe).
+pub async fn version(State(state): State<AppState>) -> Response {
+    type VersionCacheEntry = Option<(std::time::Instant, Option<String>)>;
+
+    let current = env!("CARGO_PKG_VERSION");
+    static VERSION_CACHE: std::sync::LazyLock<std::sync::Mutex<VersionCacheEntry>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+    let cached = VERSION_CACHE.lock().ok().and_then(|g| {
+        g.as_ref().and_then(|(at, latest)| {
+            (at.elapsed() < std::time::Duration::from_secs(3600)).then(|| latest.clone())
+        })
+    });
+    let latest = match cached {
+        Some(v) => v,
+        None => {
+            let fetched = if let Ok(client) = state
+                .http
+                .client_for("https://registry.npmjs.org/9router/latest", None)
+            {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    client
+                        .get("https://registry.npmjs.org/9router/latest")
+                        .send(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .filter(|r| r.status().is_success())
+            } else {
+                None
+            };
+            let ver = if let Some(resp) = fetched {
+                resp.json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
+            } else {
+                None
+            };
+            if let Ok(mut g) = VERSION_CACHE.lock() {
+                *g = Some((std::time::Instant::now(), ver.clone()));
+            }
+            ver
+        }
+    };
+    let has_update = latest.as_deref().is_some_and(|l| l != current);
     json_response(
         200,
         &json!({
-            "currentVersion": env!("CARGO_PKG_VERSION"),
-            "latestVersion": Value::Null,
-            "hasUpdate": false,
+            "currentVersion": current,
+            "latestVersion": latest,
+            "hasUpdate": has_update,
         }),
         &[],
     )
@@ -139,21 +185,56 @@ pub async fn usage_stats(State(state): State<AppState>, Query(q): Query<StatsQue
 #[derive(Deserialize)]
 pub struct ChartQuery {
     pub days: Option<i64>,
+    pub period: Option<String>,
 }
 
-/// `GET /api/usage/chart?days=30`.
+/// `GET /api/usage/chart?period=today|24h|7d|30d|60d|all` (also preserves `?days=N`).
 pub async fn usage_chart(State(state): State<AppState>, Query(q): Query<ChartQuery>) -> Response {
-    let days = q.days.unwrap_or(30).clamp(1, 365);
+    let days = if let Some(ref p) = q.period {
+        match p.as_str() {
+            "today" | "24h" => 1,
+            "7d" => 7,
+            "30d" => 30,
+            "60d" => 60,
+            "all" => 365,
+            _ => q.days.unwrap_or(30),
+        }
+    } else {
+        q.days.unwrap_or(30)
+    }
+    .clamp(1, 365);
     match state.db.get_usage_chart(days).await {
-        Ok(series) => json_response(200, &json!({ "chart": series }), &[]),
+        Ok(series) => json_response(
+            200,
+            &json!({
+                "chart": series,
+                "period": q.period.unwrap_or_else(|| format!("{days}d")),
+                "days": days,
+            }),
+            &[],
+        ),
         Err(_) => json_response(500, &json!({ "error": "Failed to fetch chart data" }), &[]),
     }
 }
 
-/// `GET /api/usage/providers`.
+/// `GET /api/usage/providers` — returns both `providers` string list (backward compat) and
+/// enriched `items` (`[{ id, name }]`).
 pub async fn usage_providers(State(state): State<AppState>) -> Response {
     match state.db.get_usage_providers().await {
-        Ok(providers) => json_response(200, &json!({ "providers": providers }), &[]),
+        Ok(providers) => {
+            let items: Vec<Value> = providers
+                .iter()
+                .map(|id| {
+                    let name = crate::registry::entry(id)
+                        .and_then(|e| e.display.as_ref())
+                        .and_then(|d| d.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(id);
+                    json!({ "id": id, "name": name })
+                })
+                .collect();
+            json_response(200, &json!({ "providers": providers, "items": items }), &[])
+        }
         Err(_) => json_response(
             500,
             &json!({ "error": "Failed to fetch usage providers" }),

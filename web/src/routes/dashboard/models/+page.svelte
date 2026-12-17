@@ -1,111 +1,155 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, formatCompact } from '$lib/api';
-  import type { ModelCatalogItem } from '$lib/types';
-  import { toasts } from '$lib/stores/toast.svelte';
+  import { api, formatContext, formatRemaining } from '$lib/api';
   import Icon from '$lib/components/Icon.svelte';
+  import StatusPill from '$lib/components/StatusPill.svelte';
+  import { toasts } from '$lib/stores/toast.svelte';
+  import type { CustomModelEntry, ModelCatalogItem } from '$lib/types';
 
+  interface CooldownItem {
+    provider: string;
+    model: string;
+    status: string;
+    until?: string | null;
+    remainingMs?: number | null;
+    connectionId: string;
+    connectionName: string;
+    lastError?: string | null;
+  }
+
+  let activeTab = $state<'catalog' | 'aliases' | 'custom' | 'disabled'>('catalog');
   let loading = $state(true);
   let models = $state<ModelCatalogItem[]>([]);
   let aliases = $state<Record<string, string>>({});
-  let unavailable = $state<
-    {
-      provider: string;
-      model: string;
-      status: string;
-      until?: string | null;
-      connectionId: string;
-      connectionName: string;
-      lastError?: string | null;
-    }[]
-  >([]);
-  let testingModelId = $state<string | null>(null);
-  let query = $state('');
-  let ownerFilter = $state('all');
+  let customModels = $state<CustomModelEntry[]>([]);
+  let disabledMap = $state<Record<string, string[]>>({});
+  let cooldowns = $state<CooldownItem[]>([]);
 
+  let search = $state('');
+  let pingingId = $state<string | null>(null);
+  let pingBadges = $state<Record<string, { ok: boolean; latencyMs: number; error?: string | null }>>({});
+
+  // Alias form
   let newAlias = $state('');
   let newTarget = $state('');
   let savingAlias = $state(false);
 
+  // Custom model form
+  let cmAlias = $state('openai');
+  let cmId = $state('');
+  let cmUpstream = $state('');
+  let savingCustom = $state(false);
+
+  let filteredModels = $derived.by(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return models;
+    return models.filter(
+      (m) => m.id.toLowerCase().includes(q) || (m.owned_by ?? '').toLowerCase().includes(q)
+    );
+  });
+
+  let disabledEntries = $derived.by(() => {
+    const out: { providerAlias: string; modelId: string }[] = [];
+    for (const [pa, list] of Object.entries(disabledMap)) {
+      for (const id of list) {
+        out.push({ providerAlias: pa, modelId: id });
+      }
+    }
+    return out;
+  });
+
   async function load() {
     loading = true;
     try {
-      const [mRes, aRes, availRes] = await Promise.all([
+      const [m, a, av, cm, dis] = await Promise.all([
         api.listModels(),
         api.listAliases(),
-        api.getAvailability().catch(() => ({ models: [], unavailableCount: 0 }))
+        api.getAvailability().catch(() => ({ models: [], unavailableCount: 0 })),
+        api.listCustomModels().catch(() => ({ models: [] })),
+        api.getDisabledModels().catch(() => ({ disabled: {} }))
       ]);
-      models = mRes.data || [];
-      aliases = aRes.aliases || {};
-      unavailable = availRes.models || [];
-    } catch (e) {
-      toasts.error(e instanceof Error ? e.message : 'Failed to load models');
+      models = m.data ?? [];
+      aliases = a.aliases ?? {};
+      cooldowns = av.models ?? [];
+      customModels = cm.models ?? [];
+      disabledMap = dis.disabled ?? {};
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to load models');
     } finally {
       loading = false;
     }
   }
 
-  async function clearModelCooldown(provider: string, model: string, connectionId: string) {
+  async function clearCooldown(item?: CooldownItem) {
     try {
-      await api.clearCooldown({ provider, model, connectionId });
-      toasts.success(`Cooldown cleared for ${provider}/${model}`);
+      const payload = item
+        ? {
+            provider: item.provider,
+            model: item.model === '*' ? undefined : item.model,
+            connectionId: item.connectionId
+          }
+        : {};
+      const res = await api.clearCooldown(payload);
+      toasts.success(
+        res.cleared > 0 ? `Cleared cooldown on ${res.cleared} connection(s)` : 'Cooldowns cleared'
+      );
       await load();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to clear cooldown');
     }
   }
 
-  async function pingModel(id: string) {
-    if (testingModelId) return;
-    testingModelId = id;
+  async function pingModel(modelId: string) {
+    pingingId = modelId;
     try {
-      const res = await api.testModel(id);
+      const res = await api.testModel(modelId);
+      pingBadges = { ...pingBadges, [modelId]: res };
       if (res.ok) {
-        toasts.success(`${id} responded in ${res.latencyMs}ms`);
+        toasts.success(`${modelId} OK in ${res.latencyMs}ms`);
       } else {
-        toasts.error(`${id} failed (${res.status}): ${res.error || 'Error'}`);
+        toasts.error(`${modelId}: ${res.error || `HTTP ${res.status}`}`);
       }
     } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Model test failed');
+      toasts.error(err instanceof Error ? err.message : 'Ping failed');
     } finally {
-      testingModelId = null;
+      pingingId = null;
     }
   }
 
-  onMount(load);
+  async function disableModel(item: ModelCatalogItem) {
+    const slash = item.id.indexOf('/');
+    if (slash < 1) return;
+    const providerAlias = item.id.slice(0, slash);
+    const shortId = item.id.slice(slash + 1);
+    try {
+      await api.disableModels(providerAlias, [shortId]);
+      toasts.info(`Disabled ${item.id}`);
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to disable model');
+    }
+  }
 
-  let owners = $derived(
-    Array.from(new Set(models.map((m) => m.owned_by || 'unknown'))).sort()
-  );
+  async function enableDisabled(providerAlias: string, id: string) {
+    try {
+      await api.enableModels(providerAlias, id);
+      toasts.success(`Re-enabled ${providerAlias}/${id}`);
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to enable model');
+    }
+  }
 
-  let filteredModels = $derived(
-    models.filter((m) => {
-      if (ownerFilter !== 'all' && (m.owned_by || 'unknown') !== ownerFilter) return false;
-      const q = query.trim().toLowerCase();
-      if (!q) return true;
-      return (
-        m.id.toLowerCase().includes(q) || (m.owned_by || '').toLowerCase().includes(q)
-      );
-    })
-  );
-
-  let aliasEntries = $derived(
-    Object.entries(aliases).sort(([a], [b]) => a.localeCompare(b))
-  );
-
-  async function saveAlias(e: SubmitEvent) {
+  async function addAlias(e: SubmitEvent) {
     e.preventDefault();
-    if (savingAlias) return;
-    const alias = newAlias.trim();
-    const model = newTarget.trim();
-    if (!alias || !model) return;
+    if (!newAlias.trim() || !newTarget.trim()) return;
     savingAlias = true;
     try {
-      await api.setAlias(alias, model);
-      aliases = { ...aliases, [alias]: model };
+      await api.setAlias(newAlias.trim(), newTarget.trim());
+      toasts.success(`Alias "${newAlias.trim()}" saved`);
       newAlias = '';
       newTarget = '';
-      toasts.success(`Alias "${alias}" saved`);
+      await load();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to save alias');
     } finally {
@@ -116,77 +160,120 @@
   async function removeAlias(alias: string) {
     try {
       await api.deleteAlias(alias);
-      const next = { ...aliases };
-      delete next[alias];
-      aliases = next;
-      toasts.success(`Alias "${alias}" removed`);
+      toasts.success(`Deleted alias "${alias}"`);
+      await load();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to delete alias');
     }
   }
 
-  async function copyId(id: string) {
+  async function submitCustomModel(e: SubmitEvent) {
+    e.preventDefault();
+    if (!cmAlias.trim() || !cmId.trim()) return;
+    savingCustom = true;
     try {
-      await navigator.clipboard.writeText(id);
-      toasts.success(`Copied "${id}"`);
-    } catch {
-      toasts.error('Clipboard write blocked');
+      await api.addCustomModel({
+        providerAlias: cmAlias.trim(),
+        id: cmId.trim(),
+        type: 'llm',
+        upstreamModelId: cmUpstream.trim() || undefined
+      });
+      toasts.success(`Added custom model ${cmAlias.trim()}/${cmId.trim()}`);
+      cmId = '';
+      cmUpstream = '';
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to add custom model');
+    } finally {
+      savingCustom = false;
     }
   }
 
-  function capabilityTags(caps?: Record<string, unknown>): string[] {
-    if (!caps) return [];
-    return Object.entries(caps)
-      .filter(([, v]) => v === true)
-      .map(([k]) => k);
+  async function removeCustomModel(entry: CustomModelEntry) {
+    try {
+      await api.deleteCustomModel(entry.providerAlias, entry.id, entry.type || 'llm');
+      toasts.success(`Removed ${entry.providerAlias}/${entry.id}`);
+      await load();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to remove custom model');
+    }
   }
+
+  async function copy(text: string) {
+    await navigator.clipboard.writeText(text);
+    toasts.success(`Copied ${text}`);
+  }
+
+  onMount(load);
 </script>
 
-<div class="space-y-6">
-  <div class="flex flex-wrap items-center justify-between gap-3">
+<svelte:head>
+  <title>Models & Cooldowns · 9Router</title>
+</svelte:head>
+
+<div class="space-y-5">
+  <div class="flex flex-wrap items-end justify-between gap-3">
     <div>
-      <h1 class="text-xl font-semibold tracking-tight text-ink">Models & Aliases</h1>
-      <p class="mt-0.5 text-sm text-muted">
-        Active models exposed on <code class="font-mono">/v1/models</code> and custom model aliases.
+      <h1 class="text-xl font-semibold tracking-tight text-ink">Models &amp; Cooldowns</h1>
+      <p class="mt-0.5 text-sm text-ink-secondary">
+        Inspect live routable models, recover rate-limited seats, and manage aliases, custom models,
+        and exclusions.
       </p>
     </div>
-    <button
-      type="button"
-      onclick={load}
-      disabled={loading}
-      class="inline-flex items-center gap-1.5 rounded-md border border-border bg-panel px-3 py-1.5 text-xs font-medium text-muted hover:border-border-strong hover:text-ink disabled:opacity-50"
-    >
-      <Icon name="refresh" size={14} />
-      <span>Refresh</span>
-    </button>
+
+    <div class="flex items-center gap-2">
+      <a href="/" class="btn btn-secondary btn-sm">
+        <Icon name="radio" size={14} class="text-accent" />
+        <span>Public Status</span>
+      </a>
+      <button type="button" class="btn btn-secondary btn-sm" disabled={loading} onclick={load}>
+        <Icon name="refresh" size={14} class={loading ? 'animate-spin' : ''} />
+        <span>Refresh</span>
+      </button>
+    </div>
   </div>
 
-  {#if unavailable.length > 0}
-    <section class="overflow-hidden rounded-lg border border-warning/40 bg-warning/5">
-      <div class="flex items-center justify-between border-b border-warning/30 px-4 py-2.5">
-        <div class="flex items-center gap-2 text-xs font-semibold text-warning">
-          <Icon name="alert" size={14} />
-          <span>Active Cooldowns &amp; Unavailable Models ({unavailable.length})</span>
+  <!-- Cooldown Recovery Strip -->
+  {#if cooldowns.length > 0}
+    <section class="sheet overflow-hidden border-warning/40">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-warning-soft px-4 py-3">
+        <div class="flex items-center gap-2 text-sm font-semibold text-warning">
+          <Icon name="alert" size={16} />
+          <span>Active Cooldowns &amp; Unavailable Locks ({cooldowns.length})</span>
         </div>
+        <button type="button" class="btn btn-primary btn-sm" onclick={() => clearCooldown()}>
+          <Icon name="zap" size={13} />
+          <span>Clear All Cooldowns</span>
+        </button>
       </div>
-      <div class="divide-y divide-warning/20">
-        {#each unavailable as item (`${item.connectionId}:${item.model}`)}
-          <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
-            <div class="space-y-0.5">
-              <div class="font-mono font-medium text-ink">
-                {item.provider}/{item.model}
-                <span class="ml-1.5 rounded bg-warning/15 px-1.5 py-0.5 text-[10px] text-warning">{item.status}</span>
+      <div class="divide-y divide-border">
+        {#each cooldowns as item}
+          <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs">
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-mono font-semibold text-ink">
+                  {item.provider}/{item.model}
+                </span>
+                <StatusPill status={item.status} />
+                {#if item.remainingMs}
+                  <span class="font-mono text-warning tnum">
+                    {formatRemaining(item.remainingMs)} remaining
+                  </span>
+                {/if}
+                <span class="text-subtle">({item.connectionName})</span>
               </div>
-              <div class="text-[11px] text-muted">
-                {item.connectionName}{item.lastError ? ` — ${item.lastError}` : ''}
-              </div>
+              {#if item.lastError}
+                <p class="mt-0.5 max-w-xl truncate font-mono text-[11px] text-subtle">
+                  {item.lastError}
+                </p>
+              {/if}
             </div>
             <button
               type="button"
-              onclick={() => clearModelCooldown(item.provider, item.model, item.connectionId)}
-              class="rounded-md border border-border bg-panel px-2.5 py-1 text-xs font-medium text-ink hover:border-border-strong"
+              class="btn btn-secondary btn-sm shrink-0"
+              onclick={() => clearCooldown(item)}
             >
-              Clear Cooldown
+              Reset Lock
             </button>
           </div>
         {/each}
@@ -194,175 +281,111 @@
     </section>
   {/if}
 
-  <!-- Aliases Panel -->
-  <section class="overflow-hidden rounded-lg border border-border bg-panel">
-    <div class="border-b border-border px-4 py-3">
-      <h2 class="text-sm font-semibold text-ink">Model Aliases</h2>
-      <p class="mt-0.5 text-xs text-muted">
-        Map short client-side names (e.g. <code class="font-mono">fast</code>) to a concrete <code class="font-mono">provider/model</code>.
-      </p>
-    </div>
-
-    <form onsubmit={saveAlias} class="grid gap-2.5 border-b border-border bg-elevated/30 p-4 sm:grid-cols-[1fr_1.4fr_auto]">
-      <input
-        type="text"
-        required
-        bind:value={newAlias}
-        placeholder="Alias name (e.g. smart)"
-        class="rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-xs text-ink"
-      />
-      <input
-        type="text"
-        required
-        list="alias-model-options"
-        bind:value={newTarget}
-        placeholder="Target model (e.g. anthropic/claude-sonnet-4-5)"
-        class="rounded-md border border-border bg-canvas px-2.5 py-2 font-mono text-xs text-ink"
-      />
-      <datalist id="alias-model-options">
-        {#each models as m (m.id)}
-          <option value={m.id}></option>
-        {/each}
-      </datalist>
+  <!-- Workspace Tabs -->
+  <div class="inline-flex flex-wrap rounded-lg border border-border bg-panel p-0.5 text-xs">
+    {#each [
+      { id: 'catalog', label: `Catalog (${models.length})` },
+      { id: 'aliases', label: `Aliases (${Object.keys(aliases).length})` },
+      { id: 'custom', label: `Custom Models (${customModels.length})` },
+      { id: 'disabled', label: `Disabled (${disabledEntries.length})` }
+    ] as tab}
       <button
-        type="submit"
-        disabled={savingAlias}
-        class="inline-flex items-center justify-center gap-1.5 rounded-md bg-accent px-3.5 py-2 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+        type="button"
+        class="rounded-md px-3 py-1.5 font-medium transition-colors"
+        class:bg-accent={activeTab === tab.id}
+        class:text-accent-ink={activeTab === tab.id}
+        class:text-subtle={activeTab !== tab.id}
+        class:hover:text-ink={activeTab !== tab.id}
+        onclick={() => (activeTab = tab.id as 'catalog' | 'aliases' | 'custom' | 'disabled')}
       >
-        <Icon name="plus" size={13} />
-        <span>{savingAlias ? 'Saving…' : 'Set Alias'}</span>
+        {tab.label}
       </button>
-    </form>
+    {/each}
+  </div>
 
-    {#if aliasEntries.length === 0}
-      <div class="px-4 py-5 text-center text-xs text-subtle">
-        No custom aliases configured.
-      </div>
-    {:else}
-      <div class="divide-y divide-border">
-        {#each aliasEntries as [alias, target] (alias)}
-          <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs">
-            <div class="flex items-center gap-2 font-mono">
-              <span class="font-semibold text-ink">{alias}</span>
-              <span class="text-subtle">→</span>
-              <span class="text-muted">{target}</span>
-            </div>
-            <button
-              type="button"
-              onclick={() => removeAlias(alias)}
-              class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-muted hover:border-danger hover:text-danger"
-              aria-label={`Delete alias ${alias}`}
-            >
-              <Icon name="trash" size={13} />
-            </button>
-          </div>
-        {/each}
-      </div>
-    {/if}
-  </section>
-
-  <!-- Catalog -->
-  <section class="overflow-hidden rounded-lg border border-border bg-panel">
-    <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
-      <h2 class="text-sm font-semibold text-ink">
-        Available Models
-        <span class="ml-1.5 font-mono text-xs font-normal text-subtle tabular-nums">
-          ({filteredModels.length})
-        </span>
-      </h2>
-
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="relative">
-          <span class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-subtle">
-            <Icon name="search" size={13} />
-          </span>
+  {#if activeTab === 'catalog'}
+    <section class="sheet overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-rail/60 px-4 py-3">
+        <div class="relative w-full sm:max-w-sm">
+          <Icon
+            name="search"
+            size={14}
+            class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-subtle"
+          />
           <input
+            bind:value={search}
             type="search"
-            bind:value={query}
-            placeholder="Filter models…"
-            class="w-52 rounded-md border border-border bg-canvas py-1.5 pr-2.5 pl-8 text-xs text-ink placeholder:text-subtle"
+            class="field pl-9"
+            placeholder="Filter catalog models…"
           />
         </div>
+        <span class="font-mono text-xs text-subtle tnum">
+          {filteredModels.length} shown
+        </span>
+      </div>
 
-        <select
-          bind:value={ownerFilter}
-          aria-label="Filter by provider"
-          class="rounded-md border border-border bg-canvas px-2.5 py-1.5 text-xs text-ink"
-        >
-          <option value="all">All providers</option>
-          {#each owners as owner (owner)}
-            <option value={owner}>{owner}</option>
-          {/each}
-        </select>
-      </div>
-    </div>
-
-    {#if loading}
-      <div class="space-y-2 p-4">
-        <div class="h-8 animate-pulse rounded bg-elevated"></div>
-        <div class="h-8 animate-pulse rounded bg-elevated"></div>
-        <div class="h-8 animate-pulse rounded bg-elevated"></div>
-      </div>
-    {:else if filteredModels.length === 0}
-      <div class="px-4 py-10 text-center text-xs text-muted">
-        {#if models.length === 0}
-          No active models exposed yet. Add and enable a provider connection first.
-        {:else}
-          No models match "{query}".
-        {/if}
-      </div>
-    {:else}
       <div class="overflow-x-auto">
         <table class="w-full text-left text-xs">
-          <thead class="border-b border-border bg-elevated/60 text-subtle">
-            <tr>
-              <th class="px-4 py-2 font-medium">Model ID</th>
-              <th class="px-4 py-2 font-medium">Owner</th>
-              <th class="px-4 py-2 text-right font-medium">Context</th>
-              <th class="px-4 py-2 text-right font-medium">Max Output</th>
-              <th class="px-4 py-2 font-medium">Capabilities</th>
-              <th class="px-4 py-2 text-right font-medium">Actions</th>
+          <thead>
+            <tr
+              class="border-b border-border bg-panel-subtle/70 text-[11px] font-semibold tracking-wide text-subtle uppercase"
+            >
+              <th class="px-4 py-2.5">Model ID</th>
+              <th class="hidden px-3 py-2.5 sm:table-cell">Owner</th>
+              <th class="hidden px-3 py-2.5 md:table-cell">Context / Out</th>
+              <th class="px-4 py-2.5 text-right">Actions</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-border">
-            {#each filteredModels as m (m.id)}
-              {@const caps = capabilityTags(m.capabilities)}
-              <tr class="hover:bg-elevated/40">
-                <td class="px-4 py-2.5 font-mono font-medium text-ink">{m.id}</td>
-                <td class="px-4 py-2.5 font-mono text-muted">{m.owned_by || '—'}</td>
-                <td class="px-4 py-2.5 text-right font-mono text-muted tabular-nums">
-                  {m.context_length ? formatCompact(m.context_length) : '—'}
-                </td>
-                <td class="px-4 py-2.5 text-right font-mono text-muted tabular-nums">
-                  {m.max_completion_tokens ? formatCompact(m.max_completion_tokens) : '—'}
-                </td>
+            {#each filteredModels.slice(0, 120) as m (m.id)}
+              {@const ping = pingBadges[m.id]}
+              <tr class="hover:bg-panel-subtle/60">
                 <td class="px-4 py-2.5">
-                  <div class="flex flex-wrap gap-1">
-                    {#each caps.slice(0, 4) as cap (cap)}
-                      <span class="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted">
-                        {cap}
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-mono text-[13px] font-medium text-ink">{m.id}</span>
+                    {#if ping}
+                      <span
+                        class="pill font-mono tnum {ping.ok ? 'pill-operational' : 'pill-degraded'}"
+                      >
+                        {ping.ok ? `${ping.latencyMs}ms` : 'failed'}
                       </span>
-                    {/each}
+                    {/if}
                   </div>
                 </td>
+                <td class="hidden px-3 py-2.5 font-mono text-subtle sm:table-cell">
+                  {m.owned_by ?? '—'}
+                </td>
+                <td class="hidden px-3 py-2.5 font-mono text-subtle tnum md:table-cell">
+                  {formatContext(m.context_length)} / {formatContext(m.max_completion_tokens)}
+                </td>
                 <td class="px-4 py-2.5 text-right">
-                  <div class="inline-flex items-center gap-1">
+                  <div class="inline-flex items-center gap-1.5">
                     <button
                       type="button"
+                      class="btn btn-secondary btn-sm"
+                      disabled={pingingId === m.id}
                       onclick={() => pingModel(m.id)}
-                      disabled={testingModelId === m.id}
-                      class="rounded border border-border px-2 py-1 text-[11px] text-muted hover:border-border-strong hover:text-ink disabled:opacity-50"
                     >
-                      {testingModelId === m.id ? 'Testing…' : 'Test'}
+                      <Icon name="zap" size={12} />
+                      <span>{pingingId === m.id ? '…' : 'Ping'}</span>
                     </button>
                     <button
                       type="button"
-                      onclick={() => copyId(m.id)}
-                      class="inline-flex h-7 w-7 items-center justify-center rounded border border-border text-subtle hover:border-border-strong hover:text-ink"
-                      aria-label={`Copy ${m.id}`}
+                      class="btn btn-ghost btn-sm h-7 w-7 px-0"
+                      onclick={() => copy(m.id)}
+                      aria-label="Copy {m.id}"
                     >
                       <Icon name="copy" size={13} />
                     </button>
+                    {#if m.owned_by !== 'combo' && m.id.includes('/')}
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm text-subtle hover:text-danger"
+                        onclick={() => disableModel(m)}
+                      >
+                        Hide
+                      </button>
+                    {/if}
                   </div>
                 </td>
               </tr>
@@ -370,6 +393,118 @@
           </tbody>
         </table>
       </div>
-    {/if}
-  </section>
+    </section>
+  {:else if activeTab === 'aliases'}
+    <form class="sheet grid gap-3 p-4 sm:grid-cols-5" onsubmit={addAlias}>
+      <div class="sm:col-span-2">
+        <label class="label" for="alias-short">Alias Name</label>
+        <input id="alias-short" class="field font-mono" placeholder="e.g. fast" bind:value={newAlias} required />
+      </div>
+      <div class="sm:col-span-2">
+        <label class="label" for="alias-target">Target Model</label>
+        <input
+          id="alias-target"
+          class="field font-mono"
+          placeholder="e.g. openai/gpt-4o-mini"
+          bind:value={newTarget}
+          required
+        />
+      </div>
+      <div class="flex items-end">
+        <button type="submit" class="btn btn-primary w-full" disabled={savingAlias}>
+          {savingAlias ? 'Saving…' : 'Save Alias'}
+        </button>
+      </div>
+    </form>
+
+    <section class="sheet overflow-hidden">
+      {#if Object.keys(aliases).length === 0}
+        <div class="px-6 py-10 text-center text-sm text-subtle">No model aliases defined yet.</div>
+      {:else}
+        <div class="divide-y divide-border">
+          {#each Object.entries(aliases) as [alias, target] (alias)}
+            <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs">
+              <div class="flex items-center gap-2 font-mono">
+                <span class="font-semibold text-ink">{alias}</span>
+                <Icon name="arrow-right" size={13} class="text-subtle" />
+                <span class="text-accent">{target}</span>
+              </div>
+              <button type="button" class="btn btn-danger btn-sm" onclick={() => removeAlias(alias)}>
+                <Icon name="trash" size={13} />
+              </button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  {:else if activeTab === 'custom'}
+    <form class="sheet grid gap-3 p-4 sm:grid-cols-4" onsubmit={submitCustomModel}>
+      <div>
+        <label class="label" for="cm-alias">Provider Alias</label>
+        <input id="cm-alias" class="field font-mono" placeholder="openai" bind:value={cmAlias} required />
+      </div>
+      <div>
+        <label class="label" for="cm-id">Model ID</label>
+        <input id="cm-id" class="field font-mono" placeholder="my-finetuned-model" bind:value={cmId} required />
+      </div>
+      <div>
+        <label class="label" for="cm-up">Upstream ID Override (optional)</label>
+        <input id="cm-up" class="field font-mono" placeholder="ft:gpt-4o:..." bind:value={cmUpstream} />
+      </div>
+      <div class="flex items-end">
+        <button type="submit" class="btn btn-primary w-full" disabled={savingCustom}>
+          {savingCustom ? 'Adding…' : 'Add Custom Model'}
+        </button>
+      </div>
+    </form>
+
+    <section class="sheet overflow-hidden">
+      {#if customModels.length === 0}
+        <div class="px-6 py-10 text-center text-sm text-subtle">No custom models added yet.</div>
+      {:else}
+        <div class="divide-y divide-border">
+          {#each customModels as cm (`${cm.providerAlias}/${cm.id}`)}
+            <div class="flex items-center justify-between gap-2 px-4 py-3 text-xs">
+              <div class="font-mono">
+                <span class="font-semibold text-ink">{cm.providerAlias}/{cm.id}</span>
+                {#if cm.upstreamModelId}
+                  <span class="ml-2 text-subtle">→ {cm.upstreamModelId}</span>
+                {/if}
+              </div>
+              <button
+                type="button"
+                class="btn btn-danger btn-sm"
+                onclick={() => removeCustomModel(cm)}
+              >
+                <Icon name="trash" size={13} />
+              </button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  {:else}
+    <section class="sheet overflow-hidden">
+      {#if disabledEntries.length === 0}
+        <div class="px-6 py-10 text-center text-sm text-subtle">
+          No models are currently hidden from `/v1/models` and the status board.
+        </div>
+      {:else}
+        <div class="divide-y divide-border">
+          {#each disabledEntries as entry (`${entry.providerAlias}/${entry.modelId}`)}
+            <div class="flex items-center justify-between gap-2 px-4 py-3 text-xs">
+              <span class="font-mono text-ink">{entry.providerAlias}/{entry.modelId}</span>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                onclick={() => enableDisabled(entry.providerAlias, entry.modelId)}
+              >
+                Re-enable
+              </button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  {/if}
 </div>

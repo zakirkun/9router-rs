@@ -86,6 +86,10 @@ pub fn request_translator(from: Format, to: Format) -> Option<RequestFn> {
         (OpenAiResponses, OpenAi) => request::openai_responses::openai_responses_to_openai_request,
         (OpenAi, OpenAiResponses) => request::openai_responses::openai_to_openai_responses_request,
         (OpenAi, Ollama) => request::openai_to_ollama::openai_to_ollama_request,
+        (OpenAi, Kiro) => request::openai_to_kiro::openai_to_kiro_request,
+        (Claude, Kiro) => request::openai_to_kiro::claude_to_kiro_request,
+        (OpenAi, Cursor) => request::openai_to_cursor::openai_to_cursor_request,
+        (OpenAi, CommandCode) => request::openai_to_commandcode::openai_to_commandcode_request,
         _ => return None,
     };
     Some(f)
@@ -108,6 +112,10 @@ pub fn response_translator(from: Format, to: Format) -> Option<ResponseFn> {
             response::openai_responses::openai_responses_to_openai_response
         }
         (Ollama, OpenAi) => response::ollama_to_openai::ollama_to_openai_response,
+        (Kiro, OpenAi) => response::kiro_to_openai::kiro_to_openai_response,
+        (Kiro, Claude) => response::kiro_to_openai::kiro_to_claude_response,
+        (Cursor, OpenAi) => response::cursor_to_openai::cursor_to_openai_response,
+        (CommandCode, OpenAi) => response::commandcode_to_openai::commandcode_to_openai_response,
         _ => return None,
     };
     Some(f)

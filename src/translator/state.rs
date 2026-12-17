@@ -12,8 +12,8 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 use crate::translator::response::{
-    claude_to_openai, gemini_to_openai, ollama_to_openai, openai_responses, openai_to_antigravity,
-    openai_to_claude,
+    claude_to_openai, commandcode_to_openai, gemini_to_openai, kiro_to_openai, ollama_to_openai,
+    openai_responses, openai_to_antigravity, openai_to_claude,
 };
 
 /// Mutable per-stream translation state.
@@ -50,6 +50,8 @@ pub struct StreamState {
     pub gemini_to_openai: gemini_to_openai::State,
     pub openai_to_antigravity: openai_to_antigravity::State,
     pub ollama_to_openai: ollama_to_openai::State,
+    pub kiro_to_openai: kiro_to_openai::State,
+    pub commandcode_to_openai: commandcode_to_openai::State,
     /// Responses-API fields (present in JS only when the client format is openai-responses).
     pub responses: openai_responses::ResponsesState,
 
@@ -84,6 +86,8 @@ impl StreamState {
             gemini_to_openai: Default::default(),
             openai_to_antigravity: Default::default(),
             ollama_to_openai: Default::default(),
+            kiro_to_openai: Default::default(),
+            commandcode_to_openai: Default::default(),
             responses: if source_format == Format::OpenAiResponses {
                 openai_responses::ResponsesState::new()
             } else {

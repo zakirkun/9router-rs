@@ -35,6 +35,13 @@ pub struct RuntimeConfig {
     pub trust_proxy: bool,
     pub is_dev: bool,
     pub enable_request_logs: bool,
+    pub require_api_key_env: Option<bool>,
+    pub observability_max_records: usize,
+    pub observability_max_json_size: usize,
+    pub searxng_url: Option<String>,
+    pub disable_background_token_refresh: bool,
+    pub strict_ssl: bool,
+    pub shutdown_secret: Option<Secret>,
 
     // Limits & timeouts
     pub max_body_bytes: usize,
@@ -121,6 +128,24 @@ impl RuntimeConfig {
             trust_proxy: env_bool_with_dotenv("TRUST_PROXY", &dotenv),
             is_dev: env_with_dotenv("NODE_ENV", &dotenv).as_deref() == Some("development"),
             enable_request_logs: env_bool_with_dotenv("ENABLE_REQUEST_LOGS", &dotenv),
+            require_api_key_env: env_with_dotenv("REQUIRE_API_KEY", &dotenv)
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")),
+            observability_max_records: env_with_dotenv("OBSERVABILITY_MAX_RECORDS", &dotenv)
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(500),
+            observability_max_json_size: env_with_dotenv("OBSERVABILITY_MAX_JSON_SIZE", &dotenv)
+                .and_then(|s| parse_byte_size(&s))
+                .unwrap_or(1024 * 1024),
+            searxng_url: env_with_dotenv("SEARXNG_URL", &dotenv),
+            disable_background_token_refresh: env_bool_with_dotenv(
+                "DISABLE_BACKGROUND_TOKEN_REFRESH",
+                &dotenv,
+            ),
+            strict_ssl: env_with_dotenv("STRICT_SSL", &dotenv)
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+                .unwrap_or(true),
+            shutdown_secret: env_with_dotenv("SHUTDOWN_SECRET", &dotenv).map(Secret::new),
             max_body_bytes,
             fetch_connect_timeout: Duration::from_millis(fetch_connect_ms),
             minimax_code_headers_timeout: Duration::from_millis(minimax_ms),
@@ -175,6 +200,13 @@ impl RuntimeConfig {
             trust_proxy: false,
             is_dev: false,
             enable_request_logs: false,
+            require_api_key_env: None,
+            observability_max_records: 500,
+            observability_max_json_size: 1024 * 1024,
+            searxng_url: None,
+            disable_background_token_refresh: false,
+            strict_ssl: true,
+            shutdown_secret: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             fetch_connect_timeout: Duration::from_secs(10),
             minimax_code_headers_timeout: Duration::from_secs(10),
