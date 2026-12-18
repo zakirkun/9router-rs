@@ -258,19 +258,153 @@ pub fn commandcode_to_openai_response(chunk: Option<Value>, state: &mut StreamSt
                     .or_else(|| u.get("completion_tokens"))
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
+                let total = u
+                    .get("totalTokens")
+                    .or_else(|| u.get("total_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(prompt + comp);
+                let cached = u
+                    .get("inputTokenDetails")
+                    .and_then(|d| d.get("cacheReadTokens"))
+                    .or_else(|| u.get("cachedInputTokens"))
+                    .or_else(|| u.get("cache_read_input_tokens"))
+                    .or_else(|| {
+                        u.get("prompt_tokens_details")
+                            .and_then(|d| d.get("cached_tokens"))
+                    })
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let cache_write = u
+                    .get("inputTokenDetails")
+                    .and_then(|d| d.get("cacheWriteTokens"))
+                    .or_else(|| u.get("cache_creation_input_tokens"))
+                    .or_else(|| {
+                        u.get("prompt_tokens_details")
+                            .and_then(|d| d.get("cache_creation_tokens"))
+                    })
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let reasoning = u
+                    .get("outputTokenDetails")
+                    .and_then(|d| d.get("reasoningTokens"))
+                    .or_else(|| u.get("reasoningTokens"))
+                    .or_else(|| {
+                        u.get("completion_tokens_details")
+                            .and_then(|d| d.get("reasoning_tokens"))
+                    })
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let built = crate::translator::concerns::usage::build_usage(
+                    crate::translator::concerns::usage::UsageArgs {
+                        prompt_tokens: prompt,
+                        completion_tokens: comp,
+                        total_tokens: total,
+                        cached_tokens: cached,
+                        cache_creation_tokens: cache_write,
+                        reasoning_tokens: reasoning,
+                    },
+                );
+                state.usage = Some(built.clone());
                 if let Some(obj) = final_chunk.as_object_mut() {
-                    obj.insert(
-                        "usage".into(),
-                        json!({
-                            "prompt_tokens": prompt,
-                            "completion_tokens": comp,
-                            "total_tokens": prompt + comp,
-                        }),
-                    );
+                    obj.insert("usage".into(), built);
                 }
             }
             vec![final_chunk]
         }
+        "error" => {
+            let err_val = event
+                .get("error")
+                .or_else(|| event.get("message"))
+                .cloned()
+                .unwrap_or_else(|| json!("unknown"));
+            let (err_msg, err_type, err_code) = match &err_val {
+                Value::String(s) => (s.clone(), "server_error".to_string(), None),
+                Value::Object(o) => {
+                    let m = o
+                        .get("message")
+                        .or_else(|| o.get("error"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| err_val.to_string());
+                    let t = o
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("server_error")
+                        .to_string();
+                    let c = o
+                        .get("statusCode")
+                        .or_else(|| o.get("status"))
+                        .or_else(|| o.get("code"))
+                        .and_then(Value::as_i64);
+                    (m, t, c)
+                }
+                other => (other.to_string(), "server_error".to_string(), None),
+            };
+            let code = err_code
+                .or_else(|| event.get("statusCode").and_then(Value::as_i64))
+                .unwrap_or(503);
+            state.finish_reason = Some("error".to_string());
+            vec![json!({
+                "error": {
+                    "message": format!("[CommandCode error: {err_msg}]"),
+                    "type": err_type,
+                    "code": code,
+                }
+            })]
+        }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::Format;
+
+    #[test]
+    fn surfaces_mid_stream_error_and_preserves_cache_and_reasoning_usage() {
+        let mut state = StreamState::new(Format::OpenAi);
+        let err_chunks = commandcode_to_openai_response(
+            Some(
+                json!({"type": "error", "error": {"message": "upstream overloaded", "statusCode": 503}}),
+            ),
+            &mut state,
+        );
+        assert_eq!(err_chunks.len(), 1);
+        assert!(err_chunks[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("upstream overloaded"));
+        assert_eq!(err_chunks[0]["error"]["code"], 503);
+
+        let mut state2 = StreamState::new(Format::OpenAi);
+        let fin = commandcode_to_openai_response(
+            Some(json!({
+                "type": "finish",
+                "finishReason": "stop",
+                "totalUsage": {
+                    "inputTokens": 120,
+                    "outputTokens": 45,
+                    "inputTokenDetails": { "cacheReadTokens": 80, "cacheWriteTokens": 10 },
+                    "outputTokenDetails": { "reasoningTokens": 15 }
+                }
+            })),
+            &mut state2,
+        );
+        assert_eq!(fin.len(), 1);
+        assert_eq!(fin[0]["usage"]["prompt_tokens"], 120);
+        assert_eq!(fin[0]["usage"]["completion_tokens"], 45);
+        assert_eq!(
+            fin[0]["usage"]["prompt_tokens_details"]["cached_tokens"],
+            80
+        );
+        assert_eq!(
+            fin[0]["usage"]["prompt_tokens_details"]["cache_creation_tokens"],
+            10
+        );
+        assert_eq!(
+            fin[0]["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            15
+        );
     }
 }

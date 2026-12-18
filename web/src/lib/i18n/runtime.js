@@ -2,6 +2,7 @@
 
 import { DEFAULT_LOCALE } from "./config";
 import { getPreferredLocale } from "./preference";
+import { bumpI18nRevision, getI18nRevision } from "./state.svelte.js";
 
 let translationMap = {};
 let currentLocale = DEFAULT_LOCALE;
@@ -56,6 +57,9 @@ const ATTRIBUTE_STATE = Symbol("i18nAttributeOriginals");
 
 // Translate text - exported for use in components
 export function translate(text) {
+  // Read reactive revision so Svelte 5 templates & $derived re-evaluate when
+  // the dictionary loads asynchronously or the user switches language.
+  getI18nRevision();
   if (!text || typeof text !== "string") return text;
   const core = text.trim();
   if (!core) return text;
@@ -91,7 +95,7 @@ function processAttribute(element, name) {
 }
 
 // Put every translated attribute back to its source text before reloading.
-function restoreAttributes() {
+function restoreAttributes(clearState = false) {
   const selector = TRANSLATABLE_ATTRIBUTES.map((attr) => `[${attr}]`).join(",");
   document.querySelectorAll(selector).forEach((el) => {
     const state = el[ATTRIBUTE_STATE];
@@ -99,11 +103,13 @@ function restoreAttributes() {
     TRANSLATABLE_ATTRIBUTES.forEach((attr) => {
       if (state[attr] != null) el.setAttribute(attr, state[attr]);
     });
+    if (clearState) delete el[ATTRIBUTE_STATE];
   });
 }
 
 // Get current locale - exported for use in components
 export function getCurrentLocale() {
+  getI18nRevision();
   return currentLocale;
 }
 
@@ -248,6 +254,8 @@ export async function initRuntimeI18n() {
   await loadTranslations(currentLocale);
   if (currentLocale === "en") return;
 
+  bumpI18nRevision();
+  reloadCallbacks.forEach(callback => callback());
   processElement(document.body);
   startObserver();
 }
@@ -257,12 +265,14 @@ export async function reloadTranslations() {
   currentLocale = getPreferredLocale();
   await loadTranslations(currentLocale);
 
+  bumpI18nRevision();
+
   // Notify all registered callbacks
   reloadCallbacks.forEach(callback => callback());
 
   // Restore attributes to their source text, then translate from scratch
   stopObserver();
-  restoreAttributes();
+  restoreAttributes(currentLocale === "en");
   processElement(document.body);
   if (currentLocale !== "en") startObserver();
 }

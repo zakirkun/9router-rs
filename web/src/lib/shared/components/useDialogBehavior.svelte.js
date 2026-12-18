@@ -1,9 +1,27 @@
+import { untrack } from "svelte";
+
 // Shared dialog behavior: Escape, focus trap/restore and scroll lock
 // (reference: src/shared/components/Modal.js#useDialogBehavior).
 export function useDialogBehavior(getState) {
+  // Store latest onClose in a plain variable (matching React's onCloseRef) so
+  // inline `onClose={() => ...}` callbacks from parent components never re-run
+  // scroll-lock, focus capture, or keydown listeners on parent re-render.
+  let onCloseRef = undefined;
+
   $effect(() => {
-    const { isOpen, onClose, panel } = getState();
-    if (!isOpen || !panel) return;
+    onCloseRef = getState().onClose;
+  });
+
+  // Memoize `isOpen` and `panel` with $derived so Svelte 5's equality check
+  // prevents the dialog lifecycle $effect from re-running when only `onClose`
+  // changes identity inside `getState()`.
+  const isOpen = $derived(Boolean(getState().isOpen));
+  const panel = $derived(getState().panel);
+
+  $effect(() => {
+    const activeOpen = isOpen;
+    const activePanel = panel;
+    if (!activeOpen || !activePanel) return;
     const previouslyFocused = document.activeElement;
     const wasLocked = document.documentElement.classList.contains("lg-scroll-locked");
     const bodyOverflow = document.body.style.overflow;
@@ -17,23 +35,23 @@ export function useDialogBehavior(getState) {
     const selector =
       'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
     const getFocusable = () =>
-      Array.from(panel?.querySelectorAll(selector) || []).filter(
+      Array.from(activePanel?.querySelectorAll(selector) || []).filter(
         (el) => el.getClientRects().length > 0
       );
 
     const focusFirst = () => {
       const first = getFocusable()[0];
       if (first) first.focus();
-      else panel?.focus();
+      else activePanel?.focus();
     };
     const timer = window.setTimeout(focusFirst, 0);
 
     const handleKeyDown = (event) => {
       // A nested picker/confirmation owns Escape and Tab until it closes.
-      if (panel?.inert) return;
+      if (activePanel?.inert) return;
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose?.();
+        (onCloseRef ?? untrack(() => getState().onClose))?.();
         return;
       }
       if (event.key !== "Tab") return;
@@ -41,17 +59,17 @@ export function useDialogBehavior(getState) {
       const items = getFocusable();
       if (!items.length) {
         event.preventDefault();
-        panel?.focus();
+        activePanel?.focus();
         return;
       }
       const first = items[0];
       const last = items[items.length - 1];
-      if (!panel?.contains(document.activeElement)) {
+      if (!activePanel?.contains(document.activeElement)) {
         event.preventDefault();
         first.focus();
       } else if (
         event.shiftKey &&
-        (document.activeElement === first || document.activeElement === panel)
+        (document.activeElement === first || document.activeElement === activePanel)
       ) {
         event.preventDefault();
         last.focus();

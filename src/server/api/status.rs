@@ -1,6 +1,7 @@
 //! Public, strictly redacted gateway & model status board endpoint: `GET /api/public/status`.
 //!
-//! Designed for the unauthenticated Landing Page Model Status board (`/`).
+//! Designed for the unauthenticated Public Model Status board (`/status`) and
+//! the embedded live status section on `/landing`.
 //! MUST NEVER return secrets, API keys, OAuth tokens, connection IDs, account names,
 //! emails, proxy URLs, or raw upstream error strings.
 

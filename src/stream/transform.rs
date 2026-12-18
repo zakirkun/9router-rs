@@ -4,8 +4,9 @@
 use crate::formats::Format;
 use crate::registry;
 use crate::stream::sse::{
-    fix_invalid_id, format_incomplete_responses_failure, format_sse, get_responses_event_name,
-    has_valuable_content, is_responses_terminal_event, parse_sse_line, ParsedLine, SSE_DONE,
+    build_stream_error_bytes, fix_invalid_id, format_incomplete_responses_failure, format_sse,
+    get_responses_event_name, has_valuable_content, is_responses_terminal_event, parse_sse_line,
+    ParsedLine, SSE_DONE,
 };
 use crate::translator::concerns::reasoning::lift_reasoning_aliases;
 use crate::translator::concerns::tool_call::ensure_stream_tool_call_ids;
@@ -26,6 +27,8 @@ pub enum StreamMode {
     Passthrough,
 }
 
+const MAX_STAGE_LOG_BYTES: usize = 1024 * 1024;
+
 /// Configuration for creating an [`SseTransformer`].
 pub struct StreamTransformConfig {
     pub mode: StreamMode,
@@ -37,6 +40,9 @@ pub struct StreamTransformConfig {
     pub tool_name_map: Option<IndexMap<String, String>>,
     pub custom_tool_names: IndexSet<String>,
     pub session_id: Option<String>,
+    pub connection_id: Option<String>,
+    pub prefeed_bytes: Vec<u8>,
+    pub capture_stage_logs: bool,
 }
 
 /// Summary captured when a stream completes.
@@ -46,6 +52,9 @@ pub struct StreamSummary {
     pub content: String,
     pub thinking: String,
     pub ttft_ms: Option<i64>,
+    pub provider_raw_log: String,
+    pub openai_log: String,
+    pub client_log: String,
 }
 
 /// Incremental UTF-8/SSE line splitter + translator.
@@ -54,9 +63,15 @@ pub struct SseTransformer {
     target_format: Format,
     source_format: Format,
     provider: String,
+    connection_id: Option<String>,
     body: Value,
     lift_aliases: bool,
     passthrough_tool_name_map: Option<IndexMap<String, String>>,
+    prefeed_bytes: Vec<u8>,
+    capture_stage_logs: bool,
+    provider_raw_log: String,
+    openai_log: String,
+    client_log: String,
 
     raw_bytes_buf: Vec<u8>,
     line_buf: String,
@@ -105,9 +120,15 @@ impl SseTransformer {
             target_format: cfg.target_format,
             source_format: cfg.source_format,
             provider: cfg.provider,
+            connection_id: cfg.connection_id,
             body: cfg.body,
             lift_aliases,
             passthrough_tool_name_map,
+            prefeed_bytes: cfg.prefeed_bytes,
+            capture_stage_logs: cfg.capture_stage_logs,
+            provider_raw_log: String::new(),
+            openai_log: String::new(),
+            client_log: String::new(),
             raw_bytes_buf: Vec::new(),
             line_buf: String::new(),
             usage: None,
@@ -130,12 +151,43 @@ impl SseTransformer {
         }
     }
 
-    /// Feed raw upstream bytes; returns zero or more encoded SSE frames to forward immediately.
-    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<Bytes> {
+    fn append_stage_log(buf: &mut String, text: &str) {
+        if buf.len() >= MAX_STAGE_LOG_BYTES || text.is_empty() {
+            return;
+        }
+        let remaining = MAX_STAGE_LOG_BYTES.saturating_sub(buf.len());
+        if text.len() <= remaining {
+            buf.push_str(text);
+        } else {
+            let mut end = remaining;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if let Some(slice) = text.get(..end) {
+                buf.push_str(slice);
+            }
+        }
+    }
+
+    fn record_client_frames(&mut self, frames: &[Bytes]) {
+        if !self.capture_stage_logs {
+            return;
+        }
+        for f in frames {
+            if let Ok(s) = std::str::from_utf8(f) {
+                Self::append_stage_log(&mut self.client_log, s);
+            }
+        }
+    }
+
+    fn push_bytes_inner(&mut self, chunk: &[u8]) -> Vec<Bytes> {
         if self.ttft_ms.is_none() {
             self.ttft_ms = Some(chrono::Utc::now().timestamp_millis());
         }
         let decoded = self.decode_utf8_incremental(chunk);
+        if self.capture_stage_logs {
+            Self::append_stage_log(&mut self.provider_raw_log, &decoded);
+        }
         self.line_buf.push_str(&decoded);
 
         let mut out = Vec::new();
@@ -144,15 +196,35 @@ impl SseTransformer {
             self.line_buf.drain(..=nl);
             self.process_line(&line, &mut out);
         }
+        self.record_client_frames(&out);
+        out
+    }
+
+    /// Feed raw upstream bytes; returns zero or more encoded SSE frames to forward immediately.
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        if !self.prefeed_bytes.is_empty() {
+            let prefeed = std::mem::take(&mut self.prefeed_bytes);
+            out.extend(self.push_bytes_inner(&prefeed));
+        }
+        out.extend(self.push_bytes_inner(chunk));
         out
     }
 
     /// Flush remaining buffered text and emit end-of-stream frames (`flush()`).
     pub fn finish(&mut self) -> Vec<Bytes> {
         let mut out = Vec::new();
+        if !self.prefeed_bytes.is_empty() {
+            let prefeed = std::mem::take(&mut self.prefeed_bytes);
+            out.extend(self.push_bytes_inner(&prefeed));
+        }
+        let pre_flush_len = out.len();
         if !self.raw_bytes_buf.is_empty() {
             let tail = String::from_utf8_lossy(&self.raw_bytes_buf).into_owned();
             self.raw_bytes_buf.clear();
+            if self.capture_stage_logs {
+                Self::append_stage_log(&mut self.provider_raw_log, &tail);
+            }
             self.line_buf.push_str(&tail);
         }
 
@@ -181,6 +253,7 @@ impl SseTransformer {
             if !self.stream_done_sent && !is_gemini {
                 out.push(Bytes::from_static(SSE_DONE.as_bytes()));
             }
+            self.record_client_frames(&out[pre_flush_len..]);
             self.flush_captured_claude_thinking();
             self.finalize_usage();
             return out;
@@ -210,6 +283,12 @@ impl SseTransformer {
                             st,
                         ) {
                             if !item.is_null() {
+                                if self.capture_stage_logs && self.source_format == Format::OpenAi {
+                                    Self::append_stage_log(
+                                        &mut self.openai_log,
+                                        &format!("data: {item}\n\n"),
+                                    );
+                                }
                                 out.push(Bytes::from(format_sse(item, self.source_format)));
                             }
                         }
@@ -223,6 +302,9 @@ impl SseTransformer {
                 translator::translate_response(self.target_format, self.source_format, None, st)
             {
                 if !item.is_null() {
+                    if self.capture_stage_logs && self.source_format == Format::OpenAi {
+                        Self::append_stage_log(&mut self.openai_log, &format!("data: {item}\n\n"));
+                    }
                     out.push(Bytes::from(format_sse(item, self.source_format)));
                 }
             }
@@ -240,6 +322,7 @@ impl SseTransformer {
             self.stream_done_sent = true;
         }
 
+        self.record_client_frames(&out[pre_flush_len..]);
         self.finalize_usage();
         out
     }
@@ -297,6 +380,9 @@ impl SseTransformer {
             content: self.accumulated_content.clone(),
             thinking: self.accumulated_thinking.clone(),
             ttft_ms: self.ttft_ms,
+            provider_raw_log: self.provider_raw_log.clone(),
+            openai_log: self.openai_log.clone(),
+            client_log: self.client_log.clone(),
         }
     }
 
@@ -375,6 +461,23 @@ impl SseTransformer {
             return;
         };
 
+        // Mid-stream CommandCode error frame (`{"type":"error", ...}`): surface as SSE error instead of swallowing.
+        if self.target_format == Format::CommandCode
+            && parsed.get("type").and_then(Value::as_str) == Some("error")
+        {
+            let (status, msg) = extract_commandcode_stream_error(&parsed);
+            out.push(build_stream_error_bytes(
+                status,
+                &format!("[CommandCode error: {msg}]"),
+                self.source_format,
+            ));
+            return;
+        }
+
+        if self.capture_stage_logs && self.target_format == Format::OpenAi {
+            Self::append_stage_log(&mut self.openai_log, &format!("data: {parsed}\n\n"));
+        }
+
         let responses_event = if is_responses_stream {
             get_responses_event_name(self.current_responses_event.as_deref(), &parsed)
         } else {
@@ -452,6 +555,9 @@ impl SseTransformer {
                     }
                 }
             }
+            if self.capture_stage_logs && self.target_format != Format::OpenAi {
+                Self::append_stage_log(&mut self.openai_log, &format!("data: {item}\n\n"));
+            }
             out.push(Bytes::from(format_sse(item, self.source_format)));
         }
     }
@@ -528,6 +634,9 @@ impl SseTransformer {
 
                 if !has_valuable_content(&parsed, Format::OpenAi) {
                     return;
+                }
+                if self.capture_stage_logs {
+                    Self::append_stage_log(&mut self.openai_log, &format!("data: {parsed}\n\n"));
                 }
 
                 if let Some(delta) = parsed
@@ -721,7 +830,7 @@ impl SseTransformer {
             &blocks,
             Some(&self.provider),
             Some(&self.model_name),
-            None,
+            self.connection_id.as_deref(),
         );
     }
 
@@ -867,6 +976,71 @@ fn restore_tool_names(payload: &mut Value, map: &IndexMap<String, String>) -> bo
     changed
 }
 
+fn extract_commandcode_stream_error(event: &Value) -> (u16, String) {
+    let err_val = event
+        .get("error")
+        .or_else(|| event.get("message"))
+        .unwrap_or(&Value::Null);
+    let mut status_code: Option<u16> = None;
+    let message = if let Some(obj) = err_val.as_object() {
+        status_code = obj
+            .get("statusCode")
+            .or_else(|| obj.get("status"))
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
+            .and_then(|n| u16::try_from(n).ok());
+        obj.get("message")
+            .or_else(|| obj.get("error"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| err_val.to_string())
+    } else if let Some(s) = err_val.as_str() {
+        s.to_string()
+    } else if !err_val.is_null() {
+        err_val.to_string()
+    } else {
+        "unknown".to_string()
+    };
+    if let Some(top) = event
+        .get("statusCode")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .and_then(|n| u16::try_from(n).ok())
+    {
+        status_code = Some(top);
+    }
+    let code = match status_code {
+        Some(s) if (400..=599).contains(&s) => s,
+        _ => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("rate limit") || lower.contains("too many requests") {
+                429
+            } else if lower.contains("unauthorized")
+                || lower.contains("invalid api key")
+                || lower.contains("authentication")
+            {
+                401
+            } else if lower.contains("payment required") || lower.contains("billing") {
+                402
+            } else if lower.contains("quota")
+                || lower.contains("forbidden")
+                || lower.contains("permission")
+            {
+                403
+            } else if lower.contains("not found") {
+                404
+            } else {
+                503
+            }
+        }
+    };
+    (code, message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -883,6 +1057,9 @@ mod tests {
             tool_name_map: None,
             custom_tool_names: IndexSet::new(),
             session_id: None,
+            connection_id: None,
+            prefeed_bytes: Vec::new(),
+            capture_stage_logs: false,
         });
         let chunk = concat!(
             "data: {\"id\":\"chat\",\"prompt_filter_results\":[],\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\",\"tool_calls\":[]}}]}\n\n",
@@ -918,6 +1095,9 @@ mod tests {
             tool_name_map: Some(map),
             custom_tool_names: IndexSet::new(),
             session_id: None,
+            connection_id: None,
+            prefeed_bytes: Vec::new(),
+            capture_stage_logs: false,
         });
         let chunk = concat!(
             "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"oc_read_file\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
@@ -929,5 +1109,37 @@ mod tests {
         }
         assert!(out.contains("\"name\":\"ReadFile\""), "{out}");
         assert!(!out.contains("oc_read_file"), "{out}");
+    }
+
+    #[test]
+    fn prefeed_replays_commandcode_ndjson_and_captures_stage_logs() {
+        let prefeed = b"{\"type\":\"text-delta\",\"text\":\"Hi\"}\n".to_vec();
+        let mut t = SseTransformer::new(StreamTransformConfig {
+            mode: StreamMode::Translate,
+            target_format: Format::CommandCode,
+            source_format: Format::OpenAi,
+            provider: "commandcode".into(),
+            model: "deepseek/deepseek-v4-pro".into(),
+            body: json!({"messages":[{"role":"user","content":"hi"}]}),
+            tool_name_map: None,
+            custom_tool_names: IndexSet::new(),
+            session_id: None,
+            connection_id: Some("conn-cc-1".into()),
+            prefeed_bytes: prefeed,
+            capture_stage_logs: true,
+        });
+        let rest = b"{\"type\":\"finish\",\"finishReason\":\"stop\"}\n";
+        let mut out = String::new();
+        for b in t.push_bytes(rest) {
+            out.push_str(std::str::from_utf8(&b).unwrap());
+        }
+        for b in t.finish() {
+            out.push_str(std::str::from_utf8(&b).unwrap());
+        }
+        assert!(out.contains("\"content\":\"Hi\""), "{out}");
+        let summary = t.summary();
+        assert!(summary.provider_raw_log.contains("text-delta"));
+        assert!(summary.openai_log.contains("\"content\":\"Hi\""));
+        assert!(summary.client_log.contains("\"content\":\"Hi\""));
     }
 }

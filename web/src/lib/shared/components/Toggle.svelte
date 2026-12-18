@@ -11,6 +11,8 @@
     size = "md",
     class: className = undefined,
     className: classNameProp = undefined,
+    "aria-label": ariaLabel = undefined,
+    ...restProps
   } = $props();
 
   const sizes = {
@@ -33,10 +35,11 @@
   )}
 >
   <button
+    {...restProps}
     type="button"
     role="switch"
     aria-checked={checked}
-    aria-label={label || title || description || "Toggle"}
+    aria-label={ariaLabel || label || title || description || "Toggle"}
     {title}
     {disabled}
     onclick={handleClick}

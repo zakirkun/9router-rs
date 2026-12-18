@@ -143,14 +143,6 @@ pub async fn handle_chat_body(
         return bypass;
     }
 
-    // Apply global custom prompt (active preset in `customPromptConfig` or legacy `settings.customPrompt`)
-    if let Some(prompt) = resolve_active_custom_prompt(&settings) {
-        apply_global_custom_prompt(&mut body, &prompt);
-    }
-
-    // Apply RTK tool-result compression, Caveman/Ponytail/CustomPromptPairs & REA Allow
-    crate::rtk::apply_request_modifiers(&mut body, &settings, headers);
-
     let session_identity = crate::translator::formats::session::resolve_session_identity(
         crate::translator::formats::session::SessionOpts {
             headers: Some(&raw_headers),
@@ -372,15 +364,7 @@ fn run_combo<'a>(
                 .unwrap_or(true);
             let is_per_turn = policy == "per-turn" || !session_sticky;
             let is_strict = policy == "strict";
-            let threshold = combo_cfg
-                .and_then(|o| o.get("confidenceThreshold"))
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(match policy.as_str() {
-                    "smart-switch-70" => 0.7,
-                    "smart-switch-90" => 0.9,
-                    _ => 0.8,
-                });
+            let threshold = resolve_smart_switch_threshold(&policy, combo_cfg);
             let router_model = combo_cfg
                 .and_then(|o| o.get("routerModel"))
                 .and_then(Value::as_str)
@@ -485,26 +469,30 @@ async fn resolve_smart_choice(
         return None;
     }
 
-    // Native System One routing when `router_model` is a System One decision model (`opencode/clef`, etc.)
+    // Native System One routing when `router_model` is a System One decision model (`oc/jev-1.13-free`, `cf/@cf/cloudflare/clef`, etc.)
     if let Ok(info) = get_model_info(&state.db, router_model).await {
         if let Some(prov) = info.provider {
             if crate::handlers::systemone::is_systemone_model(&prov, &info.model) {
-                if let Ok(CredentialLookup::Found(creds)) = state
+                if let Ok(CredentialLookup::Found(mut creds)) = state
                     .credentials
-                    .get_provider_credentials(&state.db, &prov, &HashSet::new(), Some(&info.model))
+                    .get_provider_credentials_with_recovery(
+                        &state.db,
+                        &state.http,
+                        &prov,
+                        &HashSet::new(),
+                        Some(&info.model),
+                    )
                     .await
                 {
-                    let so_body = json!({
-                        "model": info.model,
-                        "state": prompt_state,
-                        "questions": {
-                            "model": {
-                                "type": "select",
-                                "options": candidates,
-                                "description": "Select the best model for this user request"
-                            }
-                        }
-                    });
+                    crate::executor::check_and_refresh_token(
+                        &state.db,
+                        &state.http,
+                        &prov,
+                        &mut creds,
+                    )
+                    .await;
+                    let so_body =
+                        build_systemone_route_body(&info.model, &prompt_state, candidates);
                     if let Ok(Ok((ans, _))) = tokio::time::timeout(
                         std::time::Duration::from_secs(8),
                         crate::handlers::systemone::execute_systemone_call(
@@ -517,23 +505,8 @@ async fn resolve_smart_choice(
                     )
                     .await
                     {
-                        if let Some(choice_str) = ans
-                            .pointer("/answers/model")
-                            .and_then(|v| {
-                                v.as_str()
-                                    .or_else(|| v.get("value").and_then(Value::as_str))
-                                    .or_else(|| v.get("answer").and_then(Value::as_str))
-                            })
-                            .filter(|s| candidates.iter().any(|c| c == s))
-                        {
-                            let conf = ans
-                                .pointer("/answers/model/confidence")
-                                .and_then(Value::as_f64);
-                            return Some(crate::routing::combo::SmartRouteChoice {
-                                choice: choice_str.to_string(),
-                                confidence: conf,
-                                probabilities: Default::default(),
-                            });
+                        if let Some(parsed) = parse_systemone_route_response(&ans, candidates) {
+                            return Some(parsed);
                         }
                     }
                 }
@@ -632,7 +605,13 @@ fn handle_single_model_chat<'a>(
         loop {
             let lookup = match state
                 .credentials
-                .get_provider_credentials(&state.db, &provider, &excluded, Some(&model))
+                .get_provider_credentials_with_recovery(
+                    &state.db,
+                    &state.http,
+                    &provider,
+                    &excluded,
+                    Some(&model),
+                )
                 .await
             {
                 Ok(l) => l,
@@ -686,6 +665,25 @@ fn handle_single_model_chat<'a>(
             .await;
 
             let conn_id = creds.connection_id.clone().unwrap_or_default();
+            if provider == "antigravity"
+                && !conn_id.is_empty()
+                && conn_id != "noauth"
+                && crate::routing::quota_guard::is_antigravity_model_exhausted(&conn_id, &model)
+            {
+                tracing::debug!(
+                    provider = %provider,
+                    connection_id = %conn_id,
+                    model = %model,
+                    "skipping quota-exhausted Antigravity account pre-flight"
+                );
+                excluded.insert(conn_id);
+                continue;
+            }
+            let ag_creds_for_quota = if provider == "antigravity" {
+                Some(creds.clone())
+            } else {
+                None
+            };
             let settings = state.db.get_settings().await.unwrap_or_default();
             let provider_thinking = settings
                 .get("providerThinking")
@@ -705,6 +703,7 @@ fn handle_single_model_chat<'a>(
             }
             let source_override = detect_format_by_endpoint(&meta.endpoint, &call_body);
 
+            let x_token_saver_off = crate::rtk::is_token_saver_opted_out_raw(&meta.raw_headers);
             let res = handle_chat_core(
                 state,
                 ChatCoreArgs {
@@ -721,6 +720,8 @@ fn handle_single_model_chat<'a>(
                     provider_thinking,
                     provider_overrides,
                     enable_observability,
+                    settings,
+                    x_token_saver_off,
                 },
             )
             .await;
@@ -742,9 +743,42 @@ fn handle_single_model_chat<'a>(
                     if claude_err.as_ref().is_some_and(|c| c.request_scoped) {
                         return response;
                     }
-                    let effective_reset =
-                        resets_at_ms.or_else(|| claude_err.and_then(|c| c.resets_at_ms));
-                    let should_fallback = if !conn_id.is_empty() && conn_id != "noauth" {
+                    // Local replay of a fingerprinted Antigravity 429 refusal is request-scoped:
+                    // do not lock the account or burn sibling accounts.
+                    if provider == "antigravity"
+                        && crate::routing::quota_guard::is_antigravity_refusal_replay(
+                            status, &error,
+                        )
+                    {
+                        return response;
+                    }
+                    // Antigravity 409/429: refresh live quota / advance 3-strike circuit breaker
+                    // (`chat.js:402-417`). Exhausted Antigravity models are blocked only in RAM
+                    // cache until upstream resetAt — never persist a `modelLock_*` for this path.
+                    let mut quota_reset_ms = None;
+                    if provider == "antigravity"
+                        && (status == 409 || status == 429)
+                        && !conn_id.is_empty()
+                        && conn_id != "noauth"
+                    {
+                        if let Some(ref ag_creds) = ag_creds_for_quota {
+                            quota_reset_ms =
+                                crate::routing::quota_guard::handle_antigravity_quota_error(
+                                    &state.http,
+                                    &conn_id,
+                                    status,
+                                    &model,
+                                    ag_creds,
+                                )
+                                .await;
+                        }
+                    }
+                    let effective_reset = quota_reset_ms
+                        .or(resets_at_ms)
+                        .or_else(|| claude_err.and_then(|c| c.resets_at_ms));
+                    let should_fallback = if provider == "antigravity" && quota_reset_ms.is_some() {
+                        true
+                    } else if !conn_id.is_empty() && conn_id != "noauth" {
                         mark_account_unavailable(
                             &state.db,
                             &conn_id,
@@ -864,42 +898,90 @@ fn resolve_claude_compact_model(
         .map(str::to_string)
 }
 
-/// Resolve active global custom prompt from `customPromptConfig` presets or legacy `customPrompt`.
-fn resolve_active_custom_prompt(settings: &crate::db::Settings) -> Option<String> {
-    if let Some(cfg) = settings
-        .get("customPromptConfig")
-        .and_then(Value::as_object)
-    {
-        let active_id = cfg
-            .get("active")
-            .and_then(Value::as_str)
+/// Resolve smart-combo switch confidence threshold (`open-sse/services/combo.js:378-387`).
+fn resolve_smart_switch_threshold(
+    policy: &str,
+    combo_cfg: Option<&serde_json::Map<String, Value>>,
+) -> f64 {
+    let custom = combo_cfg
+        .and_then(|o| o.get("confidenceThreshold"))
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+        .filter(|v| v.is_finite() && *v > 0.0);
+    match policy {
+        "custom" => custom.unwrap_or(0.8),
+        "smart-switch-70" => 0.7,
+        "smart-switch-90" => 0.9,
+        p if p == "smart" || p.starts_with("smart-switch") => custom.unwrap_or(0.8),
+        _ => 0.8,
+    }
+}
+
+/// Build System One `questions.route` decision payload (`src/sse/services/systemoneRouter.js:66-76`
+/// + `buildChoiceCriteria` in `open-sse/services/systemoneRouter.js:86-95`).
+fn build_systemone_route_body(model: &str, state: &str, candidates: &[String]) -> Value {
+    let mut criteria = serde_json::Map::new();
+    for cand in candidates {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty() {
+            criteria.insert(trimmed.to_string(), Value::Null);
+        }
+    }
+    json!({
+        "model": model,
+        "state": state,
+        "questions": {
+            "route": {
+                "type": "choice",
+                "instructions": "Which of these configured models is the most appropriate for this request?",
+                "criteria": criteria,
+            }
+        }
+    })
+}
+
+/// Parse System One `answers.route` response including `choice`, `confidence`, and `probabilities`
+/// for secondary probability-ranked fallback (`open-sse/services/systemoneRouter.js:103-132`).
+fn parse_systemone_route_response(
+    ans: &Value,
+    candidates: &[String],
+) -> Option<crate::routing::combo::SmartRouteChoice> {
+    if let Some(route) = ans.pointer("/answers/route") {
+        let choice_str = route
+            .as_str()
+            .or_else(|| route.get("choice").and_then(Value::as_str))
+            .or_else(|| route.get("value").and_then(Value::as_str))
+            .or_else(|| route.get("answer").and_then(Value::as_str))
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let (Some(id), Some(presets)) = (active_id, cfg.get("presets").and_then(Value::as_array))
-        {
-            if let Some(preset) = presets
-                .iter()
-                .find(|p| p.get("id").and_then(Value::as_str) == Some(id))
-            {
-                if let Some(sys) = preset
-                    .get("system")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+            .filter(|s| candidates.iter().any(|c| c == s))?;
+        let confidence = route
+            .get("confidence")
+            .and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
+            .filter(|v| v.is_finite());
+        let mut probabilities = std::collections::HashMap::new();
+        if let Some(probs) = route.get("probabilities").and_then(Value::as_object) {
+            for (k, v) in probs {
+                if let Some(n) = v
+                    .as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .filter(|x| x.is_finite())
                 {
-                    return Some(sys.to_string());
+                    probabilities.insert(k.clone(), n);
                 }
             }
         }
+        return Some(crate::routing::combo::SmartRouteChoice {
+            choice: choice_str.to_string(),
+            confidence,
+            probabilities,
+        });
     }
-    if settings.get("customPromptEnabled") == Some(&Value::Bool(true)) {
-        return settings
-            .str_key("customPrompt")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-    }
-    None
+    parse_smart_route_answer(ans, candidates).filter(|c| candidates.iter().any(|m| m == &c.choice))
 }
 
 fn header_map_to_raw(headers: &HeaderMap) -> RawHeaders {
@@ -910,63 +992,6 @@ fn header_map_to_raw(headers: &HeaderMap) -> RawHeaders {
         }
     }
     out
-}
-
-/// Prepend `settings.customPrompt` into OpenAI `messages`, Claude `system`,
-/// Responses `instructions`, or Gemini `systemInstruction` payloads.
-fn apply_global_custom_prompt(body: &mut Value, prompt: &str) {
-    let Some(obj) = body.as_object_mut() else {
-        return;
-    };
-    if obj.contains_key("contents") {
-        // Gemini native format
-        let entry = obj
-            .entry("systemInstruction".to_string())
-            .or_insert_with(|| json!({ "parts": [] }));
-        if let Some(parts) = entry.get_mut("parts").and_then(Value::as_array_mut) {
-            parts.insert(0, json!({ "text": prompt }));
-        }
-        return;
-    }
-    if obj.contains_key("input") && !obj.contains_key("messages") {
-        // Responses API format
-        let existing = obj
-            .get("instructions")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let next = if existing.is_empty() {
-            prompt.to_string()
-        } else {
-            format!("{prompt}\n\n{existing}")
-        };
-        obj.insert("instructions".into(), json!(next));
-        return;
-    }
-    if obj.contains_key("system")
-        || obj.contains_key("max_tokens") && !obj.contains_key("stream_options")
-    {
-        if let Some(sys) = obj.get_mut("system") {
-            match sys {
-                Value::String(s) => {
-                    *s = if s.trim().is_empty() {
-                        prompt.to_string()
-                    } else {
-                        format!("{prompt}\n\n{s}")
-                    };
-                    return;
-                }
-                Value::Array(arr) => {
-                    arr.insert(0, json!({ "type": "text", "text": prompt }));
-                    return;
-                }
-                _ => {}
-            }
-        }
-    }
-    if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
-        msgs.insert(0, json!({ "role": "system", "content": prompt }));
-    }
 }
 
 #[cfg(test)]
@@ -1010,6 +1035,56 @@ mod tests {
         assert_eq!(
             resolve_claude_compact_model(&h, "/v1/messages", &body, Some("cx/gpt-5"), &settings),
             None
+        );
+    }
+
+    #[test]
+    fn smart_combo_systemone_payload_and_probability_fallback() {
+        let candidates = vec![
+            "openai/gpt-4o".to_string(),
+            "claude/sonnet".to_string(),
+            "gemini/flash".to_string(),
+        ];
+        let payload = build_systemone_route_body("jev-1.13-free", "refactor auth", &candidates);
+        assert!(payload.pointer("/questions/route").is_some());
+        assert!(payload.pointer("/questions/model").is_none());
+        assert_eq!(payload["questions"]["route"]["type"], json!("choice"));
+        assert!(payload["questions"]["route"]["criteria"]["claude/sonnet"].is_null());
+
+        let ans = json!({
+            "answers": {
+                "route": {
+                    "choice": "claude/sonnet",
+                    "confidence": 0.92,
+                    "probabilities": {
+                        "claude/sonnet": 0.92,
+                        "gemini/flash": 0.06,
+                        "openai/gpt-4o": 0.02
+                    }
+                }
+            }
+        });
+        let parsed = parse_systemone_route_response(&ans, &candidates).unwrap();
+        assert_eq!(parsed.choice, "claude/sonnet");
+        assert_eq!(parsed.confidence, Some(0.92));
+        let ordered = order_models_by_choice(&candidates, &parsed);
+        assert_eq!(
+            ordered,
+            vec!["claude/sonnet", "gemini/flash", "openai/gpt-4o"]
+        );
+
+        let custom_cfg = json!({ "confidenceThreshold": 0.65 })
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert!((resolve_smart_switch_threshold("custom", Some(&custom_cfg)) - 0.65).abs() < 1e-9);
+        assert!(
+            (resolve_smart_switch_threshold("smart-switch-70", Some(&custom_cfg)) - 0.7).abs()
+                < 1e-9
+        );
+        assert!(
+            (resolve_smart_switch_threshold("smart-switch-90", Some(&custom_cfg)) - 0.9).abs()
+                < 1e-9
         );
     }
 }

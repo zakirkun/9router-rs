@@ -102,8 +102,36 @@ fn openai_embed_url(provider: &str) -> Option<String> {
     }
 }
 
+/// Resolve `input_type` for embedding models that declare `"input_type"` in registry `models[].params`
+/// (reference: `open-sse/config/embeddingParams.js`, `open-sse/handlers/embeddingsCore.js:15-18`).
+/// Returns `None` when the model does not declare `"input_type"` (e.g. symmetric `nvidia/nvclip`).
+/// When declared, validates against `["query", "passage"]`, defaulting to `"query"`.
+pub fn resolve_embedding_input_type(
+    provider: &str,
+    model: &str,
+    client_value: Option<&str>,
+) -> Option<&'static str> {
+    let alias = registry::provider_alias(provider);
+    let entry = registry::models::find_model(&alias, model)
+        .or_else(|| registry::models::find_model(provider, model))?;
+    let declared = entry
+        .params
+        .as_ref()
+        .is_some_and(|params| params.iter().any(|p| p == "input_type"));
+    if !declared {
+        return None;
+    }
+    let normalized = client_value.map(|v| v.trim().to_ascii_lowercase());
+    match normalized.as_deref() {
+        Some("passage") => Some("passage"),
+        Some("query") => Some("query"),
+        _ => Some("query"),
+    }
+}
+
 fn build_request(
     kind: &EmbeddingKind,
+    provider_id: &str,
     model: &str,
     body: &Value,
     creds: &Credentials,
@@ -115,7 +143,8 @@ fn build_request(
     let encoding_format = body
         .get("encoding_format")
         .and_then(Value::as_str)
-        .unwrap_or("float");
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let dimensions = body
         .get("dimensions")
         .and_then(|v| {
@@ -123,6 +152,11 @@ fn build_request(
                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
         })
         .filter(|&d| d.is_finite() && d > 0.0);
+    let input_type = resolve_embedding_input_type(
+        provider_id,
+        model,
+        body.get("input_type").and_then(Value::as_str),
+    );
 
     let mut headers = IndexMap::new();
     headers.insert("Content-Type".to_string(), "application/json".to_string());
@@ -150,11 +184,8 @@ fn build_request(
                     }
                 }
             }
-            let mut payload =
-                build_openai_embed_body(model, input, encoding_format, dimensions, body);
-            if let Some(obj) = payload.as_object_mut() {
-                crate::handlers::media_adapters::apply_nvidia_embedding_defaults(provider, obj);
-            }
+            let payload =
+                build_openai_embed_body(model, input, encoding_format, dimensions, input_type);
             Ok((url, headers, payload))
         }
         EmbeddingKind::Github => {
@@ -195,7 +226,8 @@ fn build_request(
             );
             headers.insert("user-agent".into(), ua.into());
             headers.insert("x-github-api-version".into(), api_ver.into());
-            let payload = build_openai_embed_body(model, input, encoding_format, dimensions, body);
+            let payload =
+                build_openai_embed_body(model, input, encoding_format, dimensions, input_type);
             Ok((url, headers, payload))
         }
         EmbeddingKind::OpenAiCompatNode => {
@@ -210,7 +242,8 @@ fn build_request(
             if let Some(tok) = creds.token() {
                 headers.insert("Authorization".to_string(), format!("Bearer {tok}"));
             }
-            let payload = build_openai_embed_body(model, input, encoding_format, dimensions, body);
+            let payload =
+                build_openai_embed_body(model, input, encoding_format, dimensions, input_type);
             Ok((url, headers, payload))
         }
         EmbeddingKind::SelfHosted => {
@@ -225,7 +258,8 @@ fn build_request(
             if let Some(tok) = creds.token() {
                 headers.insert("Authorization".to_string(), format!("Bearer {tok}"));
             }
-            let payload = build_openai_embed_body(model, input, encoding_format, dimensions, body);
+            let payload =
+                build_openai_embed_body(model, input, encoding_format, dimensions, input_type);
             Ok((url, headers, payload))
         }
         EmbeddingKind::OllamaLocal => {
@@ -244,7 +278,8 @@ fn build_request(
             if let Some(key) = creds.api_key_str() {
                 headers.insert("Authorization".to_string(), format!("Bearer {key}"));
             }
-            let payload = build_openai_embed_body(model, input, encoding_format, dimensions, body);
+            let payload =
+                build_openai_embed_body(model, input, encoding_format, dimensions, input_type);
             Ok((url, headers, payload))
         }
         EmbeddingKind::Gemini => {
@@ -307,23 +342,21 @@ fn build_request(
 fn build_openai_embed_body(
     model: &str,
     input: Value,
-    encoding_format: &str,
+    encoding_format: Option<&str>,
     dimensions: Option<f64>,
-    orig: &Value,
+    input_type: Option<&str>,
 ) -> Value {
     let mut obj = Map::new();
     obj.insert("model".into(), json!(model));
     obj.insert("input".into(), input);
-    if !encoding_format.is_empty() {
-        obj.insert("encoding_format".into(), json!(encoding_format));
+    if let Some(fmt) = encoding_format {
+        obj.insert("encoding_format".into(), json!(fmt));
     }
     if let Some(dim) = dimensions {
         obj.insert("dimensions".into(), json!(dim as u64));
     }
-    if let Some(it) = orig.get("input_type").and_then(Value::as_str) {
-        if !it.is_empty() {
-            obj.insert("input_type".into(), json!(it));
-        }
+    if let Some(it) = input_type {
+        obj.insert("input_type".into(), json!(it));
     }
     Value::Object(obj)
 }
@@ -511,10 +544,11 @@ pub async fn handle_embeddings(
         let conn_id = creds.connection_id.clone().unwrap_or_default();
         // Proactively refresh expiring OAuth / GitHub Copilot tokens before building request
         check_and_refresh_token(&state.db, &state.http, &provider, &mut creds).await;
-        let (url, req_headers, payload) = match build_request(&adapter, &model, &body, &creds) {
-            Ok(v) => v,
-            Err(e) => return error_response(400, &format!("[{provider}/{model}] {e}"), &[]),
-        };
+        let (url, req_headers, payload) =
+            match build_request(&adapter, &provider, &model, &body, &creds) {
+                Ok(v) => v,
+                Err(e) => return error_response(400, &format!("[{provider}/{model}] {e}"), &[]),
+            };
 
         let mut resp = match send_embed(&state, &url, &req_headers, &payload, &creds).await {
             Ok(r) => r,
@@ -554,7 +588,8 @@ pub async fn handle_embeddings(
                             persist_refreshed_credentials_to_db(&state.db, &conn_id, &refreshed)
                                 .await;
                     }
-                    if let Ok((rurl, rheaders, _)) = build_request(&adapter, &model, &body, &creds)
+                    if let Ok((rurl, rheaders, _)) =
+                        build_request(&adapter, &provider, &model, &body, &creds)
                     {
                         if let Ok(r2) = send_embed(&state, &rurl, &rheaders, &payload, &creds).await
                         {
@@ -682,5 +717,61 @@ fn apply_refreshed(creds: &mut Credentials, r: &crate::executor::RefreshedCreden
     if let Some(secs) = r.expires_in {
         let exp = chrono::Utc::now() + chrono::Duration::seconds(secs);
         creds.expires_at = Some(exp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvidia_embedding_input_type_checks_params_and_omits_unspecified_encoding_format() {
+        // Asymmetric Nvidia model declares params: ["input_type"]
+        assert_eq!(
+            resolve_embedding_input_type("nvidia", "nvidia/nemotron-3.5-embed-8b", None),
+            Some("query")
+        );
+        assert_eq!(
+            resolve_embedding_input_type("nvidia", "nvidia/nemotron-3.5-embed-8b", Some("PASSAGE")),
+            Some("passage")
+        );
+        assert_eq!(
+            resolve_embedding_input_type(
+                "nvidia",
+                "nvidia/nemotron-3.5-embed-8b",
+                Some("invalid-value")
+            ),
+            Some("query")
+        );
+
+        // Symmetric Nvidia model does NOT declare input_type
+        assert_eq!(
+            resolve_embedding_input_type("nvidia", "nvidia/nvclip", Some("query")),
+            None
+        );
+
+        // Verify payload omits encoding_format when caller did not provide it
+        let creds = Credentials::default();
+        let (_, _, sym_payload) = build_request(
+            &EmbeddingKind::OpenAiCompat("nvidia".into()),
+            "nvidia",
+            "nvidia/nvclip",
+            &json!({ "input": "hello", "input_type": "query" }),
+            &creds,
+        )
+        .unwrap();
+        assert!(sym_payload.get("input_type").is_none());
+        assert!(sym_payload.get("encoding_format").is_none());
+
+        let (_, _, asym_payload) = build_request(
+            &EmbeddingKind::OpenAiCompat("nvidia".into()),
+            "nvidia",
+            "nvidia/nemotron-3.5-embed-8b",
+            &json!({ "input": "hello", "encoding_format": "base64", "input_type": "passage" }),
+            &creds,
+        )
+        .unwrap();
+        assert_eq!(asym_payload["input_type"], json!("passage"));
+        assert_eq!(asym_payload["encoding_format"], json!("base64"));
     }
 }

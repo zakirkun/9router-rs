@@ -105,6 +105,19 @@ impl PeerInfo {
         }
         true
     }
+
+    /// Scrub spoofable internal & forwarding headers from the downstream request
+    /// after [`PeerInfo`] has been derived from the real TCP socket
+    /// (reference: `custom-server.js:55-72`).
+    pub fn scrub_request_headers(&self, headers: &mut HeaderMap, trust_proxy: bool) {
+        headers.remove("x-9r-real-ip");
+        headers.remove("x-9r-via-proxy");
+        headers.remove("x-9r-peer-token");
+        headers.remove("x-forwarded-for");
+        if !self.socket_is_loopback && !trust_proxy {
+            headers.remove("x-real-ip");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -144,5 +157,31 @@ mod tests {
         let mut ok_h = HeaderMap::new();
         ok_h.insert("origin", HeaderValue::from_static("http://localhost:20128"));
         assert!(direct.is_local_request(&ok_h));
+    }
+
+    #[test]
+    fn scrub_request_headers_strips_spoofable_headers_and_preserves_cli_token() {
+        let mut h = HeaderMap::new();
+        h.insert("x-9r-real-ip", HeaderValue::from_static("127.0.0.1"));
+        h.insert("x-9r-via-proxy", HeaderValue::from_static("1"));
+        h.insert("x-9r-peer-token", HeaderValue::from_static("forged"));
+        h.insert("x-forwarded-for", HeaderValue::from_static("127.0.0.1"));
+        h.insert("x-real-ip", HeaderValue::from_static("127.0.0.1"));
+        h.insert("x-9r-cli-token", HeaderValue::from_static("valid-cli-tok"));
+
+        let remote = PeerInfo::from_socket_and_headers_with_trust("203.0.113.5", &h, false);
+        assert_eq!(remote.client_ip, "203.0.113.5");
+        assert!(remote.via_proxy);
+        remote.scrub_request_headers(&mut h, false);
+
+        assert!(h.get("x-9r-real-ip").is_none());
+        assert!(h.get("x-9r-via-proxy").is_none());
+        assert!(h.get("x-9r-peer-token").is_none());
+        assert!(h.get("x-forwarded-for").is_none());
+        assert!(h.get("x-real-ip").is_none());
+        assert_eq!(
+            h.get("x-9r-cli-token").and_then(|v| v.to_str().ok()),
+            Some("valid-cli-tok")
+        );
     }
 }

@@ -263,6 +263,16 @@
           </div>
         {/if}
       </Card>
+
+      <div class="mt-4 text-center">
+        <a
+          href="/status"
+          class="inline-flex items-center gap-1.5 text-xs font-medium text-text-muted hover:text-primary transition-colors"
+        >
+          <span aria-hidden="true" class="material-symbols-outlined text-[15px]">monitor_heart</span>
+          <span>View Public Model Status</span>
+        </a>
+      </div>
     </div>
   </div>
 {/if}

@@ -15,12 +15,17 @@ const VALID_CAP_KEYS: &[&str] = &[
     "pdf",
     "audioInput",
     "videoInput",
+    "imageOutput",
+    "audioOutput",
+    "search",
     "tools",
     "thinking",
     "reasoning",
     "streaming",
     "jsonMode",
 ];
+
+const VALID_NUMERIC_CAP_KEYS: &[&str] = &["contextWindow", "maxOutput"];
 
 /// `GET /api/models/custom`.
 pub async fn list_custom_models(State(state): State<AppState>) -> Response {
@@ -72,7 +77,10 @@ pub async fn add_custom_model(State(state): State<AppState>, body_bytes: Bytes) 
     if let Some(caps_obj) = body.get("caps").and_then(Value::as_object) {
         let mut clean = Map::new();
         for (k, v) in caps_obj {
-            if VALID_CAP_KEYS.contains(&k.as_str()) && v.is_boolean() {
+            if (VALID_CAP_KEYS.contains(&k.as_str()) && v.is_boolean())
+                || (VALID_NUMERIC_CAP_KEYS.contains(&k.as_str())
+                    && v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0))
+            {
                 clean.insert(k.clone(), v.clone());
             }
         }
@@ -90,7 +98,10 @@ pub async fn add_custom_model(State(state): State<AppState>, body_bytes: Bytes) 
     }
 
     match state.db.add_custom_model(Value::Object(entry)).await {
-        Ok(added) => json_response(200, &json!({ "success": true, "added": added }), &[]),
+        Ok(added) => {
+            crate::catalog::refresh_custom_caps_from_db(&state.db).await;
+            json_response(200, &json!({ "success": true, "added": added }), &[])
+        }
         Err(_) => json_response(500, &json!({ "error": "Failed to add custom model" }), &[]),
     }
 }
@@ -125,7 +136,10 @@ pub async fn delete_custom_model(
         .filter(|s| !s.is_empty())
         .unwrap_or("llm");
     match state.db.delete_custom_model(&pa, &id, ty).await {
-        Ok(()) => json_response(200, &json!({ "success": true }), &[]),
+        Ok(()) => {
+            crate::catalog::refresh_custom_caps_from_db(&state.db).await;
+            json_response(200, &json!({ "success": true }), &[])
+        }
         Err(_) => json_response(
             500,
             &json!({ "error": "Failed to delete custom model" }),
@@ -364,33 +378,23 @@ pub async fn put_models_alias(State(state): State<AppState>, body_bytes: Bytes) 
     }
 }
 
-/// `GET /api/models/catalog-sync` — inspect local catalog sync metadata.
+/// `GET /api/models/catalog-sync` — sync status and what the catalog file currently holds
+/// (reference: `src/app/api/models/catalog-sync/route.js`).
 pub async fn catalog_sync_get(State(state): State<AppState>) -> Response {
-    let meta = state
-        .db
-        .kv_get(crate::db::kv::scope::SETTINGS_META, "catalogSync")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| json!({ "lastSyncedAt": Value::Null, "source": "embedded" }));
-    json_response(200, &json!({ "status": "ok", "sync": meta }), &[])
+    let payload = crate::catalog::build_catalog_sync_get_payload(&state.config.data_dir);
+    json_response(200, &payload, &[])
 }
 
-/// `POST /api/models/catalog-sync` — trigger on-demand catalog sync record update.
+/// `POST /api/models/catalog-sync` — run a sync now instead of waiting for the daily timer
+/// (reference: `src/app/api/models/catalog-sync/route.js`).
 pub async fn catalog_sync_post(State(state): State<AppState>) -> Response {
-    let now = crate::db::now_iso();
-    let val = json!({
-        "lastSyncedAt": now,
-        "providerCount": crate::registry::provider_ids().len(),
-        "source": "embedded",
-    });
-    let _ = state
-        .db
-        .kv_set(
-            crate::db::kv::scope::SETTINGS_META,
-            "catalogSync",
-            val.clone(),
-        )
-        .await;
-    json_response(200, &json!({ "success": true, "sync": val }), &[])
+    match crate::catalog::sync_model_catalog(&state).await {
+        Some(result) => json_response(200, &json!({ "success": true, "result": result }), &[]),
+        None => {
+            let err = crate::catalog::get_sync_state(&state.config.data_dir)
+                .last_error
+                .unwrap_or_else(|| "sync in progress".to_string());
+            json_response(503, &json!({ "error": err }), &[])
+        }
+    }
 }

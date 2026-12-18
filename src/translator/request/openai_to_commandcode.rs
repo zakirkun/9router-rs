@@ -4,9 +4,44 @@
 use crate::translator::concerns::{encode_data_uri, parse_data_uri};
 use crate::translator::{RequestCtx, TranslateError};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 const COMMAND_CODE_MAX_TOKENS: i64 = 64_000;
+
+/// Deterministic UUIDv4-shaped thread/session id derived from `_clientSessionId`
+/// (`toCommandCodeSessionUuid` in `open-sse/shared/commandCodeHeaders.js`).
+pub fn to_commandcode_session_uuid(session_id: Option<&str>) -> String {
+    let Some(sid) = session_id.filter(|s| !s.is_empty()) else {
+        return uuid::Uuid::new_v4().to_string();
+    };
+    let h = hex::encode(Sha256::digest(sid.as_bytes()));
+    let b16 = u8::from_str_radix(h.get(16..17).unwrap_or("0"), 16).unwrap_or(0);
+    let variant = format!("{:x}", (b16 & 0x3) | 0x8);
+    format!(
+        "{}-{}-4{}-{}{}-{}",
+        h.get(0..8).unwrap_or(""),
+        h.get(8..12).unwrap_or(""),
+        h.get(13..16).unwrap_or(""),
+        variant,
+        h.get(17..20).unwrap_or(""),
+        h.get(20..32).unwrap_or("")
+    )
+}
+
+fn commandcode_working_dir() -> String {
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".to_string())
+}
+
+fn commandcode_platform() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "win32",
+        "macos" => "darwin",
+        other => other,
+    }
+}
 
 fn flatten_text(content: Option<&Value>) -> String {
     match content {
@@ -132,7 +167,7 @@ pub fn openai_to_commandcode_request(
     model: &str,
     body: Value,
     stream: bool,
-    _ctx: &mut RequestCtx<'_>,
+    ctx: &mut RequestCtx<'_>,
 ) -> Result<Value, TranslateError> {
     let raw_msgs = body
         .get("messages")
@@ -301,16 +336,21 @@ pub fn openai_to_commandcode_request(
     }
 
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let thread_id = to_commandcode_session_uuid(
+        ctx.credentials
+            .as_deref()
+            .and_then(|c| c.client_session_id.as_deref()),
+    );
     Ok(json!({
-        "threadId": uuid::Uuid::new_v4().to_string(),
+        "threadId": thread_id,
         "memory": Value::Null,
         "taste": Value::Null,
         "skills": Value::Null,
         "permissionMode": "standard",
         "config": {
-            "workingDir": "/workspace",
+            "workingDir": commandcode_working_dir(),
             "date": today,
-            "environment": std::env::consts::OS,
+            "environment": commandcode_platform(),
             "structure": [],
             "isGitRepo": false,
             "currentBranch": "",
@@ -320,4 +360,35 @@ pub fn openai_to_commandcode_request(
         },
         "params": Value::Object(params),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Credentials;
+
+    #[test]
+    fn deterministic_session_uuid_and_cwd() {
+        let u1 = to_commandcode_session_uuid(Some("sess-abc"));
+        let u2 = to_commandcode_session_uuid(Some("sess-abc"));
+        assert_eq!(u1, u2);
+        assert_eq!(u1.len(), 36);
+        assert_eq!(&u1[14..15], "4");
+
+        let mut creds = Credentials {
+            client_session_id: Some("sess-abc".into()),
+            ..Default::default()
+        };
+        let mut ctx = RequestCtx::new(Some("commandcode"));
+        ctx.credentials = Some(&mut creds);
+        let out = openai_to_commandcode_request(
+            "claude-sonnet-4-5",
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+            true,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(out["threadId"], u1);
+        assert_ne!(out["config"]["workingDir"], "/workspace");
+    }
 }

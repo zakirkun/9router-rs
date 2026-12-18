@@ -1,9 +1,12 @@
 //! Combos CRUD endpoints: `GET/POST /api/combos`, `GET/PUT/DELETE /api/combos/{id}`
 //! (reference: `src/app/api/combos/route.js`, `src/app/api/combos/[id]/route.js`).
 
+use crate::db::ConnectionFilter;
 use crate::error::json_response;
 use crate::registry;
+use crate::server::api::providers_ext::{hydrate_creds_proxy, resolve_cursor_models};
 use crate::state::AppState;
+use crate::types::Credentials;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
@@ -142,7 +145,35 @@ pub struct PresetsQuery {
     pub source: Option<String>,
 }
 
-fn build_preset_items(source: &str, existing_names: &HashSet<String>) -> Vec<Value> {
+/// Resolve live Cursor model catalog from the first active `cursor` connection, if any
+/// (`fetchCursorLiveModels` in `src/app/api/combos/presets/route.js`).
+async fn fetch_cursor_live_models(state: &AppState) -> Option<Vec<Value>> {
+    let connections = state
+        .db
+        .get_provider_connections(ConnectionFilter {
+            provider: Some("cursor".to_string()),
+            is_active: Some(true),
+        })
+        .await
+        .ok()?;
+    let conn = connections
+        .into_iter()
+        .find(|c| c.provider == "cursor" && c.is_active)?;
+    let mut creds = Credentials::from_connection(&conn);
+    hydrate_creds_proxy(&state.db, &mut creds, false).await;
+    let models = resolve_cursor_models(&state.http, &creds, false).await?;
+    if models.is_empty() {
+        None
+    } else {
+        Some(models)
+    }
+}
+
+pub(crate) fn build_preset_items(
+    source: &str,
+    live_models: Option<&[Value]>,
+    existing_names: &HashSet<String>,
+) -> Vec<Value> {
     let alias = match source {
         "cursor" => "cu",
         "claude" => "cc",
@@ -150,6 +181,25 @@ fn build_preset_items(source: &str, existing_names: &HashSet<String>) -> Vec<Val
     };
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    if source == "cursor" {
+        if let Some(live) = live_models.filter(|l| !l.is_empty()) {
+            for entry in live {
+                let id = entry
+                    .as_str()
+                    .or_else(|| entry.get("id").and_then(Value::as_str))
+                    .unwrap_or("");
+                if !is_valid_combo_name(id) || !seen.insert(id.to_string()) {
+                    continue;
+                }
+                out.push(json!({
+                    "name": id,
+                    "models": [format!("{alias}/{id}")],
+                    "exists": existing_names.contains(id),
+                }));
+            }
+            return out;
+        }
+    }
     if let Some(models) = registry::registry().provider_models.get(alias) {
         for m in models {
             if !is_valid_combo_name(&m.id) || !seen.insert(m.id.clone()) {
@@ -199,7 +249,12 @@ pub async fn preview_presets(
     }
     let combos = state.db.get_combos().await.unwrap_or_default();
     let existing: HashSet<String> = combos.into_iter().map(|c| c.name).collect();
-    let items = build_preset_items(source, &existing);
+    let live = if source == "cursor" {
+        fetch_cursor_live_models(&state).await
+    } else {
+        None
+    };
+    let items = build_preset_items(source, live.as_deref(), &existing);
     let to_skip = items
         .iter()
         .filter(|i| i.get("exists") == Some(&Value::Bool(true)))
@@ -230,7 +285,12 @@ pub async fn create_presets(State(state): State<AppState>, body_bytes: Bytes) ->
     }
     let combos = state.db.get_combos().await.unwrap_or_default();
     let existing: HashSet<String> = combos.into_iter().map(|c| c.name).collect();
-    let items = build_preset_items(source, &existing);
+    let live = if source == "cursor" {
+        fetch_cursor_live_models(&state).await
+    } else {
+        None
+    };
+    let items = build_preset_items(source, live.as_deref(), &existing);
     let mut created = Vec::new();
     let mut skipped = Vec::new();
 
@@ -268,4 +328,37 @@ pub async fn create_presets(State(state): State<AppState>, body_bytes: Bytes) ->
         }),
         &[],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_presets_prefer_live_models_and_deduplicate() {
+        let live = vec![
+            json!({ "id": "claude-4.7-sonnet", "name": "Claude 4.7 Sonnet" }),
+            json!({ "id": "claude-4.7-sonnet", "name": "Duplicate" }),
+            json!({ "id": "bad/slash", "name": "Invalid combo name" }),
+            json!({ "id": "gpt-5.4", "name": "GPT 5.4" }),
+        ];
+        let mut existing = HashSet::new();
+        existing.insert("gpt-5.4".to_string());
+
+        let items = build_preset_items("cursor", Some(&live), &existing);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["name"], "claude-4.7-sonnet");
+        assert_eq!(items[0]["models"], json!(["cu/claude-4.7-sonnet"]));
+        assert_eq!(items[0]["exists"], false);
+        assert_eq!(items[1]["name"], "gpt-5.4");
+        assert_eq!(items[1]["models"], json!(["cu/gpt-5.4"]));
+        assert_eq!(items[1]["exists"], true);
+    }
+
+    #[test]
+    fn cursor_presets_fallback_to_static_when_live_empty() {
+        let items = build_preset_items("cursor", None, &HashSet::new());
+        assert!(!items.is_empty());
+        assert!(items.iter().any(|i| i["name"] == "default"));
+    }
 }

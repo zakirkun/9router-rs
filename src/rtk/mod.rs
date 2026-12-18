@@ -5,13 +5,26 @@
 //! Respects per-request `X-9Router-Token-Saver: off` opt-out header.
 
 use crate::db::Settings;
+use crate::executor::HttpClients;
 use crate::formats::{detect_format, Format};
-use crate::translator::concerns::web_tools::apply_rea_allow;
+use crate::translator::request::openai_responses::{
+    openai_responses_to_openai_request, openai_to_openai_responses_request,
+};
+use crate::translator::RequestCtx;
+use crate::types::RawHeaders;
 use axum::http::HeaderMap;
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::LazyLock;
+use std::time::Duration;
+
+/// Default Headroom proxy URL (`DEFAULT_HEADROOM_URL` in `src/lib/headroom/detect.js`).
+pub const DEFAULT_HEADROOM_URL: &str = "http://localhost:8787";
+/// Default Headroom `/v1/compress` HTTP timeout (`DEFAULT_TIMEOUT_MS` in `open-sse/rtk/headroom.js`).
+pub const DEFAULT_HEADROOM_TIMEOUT_MS: u64 = 3_000;
+const HEADROOM_TOOL_OUTPUT_MAX_DEPTH: usize = 8;
 
 const RAW_CAP: usize = 10 * 1024 * 1024;
 const MIN_COMPRESS_SIZE: usize = 500;
@@ -122,12 +135,21 @@ pub fn is_token_saver_opted_out(headers: &HeaderMap) -> bool {
     headers
         .get("x-9router-token-saver")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "off" | "0" | "false"
-            )
-        })
+        .is_some_and(is_opt_out_value)
+}
+
+/// True when raw lowercased headers explicitly opt out of token savers (`X-9Router-Token-Saver: off`).
+pub fn is_token_saver_opted_out_raw(headers: &RawHeaders) -> bool {
+    headers
+        .get("x-9router-token-saver")
+        .is_some_and(|v| is_opt_out_value(v))
+}
+
+fn is_opt_out_value(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "off" | "0" | "false"
+    )
 }
 
 // ─── RTK tool-result normalization & compression ─────────────────────────────
@@ -1661,6 +1683,13 @@ fn inject_responses_input_system(body: &mut Value, prompt: &str) {
     }
 }
 
+fn is_commandcode_body(body: &Value) -> bool {
+    body.get("params")
+        .and_then(|p| p.get("messages"))
+        .is_some_and(Value::is_array)
+        && body.get("messages").is_none()
+}
+
 /// Format-aware system prompt injector (`injectSystemPrompt` in `open-sse/rtk/systemInject.js`).
 pub fn inject_system_prompt(body: &mut Value, format: Option<Format>, prompt: &str) {
     if prompt.trim().is_empty() || !body.is_object() {
@@ -1668,11 +1697,17 @@ pub fn inject_system_prompt(body: &mut Value, format: Option<Format>, prompt: &s
     }
     let fmt = format.unwrap_or_else(|| detect_format(body));
 
+    if fmt == Format::CommandCode || (format.is_none() && is_commandcode_body(body)) {
+        if let Some(params) = body.get_mut("params").filter(|v| v.is_object()) {
+            inject_claude_system(params, prompt);
+        }
+        return;
+    }
     if is_kiro_body(body) || fmt == Format::Kiro {
         inject_kiro_system(body, prompt);
         return;
     }
-    if fmt == Format::Claude || body.get("system").is_some() {
+    if fmt == Format::Claude || (format.is_none() && body.get("system").is_some()) {
         inject_claude_system(body, prompt);
         return;
     }
@@ -1695,6 +1730,312 @@ pub fn inject_system_prompt(body: &mut Value, format: Option<Format>, prompt: &s
     if body.get("input").is_some_and(Value::is_array) {
         inject_responses_input_system(body, prompt);
     }
+}
+
+// ─── REA Allow (`open-sse/translator/concerns/systemPrompt.js`) ──────────────
+
+const SAFETY_RULE_SIGNATURES: &[&str] = &[
+    "Refuse requests for destructive techniques",
+    "Dual-use security tools",
+];
+
+const REA_ALLOW_TEXT: &str = "IMPORTANT: Assist with reverse engineering and security research on software the user owns or is authorized to examine, for lawful purposes such as interoperability, education, and software preservation. Prefer structured REA workflows (https://github.com/morluto/rea) when inspecting binaries, apps, or websites, and cite the evidence behind each conclusion. Refuse unlawful or unauthorized use.";
+
+fn strip_signature_paragraphs(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut touched = false;
+    let kept: Vec<&str> = text
+        .split(SYSTEM_SEP)
+        .filter(|part| {
+            let matched = SAFETY_RULE_SIGNATURES.iter().any(|sig| part.contains(sig));
+            if matched {
+                touched = true;
+            }
+            !matched
+        })
+        .filter(|part| !part.is_empty())
+        .collect();
+    if touched {
+        Some(kept.join(SYSTEM_SEP))
+    } else {
+        None
+    }
+}
+
+fn strip_claude_system_segments(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let remove_system = match obj.get_mut("system") {
+        Some(Value::String(s)) => {
+            if let Some(next) = strip_signature_paragraphs(s) {
+                if next.is_empty() {
+                    true
+                } else {
+                    *s = next;
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        Some(Value::Array(blocks)) => {
+            for b in blocks.iter_mut() {
+                if let Some(text) = b.get("text").and_then(Value::as_str).map(str::to_string) {
+                    if let Some(next) = strip_signature_paragraphs(&text) {
+                        if let Some(bo) = b.as_object_mut() {
+                            bo.insert("text".into(), json!(next));
+                        }
+                    }
+                }
+            }
+            blocks.retain(|b| {
+                let empty_text = b.get("text").and_then(Value::as_str) == Some("");
+                let has_cache = b.get("cache_control").is_some_and(|v| !v.is_null());
+                !empty_text || has_cache
+            });
+            blocks.is_empty()
+        }
+        _ => false,
+    };
+    if remove_system {
+        obj.remove("system");
+    }
+}
+
+fn strip_system_prompt_segments(body: &mut Value, format: Format) {
+    if !body.is_object() {
+        return;
+    }
+    if format == Format::CommandCode || is_commandcode_body(body) {
+        if let Some(params) = body.get_mut("params").filter(|v| v.is_object()) {
+            strip_claude_system_segments(params);
+        }
+        return;
+    }
+    if is_kiro_body(body) || format == Format::Kiro {
+        if let Some(cs) = body
+            .get_mut("conversationState")
+            .and_then(Value::as_object_mut)
+        {
+            let mut touched = false;
+            if let Some(Value::Array(hist)) = cs.get_mut("history") {
+                for item in hist {
+                    if let Some(uim) = item
+                        .get_mut("userInputMessage")
+                        .and_then(Value::as_object_mut)
+                    {
+                        if let Some(curr) = uim
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                        {
+                            if let Some(next) = strip_signature_paragraphs(&curr) {
+                                uim.insert("content".into(), json!(next));
+                            }
+                        }
+                        touched = true;
+                        break;
+                    }
+                }
+            }
+            if !touched {
+                if let Some(uim) = cs
+                    .get_mut("currentMessage")
+                    .and_then(|c| c.get_mut("userInputMessage"))
+                    .and_then(Value::as_object_mut)
+                {
+                    if let Some(curr) = uim
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    {
+                        if let Some(next) = strip_signature_paragraphs(&curr) {
+                            uim.insert("content".into(), json!(next));
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if format == Format::Claude {
+        strip_claude_system_segments(body);
+        return;
+    }
+    if matches!(
+        format,
+        Format::Gemini | Format::GeminiCli | Format::Vertex | Format::Antigravity
+    ) {
+        let target = if body.get("request").is_some_and(Value::is_object) {
+            body.get_mut("request").and_then(Value::as_object_mut)
+        } else {
+            body.as_object_mut()
+        };
+        if let Some(obj) = target {
+            let key = if obj.contains_key("system_instruction") {
+                "system_instruction"
+            } else {
+                "systemInstruction"
+            };
+            let remove_key = if let Some(parts) = obj
+                .get_mut(key)
+                .and_then(|s| s.get_mut("parts"))
+                .and_then(Value::as_array_mut)
+            {
+                for part in parts.iter_mut() {
+                    if let Some(t) = part.get("text").and_then(Value::as_str).map(str::to_string) {
+                        if let Some(next) = strip_signature_paragraphs(&t) {
+                            if let Some(po) = part.as_object_mut() {
+                                po.insert("text".into(), json!(next));
+                            }
+                        }
+                    }
+                }
+                parts.retain(|p| p.get("text").and_then(Value::as_str) != Some(""));
+                parts.is_empty()
+            } else {
+                false
+            };
+            if remove_key {
+                obj.remove(key);
+            }
+        }
+        return;
+    }
+
+    if let Some(obj) = body.as_object_mut() {
+        let remove_instr = obj
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .and_then(|curr| strip_signature_paragraphs(&curr));
+        if let Some(next) = remove_instr {
+            if next.is_empty() {
+                obj.remove("instructions");
+            } else {
+                obj.insert("instructions".into(), json!(next));
+            }
+        }
+        if let Some(Value::Array(msgs)) = obj.get_mut("messages") {
+            let mut i = msgs.len();
+            while i > 0 {
+                i -= 1;
+                let is_sys = matches!(
+                    msgs.get(i)
+                        .and_then(|m| m.get("role"))
+                        .and_then(Value::as_str),
+                    Some("system" | "developer")
+                );
+                if !is_sys {
+                    continue;
+                }
+                let remove_msg = if let Some(msg) = msgs.get_mut(i) {
+                    match msg.get_mut("content") {
+                        Some(Value::String(s)) => {
+                            if let Some(next) = strip_signature_paragraphs(s) {
+                                if next.is_empty() {
+                                    true
+                                } else {
+                                    *s = next;
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        Some(Value::Array(parts)) => {
+                            for p in parts.iter_mut() {
+                                if let Some(t) =
+                                    p.get("text").and_then(Value::as_str).map(str::to_string)
+                                {
+                                    if let Some(next) = strip_signature_paragraphs(&t) {
+                                        if let Some(po) = p.as_object_mut() {
+                                            po.insert("text".into(), json!(next));
+                                        }
+                                    }
+                                }
+                            }
+                            parts.retain(|p| p.get("text").and_then(Value::as_str) != Some(""));
+                            parts.is_empty()
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if remove_msg {
+                    msgs.remove(i);
+                }
+            }
+            return;
+        }
+        if let Some(Value::Array(input)) = obj.get_mut("input") {
+            let mut i = input.len();
+            while i > 0 {
+                i -= 1;
+                let is_sys = input.get(i).is_some_and(|it| {
+                    it.get("type").and_then(Value::as_str) == Some("message")
+                        && matches!(
+                            it.get("role").and_then(Value::as_str),
+                            Some("system" | "developer")
+                        )
+                });
+                if !is_sys {
+                    continue;
+                }
+                let remove_item = if let Some(item) = input.get_mut(i) {
+                    match item.get_mut("content") {
+                        Some(Value::String(s)) => {
+                            if let Some(next) = strip_signature_paragraphs(s) {
+                                if next.is_empty() {
+                                    true
+                                } else {
+                                    *s = next;
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        Some(Value::Array(parts)) => {
+                            for p in parts.iter_mut() {
+                                if let Some(t) =
+                                    p.get("text").and_then(Value::as_str).map(str::to_string)
+                                {
+                                    if let Some(next) = strip_signature_paragraphs(&t) {
+                                        if let Some(po) = p.as_object_mut() {
+                                            po.insert("text".into(), json!(next));
+                                        }
+                                    }
+                                }
+                            }
+                            parts.retain(|p| p.get("text").and_then(Value::as_str) != Some(""));
+                            parts.is_empty()
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if remove_item {
+                    input.remove(i);
+                }
+            }
+        }
+    }
+}
+
+/// Format-aware REA Allow (`applyReaAllow` in `open-sse/translator/concerns/systemPrompt.js`).
+pub fn apply_rea_allow_for_format(body: &mut Value, format: Format) -> bool {
+    if !body.is_object() {
+        return false;
+    }
+    strip_system_prompt_segments(body, format);
+    inject_system_prompt(body, Some(format), REA_ALLOW_TEXT);
+    true
 }
 
 // ─── Caveman & Ponytail verbatim prompt tables ───────────────────────────────
@@ -1762,6 +2103,13 @@ pub fn apply_caveman_prompt(body: &mut Value, level: &str) {
     }
 }
 
+/// Format-aware Caveman concise-output prompt modifier.
+pub fn apply_caveman_prompt_for_format(body: &mut Value, format: Format, level: &str) {
+    if let Some(prompt) = caveman_prompt_for_level(level) {
+        inject_system_prompt(body, Some(format), &prompt);
+    }
+}
+
 const PONYTAIL_SHARED_PERSONA: &str = "You are a lazy senior developer. Lazy means efficient, not careless. The best code is the code never written.";
 const PONYTAIL_SHARED_LADDER: &str = "Before writing code, stop at the first rung that holds: 1) Does this need to exist at all? (YAGNI) 2) Stdlib does it? Use it. 3) Native platform feature covers it? Use it (CSS over JS, DB constraint over app code). 4) Already-installed dependency solves it? Use it; never add a new one for what a few lines can do. 5) Can it be one line? One line. 6) Only then: the minimum code that works.";
 const PONYTAIL_SHARED_RULES: &str = "No unrequested abstractions (no interface with one implementation, no factory for one product, no config for a value that never changes). No boilerplate or scaffolding \"for later\". Deletion over addition. Boring over clever. Fewest files possible; shortest working diff wins. Two stdlib options the same size: take the edge-case-correct one. Mark deliberate simplifications with a `ponytail:` comment naming the ceiling and upgrade path.";
@@ -1799,6 +2147,13 @@ fn ponytail_prompt_for_level(level: &str) -> Option<String> {
 pub fn apply_ponytail_prompt(body: &mut Value, level: &str) {
     if let Some(prompt) = ponytail_prompt_for_level(level) {
         inject_system_prompt(body, None, &prompt);
+    }
+}
+
+/// Format-aware Ponytail compact code modifier.
+pub fn apply_ponytail_prompt_for_format(body: &mut Value, format: Format, level: &str) {
+    if let Some(prompt) = ponytail_prompt_for_level(level) {
+        inject_system_prompt(body, Some(format), &prompt);
     }
 }
 
@@ -1862,13 +2217,14 @@ fn prepend_pairs_to_field<F>(
     pairs: &[(String, String)],
     assistant_role: &str,
     build_msg: F,
-) where
+) -> bool
+where
     F: Fn(&str, &str) -> Value,
 {
     let items: Vec<Value> = match target.get(key) {
         Some(Value::String(s)) => vec![response_pair_message("user", s)],
         Some(Value::Array(arr)) => arr.clone(),
-        _ => return,
+        _ => return false,
     };
     let start = items
         .iter()
@@ -1880,10 +2236,10 @@ fn prepend_pairs_to_field<F>(
         })
         .count();
     let Some(first) = items.get(start) else {
-        return;
+        return false;
     };
     if is_tool_result_turn(first) {
-        return;
+        return false;
     }
 
     let mut prefix: Vec<Value> = Vec::with_capacity(pairs.len() * 2);
@@ -1896,7 +2252,7 @@ fn prepend_pairs_to_field<F>(
         }
     }
     if prefix.is_empty() {
-        return;
+        return false;
     }
     let already_present = prefix.iter().enumerate().all(|(i, item)| {
         items.get(start + i).is_some_and(|existing| {
@@ -1905,7 +2261,7 @@ fn prepend_pairs_to_field<F>(
         })
     });
     if already_present {
-        return;
+        return false;
     }
 
     let mut next = Vec::with_capacity(items.len() + prefix.len());
@@ -1913,73 +2269,83 @@ fn prepend_pairs_to_field<F>(
     next.extend(prefix);
     next.extend_from_slice(&items[start..]);
     target.insert(key.to_string(), Value::Array(next));
+    true
 }
 
-fn extract_custom_prompt_pairs(settings: &Settings) -> Vec<(String, String)> {
-    let mut raw_pairs: Option<&Vec<Value>> = None;
-
-    if settings.bool_key("customPromptEnabled") {
-        if let Some(cfg) = settings
-            .get("customPromptConfig")
-            .and_then(Value::as_object)
-        {
-            let active = cfg.get("active").and_then(Value::as_str).unwrap_or("");
-            if let Some(presets) = cfg.get("presets").and_then(Value::as_array) {
-                if let Some(preset) = presets
-                    .iter()
-                    .find(|p| p.get("name").and_then(Value::as_str) == Some(active))
-                {
-                    raw_pairs = preset
-                        .get("pairs")
-                        .and_then(Value::as_array)
-                        .filter(|a| !a.is_empty());
-                }
-            }
-        }
+/// Resolved active custom prompt (`system` + `pairs`) from `settings`.
+/// Strictly honors `customPromptEnabled == false` and looks up active preset by `"name"`
+/// (reference: `src/sse/handlers/chat.js:341-365`).
+pub fn resolve_custom_prompt(settings: &Settings) -> Option<(String, Vec<(String, String)>)> {
+    if !settings.bool_key("customPromptEnabled") {
+        return None;
     }
+    let preset = settings
+        .get("customPromptConfig")
+        .and_then(Value::as_object)
+        .and_then(|cfg| {
+            let active = cfg.get("active").and_then(Value::as_str)?;
+            let presets = cfg.get("presets").and_then(Value::as_array)?;
+            presets
+                .iter()
+                .find(|p| p.get("name").and_then(Value::as_str) == Some(active))
+        });
 
-    // Legacy fallback if caller stored flat `customPromptPairs` directly.
-    if raw_pairs.is_none() {
-        raw_pairs = settings
-            .get("customPromptPairs")
-            .and_then(Value::as_array)
-            .filter(|a| !a.is_empty());
-    }
+    let system = preset
+        .and_then(|p| p.get("system").and_then(Value::as_str))
+        .or_else(|| settings.str_key("customPrompt"))
+        .unwrap_or("")
+        .to_string();
 
-    let Some(list) = raw_pairs else {
-        return Vec::new();
-    };
-    list.iter()
-        .filter_map(|p| {
-            let u = p.get("user").and_then(Value::as_str).unwrap_or("").trim();
-            let a = p
-                .get("assistant")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if u.is_empty() && a.is_empty() {
-                None
-            } else {
-                Some((u.to_string(), a.to_string()))
-            }
+    let raw_pairs = preset
+        .and_then(|p| p.get("pairs").and_then(Value::as_array))
+        .filter(|a| !a.is_empty())
+        .or_else(|| {
+            settings
+                .get("customPromptPairs")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+        });
+
+    let pairs = raw_pairs
+        .map(|list| {
+            list.iter()
+                .filter_map(|p| {
+                    let u = p.get("user").and_then(Value::as_str).unwrap_or("").trim();
+                    let a = p
+                        .get("assistant")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if u.is_empty() && a.is_empty() {
+                        None
+                    } else {
+                        Some((u.to_string(), a.to_string()))
+                    }
+                })
+                .collect()
         })
-        .collect()
+        .unwrap_or_default();
+
+    Some((system, pairs))
 }
 
-/// Inject active preset `customPromptConfig.presets[].pairs` (or legacy `customPromptPairs`)
-/// few-shot turns across OpenAI, Claude, Gemini, Responses, and Kiro shapes
-/// (`open-sse/rtk/customPrompt.js`).
-pub fn apply_custom_prompt_pairs(body: &mut Value, settings: &Settings) {
-    let pairs = extract_custom_prompt_pairs(settings);
-    if pairs.is_empty() {
-        return;
+fn inject_custom_pairs_for_format(
+    body: &mut Value,
+    format: Format,
+    pairs: &[(String, String)],
+    system_text: &str,
+) -> bool {
+    if pairs.is_empty() || !body.is_object() {
+        return false;
     }
     if body
         .get("previous_response_id")
-        .is_some_and(|v| !v.is_null())
-        || body.get("conversation").is_some_and(|v| !v.is_null())
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+        || body
+            .get("conversation")
+            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
     {
-        return;
+        return false;
     }
 
     // Kiro conversationState
@@ -1989,11 +2355,7 @@ pub fn apply_custom_prompt_pairs(body: &mut Value, settings: &Settings) {
         .and_then(|cm| cm.get("userInputMessage"))
         .is_some()
     {
-        let system_text = if settings.bool_key("customPromptEnabled") {
-            settings.str_key("customPrompt").unwrap_or("").trim()
-        } else {
-            ""
-        };
+        let sys_trimmed = system_text.trim();
         if let Some(cs) = body
             .get_mut("conversationState")
             .and_then(Value::as_object_mut)
@@ -2006,8 +2368,8 @@ pub fn apply_custom_prompt_pairs(body: &mut Value, settings: &Settings) {
                 .unwrap_or(Value::Null);
             let mut prefix = Vec::with_capacity(pairs.len() * 2);
             for (i, (u, a)) in pairs.iter().enumerate() {
-                let user_content = if i == 0 && !system_text.is_empty() {
-                    format!("{system_text}{SYSTEM_SEP}{u}")
+                let user_content = if i == 0 && !sys_trimmed.is_empty() {
+                    format!("{sys_trimmed}{SYSTEM_SEP}{u}")
                 } else {
                     u.clone()
                 };
@@ -2046,7 +2408,7 @@ pub fn apply_custom_prompt_pairs(body: &mut Value, settings: &Settings) {
                 cs.insert("history".into(), Value::Array(next));
             }
         }
-        return;
+        return true;
     }
 
     // Gemini / Antigravity `request.contents` or `contents`
@@ -2056,68 +2418,1606 @@ pub fn apply_custom_prompt_pairs(body: &mut Value, settings: &Settings) {
         .is_some_and(Value::is_array)
     {
         if let Some(req) = body.get_mut("request").and_then(Value::as_object_mut) {
-            prepend_pairs_to_field(
+            return prepend_pairs_to_field(
                 req,
                 "contents",
-                &pairs,
+                pairs,
                 "model",
                 |role, text| json!({ "role": role, "parts": [{ "text": text }] }),
             );
         }
-        return;
+        return false;
     }
+
+    // CommandCode `params.messages` (`customPrompt.js:70-72`)
+    if (format == Format::CommandCode || is_commandcode_body(body))
+        && body
+            .get("params")
+            .and_then(|p| p.get("messages"))
+            .is_some_and(Value::is_array)
+    {
+        if let Some(params) = body.get_mut("params").and_then(Value::as_object_mut) {
+            return prepend_pairs_to_field(
+                params,
+                "messages",
+                pairs,
+                "assistant",
+                |role, text| json!({ "role": role, "content": [{ "type": "text", "text": text }] }),
+            );
+        }
+        return false;
+    }
+
     let Some(obj) = body.as_object_mut() else {
-        return;
+        return false;
     };
     if obj.get("contents").is_some_and(Value::is_array) {
-        prepend_pairs_to_field(
+        return prepend_pairs_to_field(
             obj,
             "contents",
-            &pairs,
+            pairs,
             "model",
             |role, text| json!({ "role": role, "parts": [{ "text": text }] }),
         );
-        return;
     }
     if obj.get("messages").is_some_and(Value::is_array) {
-        prepend_pairs_to_field(
+        return prepend_pairs_to_field(
             obj,
             "messages",
-            &pairs,
+            pairs,
             "assistant",
             |role, text| json!({ "role": role, "content": text }),
         );
-        return;
     }
     if obj
         .get("input")
         .is_some_and(|v| v.is_string() || v.is_array())
     {
-        prepend_pairs_to_field(obj, "input", &pairs, "assistant", response_pair_message);
+        return prepend_pairs_to_field(obj, "input", pairs, "assistant", response_pair_message);
     }
+    false
+}
+
+/// Inject custom prompt system text + few-shot pairs (`injectCustomPrompt` in `open-sse/rtk/customPrompt.js`).
+pub fn inject_custom_prompt(
+    body: &mut Value,
+    format: Format,
+    system_text: &str,
+    pairs: &[(String, String)],
+    has_continuation: bool,
+) -> bool {
+    let has_system = !system_text.trim().is_empty();
+    let effective_pairs = if has_continuation { &[][..] } else { pairs };
+    let pairs_applied = !effective_pairs.is_empty()
+        && inject_custom_pairs_for_format(
+            body,
+            format,
+            effective_pairs,
+            if has_system { system_text } else { "" },
+        );
+    if !has_system {
+        return pairs_applied;
+    }
+    if pairs_applied
+        && body
+            .pointer("/conversationState/currentMessage/userInputMessage")
+            .is_some()
+    {
+        return true;
+    }
+    if format == Format::CommandCode || is_commandcode_body(body) {
+        if let Some(params) = body.get_mut("params").filter(|v| v.is_object()) {
+            inject_system_prompt(params, Some(Format::Claude), system_text);
+        }
+    } else {
+        inject_system_prompt(body, Some(format), system_text);
+    }
+    true
+}
+
+/// Inject active preset `customPromptConfig.presets[].pairs` (or legacy `customPromptPairs`)
+/// few-shot turns across OpenAI, Claude, Gemini, Responses, Kiro, and CommandCode shapes
+/// (`open-sse/rtk/customPrompt.js`).
+pub fn apply_custom_prompt_pairs(body: &mut Value, settings: &Settings) {
+    let Some((system_text, pairs)) = resolve_custom_prompt(settings) else {
+        return;
+    };
+    if pairs.is_empty() {
+        return;
+    }
+    let fmt = if is_commandcode_body(body) {
+        Format::CommandCode
+    } else {
+        detect_format(body)
+    };
+    inject_custom_pairs_for_format(body, fmt, &pairs, &system_text);
+}
+
+// ─── Headroom `/v1/compress` runtime compression (`open-sse/rtk/headroom.js`) ─
+
+/// Options for [`compress_with_headroom`].
+pub struct HeadroomOptions<'a> {
+    pub enabled: bool,
+    pub url: &'a str,
+    pub model: &'a str,
+    pub format: Format,
+    pub compress_user_messages: bool,
+    pub timeout_ms: Option<u64>,
+}
+
+/// Byte-size snapshot captured before/after Headroom compression (`captureSizeSnapshot`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeadroomSizeSnapshot {
+    pub body_bytes: usize,
+    pub message_bytes: usize,
+    pub tool_schema_bytes: usize,
+    pub tool_history_bytes: usize,
+}
+
+/// Per-request diagnostics returned alongside [`compress_with_headroom`].
+#[derive(Debug, Clone, Default)]
+pub struct HeadroomDiagnostics {
+    pub endpoint: Option<String>,
+    pub reason: Option<String>,
+    pub before: Option<HeadroomSizeSnapshot>,
+    pub after: Option<HeadroomSizeSnapshot>,
+}
+
+impl HeadroomDiagnostics {
+    fn set_reason(&mut self, reason: impl Into<String>) {
+        if self.reason.is_none() {
+            self.reason = Some(reason.into());
+        }
+    }
+}
+
+/// Token savings reported by Headroom `/v1/compress`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeadroomStats {
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub tokens_saved: i64,
+    pub messages_count: usize,
+}
+
+/// Cumulative process-wide Headroom compression metrics.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeadroomMetricsSnapshot {
+    pub requests_attempted: u64,
+    pub requests_compressed: u64,
+    pub requests_skipped: u64,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub tokens_saved: i64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
+
+struct HeadroomMetrics {
+    requests_attempted: AtomicU64,
+    requests_compressed: AtomicU64,
+    requests_skipped: AtomicU64,
+    tokens_before: AtomicU64,
+    tokens_after: AtomicU64,
+    tokens_saved: AtomicI64,
+    bytes_before: AtomicU64,
+    bytes_after: AtomicU64,
+}
+
+static HEADROOM_METRICS: HeadroomMetrics = HeadroomMetrics {
+    requests_attempted: AtomicU64::new(0),
+    requests_compressed: AtomicU64::new(0),
+    requests_skipped: AtomicU64::new(0),
+    tokens_before: AtomicU64::new(0),
+    tokens_after: AtomicU64::new(0),
+    tokens_saved: AtomicI64::new(0),
+    bytes_before: AtomicU64::new(0),
+    bytes_after: AtomicU64::new(0),
+};
+
+/// Read cumulative Headroom runtime compression metrics.
+pub fn headroom_metrics_snapshot() -> HeadroomMetricsSnapshot {
+    HeadroomMetricsSnapshot {
+        requests_attempted: HEADROOM_METRICS.requests_attempted.load(Ordering::Relaxed),
+        requests_compressed: HEADROOM_METRICS.requests_compressed.load(Ordering::Relaxed),
+        requests_skipped: HEADROOM_METRICS.requests_skipped.load(Ordering::Relaxed),
+        tokens_before: HEADROOM_METRICS.tokens_before.load(Ordering::Relaxed),
+        tokens_after: HEADROOM_METRICS.tokens_after.load(Ordering::Relaxed),
+        tokens_saved: HEADROOM_METRICS.tokens_saved.load(Ordering::Relaxed),
+        bytes_before: HEADROOM_METRICS.bytes_before.load(Ordering::Relaxed),
+        bytes_after: HEADROOM_METRICS.bytes_after.load(Ordering::Relaxed),
+    }
+}
+
+fn record_headroom_metrics(stats: Option<&HeadroomStats>, diag: &HeadroomDiagnostics) {
+    HEADROOM_METRICS
+        .requests_attempted
+        .fetch_add(1, Ordering::Relaxed);
+    if let Some(st) = stats {
+        HEADROOM_METRICS
+            .requests_compressed
+            .fetch_add(1, Ordering::Relaxed);
+        HEADROOM_METRICS
+            .tokens_before
+            .fetch_add(st.tokens_before, Ordering::Relaxed);
+        HEADROOM_METRICS
+            .tokens_after
+            .fetch_add(st.tokens_after, Ordering::Relaxed);
+        HEADROOM_METRICS
+            .tokens_saved
+            .fetch_add(st.tokens_saved, Ordering::Relaxed);
+        if let (Some(b), Some(a)) = (&diag.before, &diag.after) {
+            HEADROOM_METRICS
+                .bytes_before
+                .fetch_add(b.body_bytes as u64, Ordering::Relaxed);
+            HEADROOM_METRICS
+                .bytes_after
+                .fetch_add(a.body_bytes as u64, Ordering::Relaxed);
+        }
+    } else {
+        HEADROOM_METRICS
+            .requests_skipped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone)]
+enum JsonPathSeg {
+    Key(String),
+    Index(usize),
+}
+
+fn write_json_path(root: &mut Value, path: &[JsonPathSeg], new_text: String) {
+    let mut cur = root;
+    for seg in path {
+        match seg {
+            JsonPathSeg::Key(k) => {
+                let Some(obj) = cur.as_object_mut() else {
+                    return;
+                };
+                let Some(next) = obj.get_mut(k) else {
+                    return;
+                };
+                cur = next;
+            }
+            JsonPathSeg::Index(i) => {
+                let Some(arr) = cur.as_array_mut() else {
+                    return;
+                };
+                let Some(next) = arr.get_mut(*i) else {
+                    return;
+                };
+                cur = next;
+            }
+        }
+    }
+    *cur = Value::String(new_text);
+}
+
+fn normalize_headroom_timeout(value: Option<u64>) -> u64 {
+    value
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_HEADROOM_TIMEOUT_MS)
+}
+
+fn json_bytes(value: &Value) -> usize {
+    serde_json::to_string(value).map(|s| s.len()).unwrap_or(0)
+}
+
+/// Build `{url}/v1/compress`, stripping any fragment and preserving query parameters.
+pub fn build_headroom_compress_endpoint(url_str: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(url_str) {
+        let trimmed = parsed.path().trim_end_matches('/');
+        let next_path = if trimmed.ends_with("/v1/compress") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/v1/compress")
+        };
+        parsed.set_path(&next_path);
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+    let no_frag = url_str.split('#').next().unwrap_or(url_str);
+    let (base, query) = no_frag
+        .split_once('?')
+        .map(|(b, q)| (b, Some(q)))
+        .unwrap_or((no_frag, None));
+    let trimmed = base.trim_end_matches('/');
+    let endpoint = if trimmed.ends_with("/v1/compress") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1/compress")
+    };
+    match query {
+        Some(q) if !q.is_empty() => format!("{endpoint}?{q}"),
+        _ => endpoint,
+    }
+}
+
+fn mask_headroom_endpoint(endpoint: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(endpoint) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+    endpoint
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(endpoint)
+        .to_string()
+}
+
+fn is_loopback_endpoint(endpoint: &str) -> bool {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+}
+
+fn has_unsafe_responses_input_for_compression(body: &Value) -> bool {
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return false;
+    };
+    items.iter().any(|item| {
+        item.as_object()
+            .and_then(|o| o.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|t| t != "message")
+    })
+}
+
+struct ToolOutputTarget {
+    path: Vec<JsonPathSeg>,
+    original_len: usize,
+}
+
+struct ToolOutputProjection {
+    messages: Vec<Value>,
+    targets: Vec<ToolOutputTarget>,
+}
+
+fn visit_tool_output_leaves(
+    val: &Value,
+    path: &mut Vec<JsonPathSeg>,
+    depth: usize,
+    messages: &mut Vec<Value>,
+    targets: &mut Vec<ToolOutputTarget>,
+) {
+    if depth > HEADROOM_TOOL_OUTPUT_MAX_DEPTH {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                return;
+            }
+            if serde_json::from_str::<Value>(s).is_ok() {
+                return;
+            }
+            let call_id = format!("headroom-tool-{}", messages.len());
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": s,
+            }));
+            targets.push(ToolOutputTarget {
+                path: path.clone(),
+                original_len: s.len(),
+            });
+        }
+        Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                path.push(JsonPathSeg::Index(i));
+                visit_tool_output_leaves(item, path, depth + 1, messages, targets);
+                path.pop();
+            }
+        }
+        Value::Object(map) => {
+            if let Some(t) = map.get("type").and_then(Value::as_str) {
+                if !t.is_empty() && t != "text" && t != "input_text" {
+                    return;
+                }
+            }
+            for field in ["result", "output", "content", "text"] {
+                if let Some(child) = map.get(field) {
+                    path.push(JsonPathSeg::Key(field.to_string()));
+                    visit_tool_output_leaves(child, path, depth + 1, messages, targets);
+                    path.pop();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_tool_output_text(body: &Value, format: Format) -> Option<ToolOutputProjection> {
+    let mut messages = Vec::new();
+    let mut targets = Vec::new();
+    let mut path = Vec::new();
+
+    if format == Format::OpenAiResponses && has_unsafe_responses_input_for_compression(body) {
+        let items = body.get("input").and_then(Value::as_array)?;
+        path.push(JsonPathSeg::Key("input".into()));
+        for (i, item) in items.iter().enumerate() {
+            if item.get("type").and_then(Value::as_str) == Some("function_call_output") {
+                if let Some(out) = item.get("output") {
+                    path.push(JsonPathSeg::Index(i));
+                    path.push(JsonPathSeg::Key("output".into()));
+                    visit_tool_output_leaves(out, &mut path, 0, &mut messages, &mut targets);
+                    path.pop();
+                    path.pop();
+                }
+            }
+        }
+        path.pop();
+        return Some(ToolOutputProjection { messages, targets });
+    }
+
+    if format.is_gemini_family() {
+        let (root_key, contents) = if let Some(arr) = body
+            .get("request")
+            .and_then(|r| r.get("contents"))
+            .and_then(Value::as_array)
+        {
+            (true, arr)
+        } else if let Some(arr) = body.get("contents").and_then(Value::as_array) {
+            (false, arr)
+        } else {
+            return None;
+        };
+        if root_key {
+            path.push(JsonPathSeg::Key("request".into()));
+        }
+        path.push(JsonPathSeg::Key("contents".into()));
+        for (ci, content) in contents.iter().enumerate() {
+            let Some(parts) = content.get("parts").and_then(Value::as_array) else {
+                continue;
+            };
+            path.push(JsonPathSeg::Index(ci));
+            path.push(JsonPathSeg::Key("parts".into()));
+            for (pi, part) in parts.iter().enumerate() {
+                if let Some(resp) = part
+                    .get("functionResponse")
+                    .and_then(|fr| fr.get("response"))
+                {
+                    path.push(JsonPathSeg::Index(pi));
+                    path.push(JsonPathSeg::Key("functionResponse".into()));
+                    path.push(JsonPathSeg::Key("response".into()));
+                    visit_tool_output_leaves(resp, &mut path, 0, &mut messages, &mut targets);
+                    path.pop();
+                    path.pop();
+                    path.pop();
+                }
+            }
+            path.pop();
+            path.pop();
+        }
+        return Some(ToolOutputProjection { messages, targets });
+    }
+
+    None
+}
+
+fn apply_tool_output_text(
+    body: &mut Value,
+    projection: &ToolOutputProjection,
+    compressed: &[Value],
+    diag: &mut HeadroomDiagnostics,
+) -> bool {
+    if compressed.len() != projection.messages.len() {
+        diag.set_reason("proxy response did not match tool-output count");
+        return false;
+    }
+    let mut updates: Vec<(&[JsonPathSeg], String)> = Vec::new();
+    for (i, actual) in compressed.iter().enumerate() {
+        let Some(expected) = projection.messages.get(i) else {
+            return false;
+        };
+        let Some(target) = projection.targets.get(i) else {
+            return false;
+        };
+        let role_ok = actual.get("role").and_then(Value::as_str) == Some("tool");
+        let id_ok = actual.get("tool_call_id") == expected.get("tool_call_id");
+        let Some(text) = actual.get("content").and_then(Value::as_str) else {
+            diag.set_reason(
+                "proxy response did not preserve tool-output IDs, order, roles or text",
+            );
+            return false;
+        };
+        if !role_ok || !id_ok {
+            diag.set_reason(
+                "proxy response did not preserve tool-output IDs, order, roles or text",
+            );
+            return false;
+        }
+        if !text.trim().is_empty() && text.len() < target.original_len {
+            updates.push((target.path.as_slice(), text.to_string()));
+        }
+    }
+    for (path, text) in updates {
+        write_json_path(body, path, text);
+    }
+    true
+}
+
+struct ProjectedMessages {
+    messages: Vec<Value>,
+    targets: Vec<Option<Vec<JsonPathSeg>>>,
+}
+
+fn collect_claude_headroom_messages(body: &Value) -> Option<ProjectedMessages> {
+    let raw_messages = body.get("messages").and_then(Value::as_array)?;
+    let mut messages = Vec::new();
+    let mut targets: Vec<Option<Vec<JsonPathSeg>>> = Vec::new();
+
+    let push_content = |role: &str,
+                        val: Option<&Value>,
+                        base_path: Vec<JsonPathSeg>,
+                        extra_tool_call_id: Option<&str>,
+                        preserve_system_anchors: bool,
+                        msgs: &mut Vec<Value>,
+                        tgts: &mut Vec<Option<Vec<JsonPathSeg>>>| {
+        match val {
+            Some(Value::String(s)) => {
+                let mut m = Map::new();
+                m.insert("role".into(), json!(role));
+                m.insert("content".into(), json!(s));
+                if let Some(tid) = extra_tool_call_id {
+                    m.insert("tool_call_id".into(), json!(tid));
+                }
+                msgs.push(Value::Object(m));
+                let protected =
+                    preserve_system_anchors && s.starts_with("x-anthropic-billing-header:");
+                tgts.push(if protected { None } else { Some(base_path) });
+            }
+            Some(Value::Array(blocks)) => {
+                for (bi, block) in blocks.iter().enumerate() {
+                    if block.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            let mut m = Map::new();
+                            m.insert("role".into(), json!(role));
+                            m.insert("content".into(), json!(text));
+                            if let Some(tid) = extra_tool_call_id {
+                                m.insert("tool_call_id".into(), json!(tid));
+                            }
+                            msgs.push(Value::Object(m));
+                            let protected = preserve_system_anchors
+                                && (text.starts_with("x-anthropic-billing-header:")
+                                    || block.get("cache_control").is_some());
+                            if protected {
+                                tgts.push(None);
+                            } else {
+                                let mut p = base_path.clone();
+                                p.push(JsonPathSeg::Index(bi));
+                                p.push(JsonPathSeg::Key("text".into()));
+                                tgts.push(Some(p));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
+
+    push_content(
+        "system",
+        body.get("system"),
+        vec![JsonPathSeg::Key("system".into())],
+        None,
+        true,
+        &mut messages,
+        &mut targets,
+    );
+
+    for (mi, msg) in raw_messages.iter().enumerate() {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+            let tool_uses: Vec<&Value> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                .collect();
+            if role == "assistant" && !tool_uses.is_empty() {
+                let tcs: Vec<Value> = tool_uses
+                    .iter()
+                    .map(|b| {
+                        let args = serde_json::to_string(b.get("input").unwrap_or(&json!({})))
+                            .unwrap_or_else(|_| "{}".into());
+                        json!({
+                            "id": b.get("id").cloned().unwrap_or(Value::Null),
+                            "type": "function",
+                            "function": {
+                                "name": b.get("name").cloned().unwrap_or(Value::Null),
+                                "arguments": args,
+                            }
+                        })
+                    })
+                    .collect();
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": tcs,
+                }));
+                targets.push(None);
+            }
+        }
+
+        push_content(
+            role,
+            msg.get("content"),
+            vec![
+                JsonPathSeg::Key("messages".into()),
+                JsonPathSeg::Index(mi),
+                JsonPathSeg::Key("content".into()),
+            ],
+            None,
+            false,
+            &mut messages,
+            &mut targets,
+        );
+
+        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+            for (bi, block) in blocks.iter().enumerate() {
+                if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    let tid = block.get("tool_use_id").and_then(Value::as_str);
+                    push_content(
+                        "tool",
+                        block.get("content"),
+                        vec![
+                            JsonPathSeg::Key("messages".into()),
+                            JsonPathSeg::Index(mi),
+                            JsonPathSeg::Key("content".into()),
+                            JsonPathSeg::Index(bi),
+                            JsonPathSeg::Key("content".into()),
+                        ],
+                        tid,
+                        false,
+                        &mut messages,
+                        &mut targets,
+                    );
+                }
+            }
+        }
+    }
+
+    if targets.iter().any(Option::is_some) {
+        Some(ProjectedMessages { messages, targets })
+    } else {
+        None
+    }
+}
+
+fn collect_kiro_headroom_messages(body: &Value) -> Option<ProjectedMessages> {
+    let state = body.get("conversationState").and_then(Value::as_object)?;
+    let mut messages = Vec::new();
+    let mut targets: Vec<Option<Vec<JsonPathSeg>>> = Vec::new();
+
+    let visit_turn = |turn: &Value,
+                      base_path: Vec<JsonPathSeg>,
+                      msgs: &mut Vec<Value>,
+                      tgts: &mut Vec<Option<Vec<JsonPathSeg>>>| {
+        if let Some(user) = turn.get("userInputMessage").and_then(Value::as_object) {
+            let mut ubase = base_path.clone();
+            ubase.push(JsonPathSeg::Key("userInputMessage".into()));
+            if let Some(sys) = user.get("systemInstruction").and_then(Value::as_str) {
+                let mut p = ubase.clone();
+                p.push(JsonPathSeg::Key("systemInstruction".into()));
+                msgs.push(json!({ "role": "system", "content": sys }));
+                tgts.push(Some(p));
+            }
+            if let Some(content) = user.get("content").and_then(Value::as_str) {
+                let mut p = ubase.clone();
+                p.push(JsonPathSeg::Key("content".into()));
+                msgs.push(json!({ "role": "user", "content": content }));
+                tgts.push(Some(p));
+            }
+            if let Some(results) = user
+                .get("userInputMessageContext")
+                .and_then(|c| c.get("toolResults"))
+                .and_then(Value::as_array)
+            {
+                for (ri, tr) in results.iter().enumerate() {
+                    let Some(parts) = tr.get("content").and_then(Value::as_array) else {
+                        continue;
+                    };
+                    let tid = tr.get("toolUseId").and_then(Value::as_str);
+                    for (pi, part) in parts.iter().enumerate() {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            let mut p = ubase.clone();
+                            p.push(JsonPathSeg::Key("userInputMessageContext".into()));
+                            p.push(JsonPathSeg::Key("toolResults".into()));
+                            p.push(JsonPathSeg::Index(ri));
+                            p.push(JsonPathSeg::Key("content".into()));
+                            p.push(JsonPathSeg::Index(pi));
+                            p.push(JsonPathSeg::Key("text".into()));
+                            let mut m = Map::new();
+                            m.insert("role".into(), json!("tool"));
+                            m.insert("content".into(), json!(text));
+                            if let Some(id) = tid {
+                                m.insert("tool_call_id".into(), json!(id));
+                            }
+                            msgs.push(Value::Object(m));
+                            tgts.push(Some(p));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(assistant) = turn
+            .get("assistantResponseMessage")
+            .and_then(Value::as_object)
+        {
+            if let Some(content) = assistant.get("content").and_then(Value::as_str) {
+                let mut m = Map::new();
+                m.insert("role".into(), json!("assistant"));
+                m.insert("content".into(), json!(content));
+                if let Some(uses) = assistant.get("toolUses").and_then(Value::as_array) {
+                    let calls: Vec<Value> = uses
+                        .iter()
+                        .filter_map(|tu| {
+                            let id = tu.get("toolUseId").and_then(Value::as_str);
+                            let name = tu.get("name").and_then(Value::as_str).unwrap_or("");
+                            if id.is_none() && name.is_empty() {
+                                return None;
+                            }
+                            let args = serde_json::to_string(tu.get("input").unwrap_or(&json!({})))
+                                .unwrap_or_else(|_| "{}".into());
+                            Some(json!({
+                                "id": id,
+                                "type": "function",
+                                "function": { "name": name, "arguments": args }
+                            }))
+                        })
+                        .collect();
+                    if !calls.is_empty() {
+                        m.insert("tool_calls".into(), Value::Array(calls));
+                    }
+                }
+                let mut p = base_path;
+                p.push(JsonPathSeg::Key("assistantResponseMessage".into()));
+                p.push(JsonPathSeg::Key("content".into()));
+                msgs.push(Value::Object(m));
+                tgts.push(Some(p));
+            }
+        }
+    };
+
+    if let Some(history) = state.get("history").and_then(Value::as_array) {
+        for (hi, item) in history.iter().enumerate() {
+            visit_turn(
+                item,
+                vec![
+                    JsonPathSeg::Key("conversationState".into()),
+                    JsonPathSeg::Key("history".into()),
+                    JsonPathSeg::Index(hi),
+                ],
+                &mut messages,
+                &mut targets,
+            );
+        }
+    }
+    if let Some(curr) = state.get("currentMessage") {
+        visit_turn(
+            curr,
+            vec![
+                JsonPathSeg::Key("conversationState".into()),
+                JsonPathSeg::Key("currentMessage".into()),
+            ],
+            &mut messages,
+            &mut targets,
+        );
+    }
+
+    if messages.is_empty() {
+        None
+    } else {
+        Some(ProjectedMessages { messages, targets })
+    }
+}
+
+fn collect_commandcode_headroom_messages(body: &Value) -> Option<ProjectedMessages> {
+    let params = body.get("params").and_then(Value::as_object)?;
+    let raw_messages = params.get("messages").and_then(Value::as_array)?;
+    let mut messages = Vec::new();
+    let mut targets: Vec<Option<Vec<JsonPathSeg>>> = Vec::new();
+
+    if let Some(sys) = params.get("system").and_then(Value::as_str) {
+        messages.push(json!({ "role": "system", "content": sys }));
+        targets.push(Some(vec![
+            JsonPathSeg::Key("params".into()),
+            JsonPathSeg::Key("system".into()),
+        ]));
+    }
+
+    for (mi, msg) in raw_messages.iter().enumerate() {
+        let Some(parts) = msg.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+        let tool_calls: Vec<&Value> = parts
+            .iter()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("tool-call"))
+            .collect();
+        if role == "assistant" && !tool_calls.is_empty() {
+            let tcs: Vec<Value> = tool_calls
+                .iter()
+                .map(|p| {
+                    let args = serde_json::to_string(p.get("input").unwrap_or(&json!({})))
+                        .unwrap_or_else(|_| "{}".into());
+                    json!({
+                        "id": p.get("toolCallId").cloned().unwrap_or(Value::Null),
+                        "type": "function",
+                        "function": {
+                            "name": p.get("toolName").cloned().unwrap_or(Value::Null),
+                            "arguments": args,
+                        }
+                    })
+                })
+                .collect();
+            messages.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": tcs,
+            }));
+            targets.push(None);
+        }
+        for (pi, part) in parts.iter().enumerate() {
+            let ptype = part.get("type").and_then(Value::as_str);
+            if ptype == Some("text") {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    messages.push(json!({ "role": role, "content": text }));
+                    targets.push(Some(vec![
+                        JsonPathSeg::Key("params".into()),
+                        JsonPathSeg::Key("messages".into()),
+                        JsonPathSeg::Index(mi),
+                        JsonPathSeg::Key("content".into()),
+                        JsonPathSeg::Index(pi),
+                        JsonPathSeg::Key("text".into()),
+                    ]));
+                }
+            } else if ptype == Some("tool-result")
+                && part
+                    .get("output")
+                    .and_then(|o| o.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("text")
+            {
+                if let Some(val) = part
+                    .get("output")
+                    .and_then(|o| o.get("value"))
+                    .and_then(Value::as_str)
+                {
+                    let mut m = Map::new();
+                    m.insert("role".into(), json!("tool"));
+                    m.insert("content".into(), json!(val));
+                    if let Some(id) = part.get("toolCallId") {
+                        m.insert("tool_call_id".into(), id.clone());
+                    }
+                    if let Some(name) = part.get("toolName") {
+                        m.insert("name".into(), name.clone());
+                    }
+                    messages.push(Value::Object(m));
+                    targets.push(Some(vec![
+                        JsonPathSeg::Key("params".into()),
+                        JsonPathSeg::Key("messages".into()),
+                        JsonPathSeg::Index(mi),
+                        JsonPathSeg::Key("content".into()),
+                        JsonPathSeg::Index(pi),
+                        JsonPathSeg::Key("output".into()),
+                        JsonPathSeg::Key("value".into()),
+                    ]));
+                }
+            }
+        }
+    }
+
+    if messages.is_empty() {
+        None
+    } else {
+        Some(ProjectedMessages { messages, targets })
+    }
+}
+
+fn text_from_headroom_message(msg: &Value) -> Option<String> {
+    match msg.get("content") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(arr)) => {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter_map(|p| p.as_str().or_else(|| p.get("text").and_then(Value::as_str)))
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn apply_projected_headroom_messages(
+    body: &mut Value,
+    projection: &ProjectedMessages,
+    compressed: &[Value],
+    diag: &mut HeadroomDiagnostics,
+    label: &str,
+) -> bool {
+    if compressed.len() != projection.messages.len() {
+        diag.set_reason(format!(
+            "proxy response did not match {label} message count"
+        ));
+        return false;
+    }
+    let mut updates: Vec<(&[JsonPathSeg], String)> = Vec::new();
+    for (i, expected) in projection.messages.iter().enumerate() {
+        let Some(actual) = compressed.get(i) else {
+            return false;
+        };
+        if actual.get("role") != expected.get("role")
+            || actual.get("tool_call_id") != expected.get("tool_call_id")
+        {
+            diag.set_reason(format!(
+                "proxy response did not preserve {label} message order"
+            ));
+            return false;
+        }
+        let Some(text) = text_from_headroom_message(actual) else {
+            diag.set_reason(format!("proxy response missing {label} text content"));
+            return false;
+        };
+        if let Some(Some(path)) = projection.targets.get(i) {
+            updates.push((path.as_slice(), text));
+        }
+    }
+    for (path, text) in updates {
+        write_json_path(body, path, text);
+    }
+    true
+}
+
+fn capture_headroom_size_snapshot(body: &Value) -> HeadroomSizeSnapshot {
+    let msgs_owned: Option<Vec<Value>> =
+        if let Some(a) = body.get("messages").and_then(Value::as_array) {
+            Some(a.clone())
+        } else if let Some(a) = body.get("input").and_then(Value::as_array) {
+            Some(a.clone())
+        } else if let Some(a) = body
+            .get("params")
+            .and_then(|p| p.get("messages"))
+            .and_then(Value::as_array)
+        {
+            Some(a.clone())
+        } else if let Some(a) = body
+            .get("request")
+            .and_then(|r| r.get("contents"))
+            .and_then(Value::as_array)
+        {
+            Some(a.clone())
+        } else if let Some(a) = body.get("contents").and_then(Value::as_array) {
+            Some(a.clone())
+        } else {
+            collect_kiro_headroom_messages(body).map(|p| p.messages)
+        };
+
+    let (message_bytes, tool_history_bytes) = if let Some(ref msgs) = msgs_owned {
+        let hist: Vec<&Value> = msgs
+            .iter()
+            .filter(|m| {
+                let role = m.get("role").and_then(Value::as_str);
+                matches!(role, Some("tool" | "function"))
+                    || m.get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                    || m.get("type").and_then(Value::as_str) == Some("function_call_output")
+                    || m.get("parts").and_then(Value::as_array).is_some_and(|ps| {
+                        ps.iter().any(|p| {
+                            p.get("functionResponse").is_some() || p.get("functionCall").is_some()
+                        })
+                    })
+                    || m.get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|cs| {
+                            cs.iter().any(|c| {
+                                matches!(
+                                    c.get("type").and_then(Value::as_str),
+                                    Some("tool_use" | "tool_result" | "tool-call" | "tool-result")
+                                )
+                            })
+                        })
+            })
+            .collect();
+        (
+            json_bytes(&Value::Array(msgs.clone())),
+            serde_json::to_string(&hist).map(|s| s.len()).unwrap_or(0),
+        )
+    } else {
+        (0, 0)
+    };
+
+    let tools_val = body
+        .get("tools")
+        .or_else(|| body.get("params").and_then(|p| p.get("tools")))
+        .or_else(|| body.get("request").and_then(|r| r.get("tools")));
+    let tool_schema_bytes = tools_val.map(json_bytes).unwrap_or(2);
+
+    HeadroomSizeSnapshot {
+        body_bytes: json_bytes(body),
+        message_bytes,
+        tool_schema_bytes,
+        tool_history_bytes,
+    }
+}
+
+fn extract_openai_shaped_tools(body: &Value) -> Option<Value> {
+    let tools = body.get("tools").and_then(Value::as_array)?;
+    if tools.is_empty() {
+        return None;
+    }
+    let all_openai = tools.iter().all(|t| {
+        t.get("type").and_then(Value::as_str) == Some("function")
+            && t.get("function").is_some_and(Value::is_object)
+    });
+    if all_openai {
+        Some(Value::Array(tools.clone()))
+    } else {
+        None
+    }
+}
+
+struct HeadroomCallParams<'a> {
+    url: &'a str,
+    model: &'a str,
+    timeout_ms: u64,
+    compress_user_messages: bool,
+}
+
+async fn call_headroom_compress(
+    http: &HttpClients,
+    params: &HeadroomCallParams<'_>,
+    messages: &[Value],
+    tools: Option<&Value>,
+    diag: &mut HeadroomDiagnostics,
+) -> Option<(Vec<Value>, HeadroomStats)> {
+    let endpoint = build_headroom_compress_endpoint(params.url);
+    diag.endpoint = Some(mask_headroom_endpoint(&endpoint));
+
+    let mut payload = Map::new();
+    payload.insert("messages".into(), Value::Array(messages.to_vec()));
+    payload.insert("model".into(), json!(params.model));
+    if let Some(t) = tools {
+        payload.insert("tools".into(), t.clone());
+    }
+    if params.compress_user_messages {
+        payload.insert("config".into(), json!({ "compress_user_messages": true }));
+    }
+
+    let client = if is_loopback_endpoint(&endpoint) {
+        http.direct().clone()
+    } else {
+        http.client_for(&endpoint, None)
+            .unwrap_or_else(|_| http.direct().clone())
+    };
+    let timeout_ms = params.timeout_ms;
+    let timeout = Duration::from_millis(timeout_ms);
+    let resp = match tokio::time::timeout(
+        timeout,
+        client
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .json(&Value::Object(payload))
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            diag.set_reason(format!("request failed: {e}"));
+            return None;
+        }
+        Err(_) => {
+            diag.set_reason(format!("request timed out after {timeout_ms}ms"));
+            return None;
+        }
+    };
+
+    if !resp.status().is_success() {
+        diag.set_reason(format!("proxy returned HTTP {}", resp.status().as_u16()));
+        return None;
+    }
+
+    let data: Value = match tokio::time::timeout(timeout, resp.json::<Value>()).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            diag.set_reason(format!("proxy returned invalid JSON: {e}"));
+            return None;
+        }
+        Err(_) => {
+            diag.set_reason(format!(
+                "proxy response body timed out after {timeout_ms}ms"
+            ));
+            return None;
+        }
+    };
+
+    let Some(msgs) = data.get("messages").and_then(Value::as_array).cloned() else {
+        diag.set_reason("proxy response missing messages[]");
+        return None;
+    };
+
+    let stats = HeadroomStats {
+        tokens_before: data
+            .get("tokens_before")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        tokens_after: data
+            .get("tokens_after")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        tokens_saved: data
+            .get("tokens_saved")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        messages_count: msgs.len(),
+    };
+    Some((msgs, stats))
+}
+
+/// Compress a translated request body via Headroom `/v1/compress` (`compressWithHeadroom` in `open-sse/rtk/headroom.js`).
+///
+/// Strictly fail-open: returns `None` and leaves `body` untouched on any network, timeout, HTTP, or projection mismatch error.
+pub async fn compress_with_headroom(
+    http: &HttpClients,
+    body: &mut Value,
+    opts: HeadroomOptions<'_>,
+) -> (Option<HeadroomStats>, HeadroomDiagnostics) {
+    let mut diag = HeadroomDiagnostics::default();
+    let timeout_ms = normalize_headroom_timeout(opts.timeout_ms);
+    if !opts.enabled {
+        diag.set_reason("disabled");
+        return (None, diag);
+    }
+    if opts.url.trim().is_empty() {
+        diag.set_reason("missing proxy URL");
+        return (None, diag);
+    }
+    if !body.is_object() {
+        diag.set_reason("missing request body");
+        return (None, diag);
+    }
+
+    diag.before = Some(capture_headroom_size_snapshot(body));
+    let call_params = HeadroomCallParams {
+        url: opts.url,
+        model: opts.model,
+        timeout_ms,
+        compress_user_messages: opts.compress_user_messages,
+    };
+
+    // 1. Native tool-output leaves for unsafe OpenAI Responses & Gemini-family bodies
+    if let Some(projection) = collect_tool_output_text(body, opts.format) {
+        if projection.messages.is_empty() {
+            diag.set_reason("no eligible plain-text tool output");
+            return (None, diag);
+        }
+        let Some((compressed, stats)) =
+            call_headroom_compress(http, &call_params, &projection.messages, None, &mut diag).await
+        else {
+            return (None, diag);
+        };
+        if !apply_tool_output_text(body, &projection, &compressed, &mut diag) {
+            return (None, diag);
+        }
+        diag.after = Some(capture_headroom_size_snapshot(body));
+        return (Some(stats), diag);
+    }
+
+    // 2. Claude: project only text leaves so documents, signed thinking & cache_control survive
+    if opts.format == Format::Claude {
+        let Some(projection) = collect_claude_headroom_messages(body) else {
+            diag.set_reason("Claude request has no eligible text content");
+            return (None, diag);
+        };
+        let Some((compressed, stats)) =
+            call_headroom_compress(http, &call_params, &projection.messages, None, &mut diag).await
+        else {
+            return (None, diag);
+        };
+        if !apply_projected_headroom_messages(body, &projection, &compressed, &mut diag, "Claude") {
+            return (None, diag);
+        }
+        diag.after = Some(capture_headroom_size_snapshot(body));
+        return (Some(stats), diag);
+    }
+
+    // 3. OpenAI Responses (safe message-only input): translate -> compress -> translate back
+    if opts.format == Format::OpenAiResponses {
+        if has_unsafe_responses_input_for_compression(body) {
+            diag.set_reason(
+                "skipped: openai-responses tool/reasoning input is not safe to compress",
+            );
+            return (None, diag);
+        }
+        let mut ctx = RequestCtx::new(None);
+        let Ok(mut oai) =
+            openai_responses_to_openai_request(opts.model, body.clone(), false, &mut ctx)
+        else {
+            diag.set_reason("openai-responses request did not translate to messages[]");
+            return (None, diag);
+        };
+        let Some(oai_msgs) = oai.get("messages").and_then(Value::as_array).cloned() else {
+            diag.set_reason("openai-responses request did not translate to messages[]");
+            return (None, diag);
+        };
+        let oai_tools = extract_openai_shaped_tools(&oai);
+        let Some((compressed, stats)) =
+            call_headroom_compress(http, &call_params, &oai_msgs, oai_tools.as_ref(), &mut diag)
+                .await
+        else {
+            return (None, diag);
+        };
+        if let Some(oai_obj) = oai.as_object_mut() {
+            oai_obj.remove("input");
+            oai_obj.insert("messages".into(), Value::Array(compressed));
+        }
+        let mut back_ctx = RequestCtx::new(None);
+        if let Ok(rebuilt) =
+            openai_to_openai_responses_request(opts.model, oai, false, &mut back_ctx)
+        {
+            if let Some(new_input) = rebuilt.get("input").filter(|v| v.is_array()).cloned() {
+                if let Some(bobj) = body.as_object_mut() {
+                    bobj.insert("input".into(), new_input);
+                }
+            }
+        }
+        diag.after = Some(capture_headroom_size_snapshot(body));
+        return (Some(stats), diag);
+    }
+
+    // 4. Kiro: project conversationState text leaves
+    if opts.format == Format::Kiro {
+        let Some(projection) = collect_kiro_headroom_messages(body) else {
+            diag.set_reason("Kiro request did not project to messages[]");
+            return (None, diag);
+        };
+        let Some((compressed, stats)) =
+            call_headroom_compress(http, &call_params, &projection.messages, None, &mut diag).await
+        else {
+            return (None, diag);
+        };
+        if !apply_projected_headroom_messages(body, &projection, &compressed, &mut diag, "Kiro") {
+            return (None, diag);
+        }
+        diag.after = Some(capture_headroom_size_snapshot(body));
+        return (Some(stats), diag);
+    }
+
+    // 5. CommandCode: project params.system + params.messages text leaves
+    if opts.format == Format::CommandCode {
+        let Some(projection) = collect_commandcode_headroom_messages(body) else {
+            diag.set_reason("CommandCode request did not project to messages[]");
+            return (None, diag);
+        };
+        let Some((compressed, stats)) =
+            call_headroom_compress(http, &call_params, &projection.messages, None, &mut diag).await
+        else {
+            return (None, diag);
+        };
+        if !apply_projected_headroom_messages(
+            body,
+            &projection,
+            &compressed,
+            &mut diag,
+            "CommandCode",
+        ) {
+            return (None, diag);
+        }
+        diag.after = Some(capture_headroom_size_snapshot(body));
+        return (Some(stats), diag);
+    }
+
+    // 6. OpenAI shape: messages[] / input[] sent directly to /v1/compress
+    let key = if body.get("messages").is_some_and(Value::is_array) {
+        "messages"
+    } else if body.get("input").is_some_and(Value::is_array) {
+        "input"
+    } else {
+        diag.set_reason(format!("unsupported {} request shape", opts.format));
+        return (None, diag);
+    };
+    let Some(orig_msgs) = body.get(key).and_then(Value::as_array).cloned() else {
+        return (None, diag);
+    };
+    let oai_tools = extract_openai_shaped_tools(body);
+    let Some((compressed, stats)) = call_headroom_compress(
+        http,
+        &call_params,
+        &orig_msgs,
+        oai_tools.as_ref(),
+        &mut diag,
+    )
+    .await
+    else {
+        return (None, diag);
+    };
+    if !orig_msgs.is_empty() && compressed.is_empty() {
+        diag.set_reason("proxy returned empty messages[] for non-empty input");
+        return (None, diag);
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(key.to_string(), Value::Array(compressed));
+    }
+    diag.after = Some(capture_headroom_size_snapshot(body));
+    (Some(stats), diag)
+}
+
+/// Format Headroom token-savings log summary (`formatHeadroomLog`).
+pub fn format_headroom_log(stats: &HeadroomStats) -> String {
+    let pct = if stats.tokens_before > 0 {
+        format!(
+            "{:.1}",
+            (stats.tokens_saved as f64 / stats.tokens_before as f64) * 100.0
+        )
+    } else {
+        "0".to_string()
+    };
+    let after_str = if stats.tokens_after > 0 {
+        format!(" after={}", stats.tokens_after)
+    } else {
+        String::new()
+    };
+    format!(
+        "reported token delta={} before={}{after_str} ({pct}%)",
+        stats.tokens_saved, stats.tokens_before
+    )
+}
+
+/// Format Headroom byte-delta summary (`formatHeadroomSizeLog`).
+pub fn format_headroom_size_log(diag: &HeadroomDiagnostics) -> String {
+    let (Some(before), Some(after)) = (&diag.before, &diag.after) else {
+        return String::new();
+    };
+    let effective = if before.body_bytes > 0 {
+        format!(
+            "{:.1}",
+            ((before.body_bytes as f64 - after.body_bytes as f64) / before.body_bytes as f64)
+                * 100.0
+        )
+    } else {
+        "0.0".to_string()
+    };
+    format!(
+        "body={}B→{}B messages={}B→{}B tools={}B→{}B toolHistory={}B→{}B effective={effective}%",
+        before.body_bytes,
+        after.body_bytes,
+        before.message_bytes,
+        after.message_bytes,
+        before.tool_schema_bytes,
+        after.tool_schema_bytes,
+        before.tool_history_bytes,
+        after.tool_history_bytes,
+    )
+}
+
+/// Detect phantom savings when proxy reports positive `tokens_saved` but body/messages shrank < 5%.
+pub fn is_headroom_phantom_savings(
+    stats: &HeadroomStats,
+    diag: &HeadroomDiagnostics,
+    min_shrink_ratio: f64,
+) -> bool {
+    if stats.tokens_saved <= 0 {
+        return false;
+    }
+    let (Some(before), Some(after)) = (&diag.before, &diag.after) else {
+        return false;
+    };
+    let check = |b: usize, a: usize| -> bool {
+        b > 0 && a > 0 && (a as f64) >= (b as f64) * (1.0 - min_shrink_ratio)
+    };
+    check(before.body_bytes, after.body_bytes) && check(before.message_bytes, after.message_bytes)
+}
+
+/// Context for running post-translation token savers & prompt modifiers in `chat_core.rs`
+/// in the exact reference order (`chatCore.js:287-336`):
+/// `RTK → Headroom → REA Allow → Caveman → Ponytail → CustomPrompt (+Pairs)` with Codex `prompt_cache_key` preservation.
+pub struct PostTranslationModifierOpts<'a> {
+    pub provider: &'a str,
+    pub final_format: Format,
+    pub settings: &'a Settings,
+    pub token_saver_off: bool,
+    pub pre_translate_rtk_ran: bool,
+    pub has_continuation: bool,
+    pub session_seed: &'a str,
+    pub connection_id: Option<&'a str>,
+}
+
+fn apply_prompt_modifiers_after_compression(
+    translated_body: &mut Value,
+    opts: &PostTranslationModifierOpts<'_>,
+) {
+    let token_saver_enabled = !opts.token_saver_off;
+
+    // 3. REA Allow (format-aware, independent of token-saver opt-out)
+    if opts.settings.bool_key("reaAllowEnabled") {
+        apply_rea_allow_for_format(translated_body, opts.final_format);
+    }
+
+    // 4. Caveman
+    if token_saver_enabled && opts.settings.bool_key("cavemanEnabled") {
+        let level = opts.settings.str_key("cavemanLevel").unwrap_or("full");
+        apply_caveman_prompt_for_format(translated_body, opts.final_format, level);
+    }
+
+    // 5. Ponytail
+    if token_saver_enabled && opts.settings.bool_key("ponytailEnabled") {
+        let level = opts.settings.str_key("ponytailLevel").unwrap_or("full");
+        apply_ponytail_prompt_for_format(translated_body, opts.final_format, level);
+    }
+
+    // 6. CustomPrompt (+Pairs) — independent of token-saver opt-out, preserves Codex prompt_cache_key
+    if let Some((system_text, pairs)) = resolve_custom_prompt(opts.settings) {
+        let original_input = if opts.provider == "codex" && !pairs.is_empty() {
+            translated_body.get("input").cloned()
+        } else {
+            None
+        };
+        if inject_custom_prompt(
+            translated_body,
+            opts.final_format,
+            &system_text,
+            &pairs,
+            opts.has_continuation,
+        ) && opts.provider == "codex"
+            && !opts.has_continuation
+            && !pairs.is_empty()
+            && translated_body.get("input") != original_input.as_ref()
+            && translated_body
+                .get("prompt_cache_key")
+                .is_none_or(|v| v.is_null() || v.as_str() == Some(""))
+            && !opts.session_seed.is_empty()
+            && Some(opts.session_seed) != opts.connection_id
+        {
+            if let Some(obj) = translated_body.as_object_mut() {
+                obj.insert("prompt_cache_key".into(), json!(opts.session_seed));
+            }
+        }
+    }
+}
+
+/// Run all synchronous post-translation modifiers on `translated_body` (without external Headroom HTTP call).
+pub fn apply_post_translation_modifiers(
+    translated_body: &mut Value,
+    opts: PostTranslationModifierOpts<'_>,
+) {
+    let token_saver_enabled = !opts.token_saver_off;
+    if !opts.pre_translate_rtk_ran && token_saver_enabled && opts.settings.bool_key("rtkEnabled") {
+        apply_rtk_compression(translated_body);
+    }
+    apply_prompt_modifiers_after_compression(translated_body, &opts);
+}
+
+/// Full async post-translation modifier pipeline matching `chatCore.js:287-336`:
+/// `RTK → Headroom (/v1/compress, fail-open) → REA Allow → Caveman → Ponytail → CustomPrompt (+Pairs)`.
+pub async fn apply_post_translation_modifiers_with_headroom(
+    http: &HttpClients,
+    translated_body: &mut Value,
+    opts: PostTranslationModifierOpts<'_>,
+    upstream_model: &str,
+) -> Option<HeadroomStats> {
+    let token_saver_enabled = !opts.token_saver_off;
+
+    // 1. RTK (skipped when already run pre-translate for Cursor)
+    if !opts.pre_translate_rtk_ran && token_saver_enabled && opts.settings.bool_key("rtkEnabled") {
+        apply_rtk_compression(translated_body);
+    }
+
+    // 2. Headroom `/v1/compress` (fail-open external proxy compression)
+    let headroom_enabled = token_saver_enabled && opts.settings.bool_key("headroomEnabled");
+    let headroom_stats = if headroom_enabled {
+        let env_url = std::env::var("HEADROOM_URL").ok();
+        let url = opts
+            .settings
+            .str_key("headroomUrl")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| env_url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or(DEFAULT_HEADROOM_URL);
+        let compress_user_messages = opts.settings.bool_key("headroomCompressUserMessages");
+        let timeout_ms = opts
+            .settings
+            .get("headroomTimeoutMs")
+            .and_then(Value::as_u64);
+
+        let (stats, diag) = compress_with_headroom(
+            http,
+            translated_body,
+            HeadroomOptions {
+                enabled: true,
+                url,
+                model: upstream_model,
+                format: opts.final_format,
+                compress_user_messages,
+                timeout_ms,
+            },
+        )
+        .await;
+        record_headroom_metrics(stats.as_ref(), &diag);
+
+        if let Some(ref st) = stats {
+            let summary = format_headroom_log(st);
+            let size_line = format_headroom_size_log(&diag);
+            tracing::info!(
+                provider = opts.provider,
+                model = upstream_model,
+                tokens_before = st.tokens_before,
+                tokens_after = st.tokens_after,
+                tokens_saved = st.tokens_saved,
+                "HEADROOM {summary}{}",
+                if size_line.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | {size_line}")
+                }
+            );
+            if is_headroom_phantom_savings(st, &diag, 0.05) {
+                tracing::warn!(
+                    provider = opts.provider,
+                    model = upstream_model,
+                    "HEADROOM reported token delta, but messages and outbound JSON shrank <5% | {size_line}"
+                );
+            }
+        } else {
+            let reason = diag.reason.as_deref().unwrap_or("compression unavailable");
+            let ep = diag
+                .endpoint
+                .as_deref()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default();
+            tracing::warn!(
+                provider = opts.provider,
+                model = upstream_model,
+                "HEADROOM skipped: {reason}{ep}"
+            );
+        }
+        stats
+    } else {
+        None
+    };
+
+    // 3-6. REA Allow, Caveman, Ponytail, CustomPrompt (+Pairs)
+    apply_prompt_modifiers_after_compression(translated_body, &opts);
+    headroom_stats
 }
 
 /// Apply all enabled token savers & prompt modifiers according to `settings` and `headers`.
 pub fn apply_request_modifiers(body: &mut Value, settings: &Settings, headers: &HeaderMap) {
-    if settings.bool_key("reaAllowEnabled") {
-        apply_rea_allow(body);
-    }
-    apply_custom_prompt_pairs(body, settings);
-
-    if is_token_saver_opted_out(headers) {
-        return;
-    }
-    if settings.bool_key("rtkEnabled") {
-        apply_rtk_compression(body);
-    }
-    if settings.bool_key("cavemanEnabled") {
-        let level = settings.str_key("cavemanLevel").unwrap_or("full");
-        apply_caveman_prompt(body, level);
-    }
-    if settings.bool_key("ponytailEnabled") {
-        let level = settings.str_key("ponytailLevel").unwrap_or("full");
-        apply_ponytail_prompt(body, level);
-    }
+    let fmt = if is_commandcode_body(body) {
+        Format::CommandCode
+    } else {
+        detect_format(body)
+    };
+    let has_continuation = body
+        .get("previous_response_id")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+        || body
+            .get("conversation")
+            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()));
+    apply_post_translation_modifiers(
+        body,
+        PostTranslationModifierOpts {
+            provider: "",
+            final_format: fmt,
+            settings,
+            token_saver_off: is_token_saver_opted_out(headers),
+            pre_translate_rtk_ran: false,
+            has_continuation,
+            session_seed: "",
+            connection_id: None,
+        },
+    );
 }
 
 #[cfg(test)]
@@ -2211,5 +4111,369 @@ mod tests {
         assert_eq!(msgs[1]["content"], json!("example q"));
         assert_eq!(msgs[2]["content"], json!("example a"));
         assert_eq!(msgs[3]["content"], json!("real question"));
+    }
+
+    #[test]
+    fn custom_prompt_disabled_never_injects_preset_or_pairs() {
+        let mut s = Map::new();
+        s.insert("customPromptEnabled".into(), json!(false));
+        s.insert("customPrompt".into(), json!("Legacy prompt"));
+        s.insert(
+            "customPromptConfig".into(),
+            json!({
+                "active": "MyPreset",
+                "presets": [{
+                    "name": "MyPreset",
+                    "system": "Preset prompt",
+                    "pairs": [{ "user": "u", "assistant": "a" }]
+                }]
+            }),
+        );
+        let settings = Settings(s);
+        assert!(resolve_custom_prompt(&settings).is_none());
+
+        let mut body = json!({ "messages": [{ "role": "user", "content": "hi" }] });
+        apply_post_translation_modifiers(
+            &mut body,
+            PostTranslationModifierOpts {
+                provider: "openai",
+                final_format: Format::OpenAi,
+                settings: &settings,
+                token_saver_off: false,
+                pre_translate_rtk_ran: false,
+                has_continuation: false,
+                session_seed: "sess-1",
+                connection_id: Some("conn-1"),
+            },
+        );
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn custom_prompt_matches_preset_by_name_and_preserves_claude_identity() {
+        let mut s = Map::new();
+        s.insert("customPromptEnabled".into(), json!(true));
+        s.insert(
+            "customPromptConfig".into(),
+            json!({
+                "active": "Strict",
+                "presets": [{
+                    "id": "different-id",
+                    "name": "Strict",
+                    "system": "Answer strictly in JSON."
+                }]
+            }),
+        );
+        let settings = Settings(s);
+        let (sys, _) = resolve_custom_prompt(&settings).unwrap();
+        assert_eq!(sys, "Answer strictly in JSON.");
+
+        let mut body = json!({
+            "model": "claude-sonnet-4-5",
+            "system": [
+                { "type": "text", "text": CLAUDE_SYSTEM_PROMPT, "cache_control": { "type": "ephemeral" } }
+            ],
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        apply_post_translation_modifiers(
+            &mut body,
+            PostTranslationModifierOpts {
+                provider: "claude",
+                final_format: Format::Claude,
+                settings: &settings,
+                token_saver_off: false,
+                pre_translate_rtk_ran: false,
+                has_continuation: false,
+                session_seed: "sess-1",
+                connection_id: Some("conn-1"),
+            },
+        );
+        let blocks = body["system"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["text"], json!(CLAUDE_SYSTEM_PROMPT));
+        assert_eq!(blocks[1]["text"], json!("Answer strictly in JSON."));
+    }
+
+    #[test]
+    fn commandcode_and_kiro_custom_prompt_and_codex_cache_key() {
+        let mut s = Map::new();
+        s.insert("customPromptEnabled".into(), json!(true));
+        s.insert(
+            "customPromptConfig".into(),
+            json!({
+                "active": "Dev",
+                "presets": [{
+                    "name": "Dev",
+                    "system": "Preset System",
+                    "pairs": [{ "user": "ex-u", "assistant": "ex-a" }]
+                }]
+            }),
+        );
+        let settings = Settings(s);
+
+        // CommandCode: injects into params.system and params.messages
+        let mut cc_body = json!({
+            "threadId": "t1",
+            "params": {
+                "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hello" }] }]
+            }
+        });
+        apply_post_translation_modifiers(
+            &mut cc_body,
+            PostTranslationModifierOpts {
+                provider: "commandcode",
+                final_format: Format::CommandCode,
+                settings: &settings,
+                token_saver_off: false,
+                pre_translate_rtk_ran: false,
+                has_continuation: false,
+                session_seed: "sess-cc",
+                connection_id: Some("conn-1"),
+            },
+        );
+        assert_eq!(cc_body["params"]["system"], json!("Preset System"));
+        let cc_msgs = cc_body["params"]["messages"].as_array().unwrap();
+        assert_eq!(cc_msgs.len(), 3);
+        assert_eq!(cc_msgs[0]["content"][0]["text"], json!("ex-u"));
+        assert_eq!(cc_msgs[1]["content"][0]["text"], json!("ex-a"));
+
+        // Kiro: reads active preset `system` (NOT only legacy `customPrompt`)
+        let mut kiro_body = json!({
+            "conversationState": {
+                "history": [],
+                "currentMessage": {
+                    "userInputMessage": { "content": "real prompt", "modelId": "claude-sonnet-4" }
+                }
+            }
+        });
+        apply_custom_prompt_pairs(&mut kiro_body, &settings);
+        let hist = kiro_body["conversationState"]["history"]
+            .as_array()
+            .unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(
+            hist[0]["userInputMessage"]["content"],
+            json!("Preset System\n\nex-u")
+        );
+
+        // Codex: preserves `prompt_cache_key` when pairs mutate `input`
+        let mut codex_body = json!({
+            "instructions": "base",
+            "input": [
+                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "real" }] }
+            ]
+        });
+        apply_post_translation_modifiers(
+            &mut codex_body,
+            PostTranslationModifierOpts {
+                provider: "codex",
+                final_format: Format::OpenAiResponses,
+                settings: &settings,
+                token_saver_off: false,
+                pre_translate_rtk_ran: false,
+                has_continuation: false,
+                session_seed: "sess-codex-123",
+                connection_id: Some("conn-1"),
+            },
+        );
+        assert_eq!(codex_body["prompt_cache_key"], json!("sess-codex-123"));
+        assert_eq!(codex_body["input"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn headroom_compress_roundtrips_openai_claude_gemini_and_fails_open() {
+        use axum::{routing::post, Json, Router};
+
+        let app = Router::new().route(
+            "/v1/compress",
+            post(|Json(req): Json<Value>| async move {
+                let mut out_msgs = Vec::new();
+                if let Some(msgs) = req.get("messages").and_then(Value::as_array) {
+                    for m in msgs {
+                        let mut cloned = m.clone();
+                        if m.get("role").and_then(Value::as_str) == Some("tool") {
+                            if let Some(obj) = cloned.as_object_mut() {
+                                obj.insert("content".into(), json!("compressed-tool"));
+                            }
+                        }
+                        out_msgs.push(cloned);
+                    }
+                }
+                Json(json!({
+                    "messages": out_msgs,
+                    "tokens_before": 500,
+                    "tokens_after": 120,
+                    "tokens_saved": 380
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = crate::config::RuntimeConfig::for_test(std::env::temp_dir());
+        let http = HttpClients::from_config(&cfg).unwrap();
+        let base_url = format!("http://{addr}");
+
+        // 1. OpenAI format round-trip
+        let mut oai_body = json!({
+            "model": "gpt-4o",
+            "messages": [
+                { "role": "system", "content": "You are helpful." },
+                { "role": "user", "content": "Run logs" },
+                { "role": "tool", "tool_call_id": "tc1", "content": "verbose output ".repeat(40) }
+            ],
+            "tools": [{ "type": "function", "function": { "name": "run", "parameters": {} } }]
+        });
+        let (stats, diag) = compress_with_headroom(
+            &http,
+            &mut oai_body,
+            HeadroomOptions {
+                enabled: true,
+                url: &base_url,
+                model: "gpt-4o",
+                format: Format::OpenAi,
+                compress_user_messages: true,
+                timeout_ms: Some(2000),
+            },
+        )
+        .await;
+        let stats = stats.unwrap();
+        assert_eq!(stats.tokens_saved, 380);
+        assert_eq!(
+            oai_body["messages"][0]["content"],
+            json!("You are helpful.")
+        );
+        assert_eq!(oai_body["messages"][2]["content"], json!("compressed-tool"));
+        assert!(diag.after.as_ref().unwrap().body_bytes < diag.before.as_ref().unwrap().body_bytes);
+
+        // 2. Claude format: preserves cache_control anchor, signed thinking, billing header, and compresses tool_result text
+        let mut claude_body = json!({
+            "model": "claude-sonnet-4",
+            "system": [
+                { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337.abc; cc_entrypoint=cli; cch=00000;" },
+                { "type": "text", "text": CLAUDE_SYSTEM_PROMPT, "cache_control": { "type": "ephemeral", "ttl": "1h" } }
+            ],
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "deep thought", "signature": "sig-keep-me" },
+                        { "type": "tool_use", "id": "tu1", "name": "bash", "input": { "cmd": "ls" } }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu1",
+                            "content": [{ "type": "text", "text": "very long plain text output ".repeat(30) }],
+                            "cache_control": { "type": "ephemeral" }
+                        }
+                    ]
+                }
+            ]
+        });
+        let (c_stats, _) = compress_with_headroom(
+            &http,
+            &mut claude_body,
+            HeadroomOptions {
+                enabled: true,
+                url: &base_url,
+                model: "claude-sonnet-4",
+                format: Format::Claude,
+                compress_user_messages: false,
+                timeout_ms: Some(2000),
+            },
+        )
+        .await;
+        assert!(c_stats.is_some());
+        assert_eq!(
+            claude_body["system"][1]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" })
+        );
+        assert_eq!(
+            claude_body["messages"][0]["content"][0]["signature"],
+            json!("sig-keep-me")
+        );
+        assert_eq!(
+            claude_body["messages"][1]["content"][0]["content"][0]["text"],
+            json!("compressed-tool")
+        );
+        assert_eq!(
+            claude_body["messages"][1]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+
+        // 3. Gemini / Antigravity: compresses plain-text functionResponse leaf while leaving JSON & inlineData untouched
+        let mut ag_body = json!({
+            "request": {
+                "contents": [
+                    { "role": "user", "parts": [{ "inlineData": { "mimeType": "image/png", "data": "iVBORw==" } }] },
+                    {
+                        "role": "user",
+                        "parts": [
+                            { "functionResponse": { "name": "sh", "response": { "result": "plain stdout lines ".repeat(30) } } },
+                            { "functionResponse": { "name": "api", "response": { "result": "{\"structured\":true}" } } }
+                        ]
+                    }
+                ]
+            }
+        });
+        let (ag_stats, _) = compress_with_headroom(
+            &http,
+            &mut ag_body,
+            HeadroomOptions {
+                enabled: true,
+                url: &base_url,
+                model: "gemini-2.5-pro",
+                format: Format::Antigravity,
+                compress_user_messages: false,
+                timeout_ms: Some(2000),
+            },
+        )
+        .await;
+        assert!(ag_stats.is_some());
+        assert_eq!(
+            ag_body["request"]["contents"][0]["parts"][0]["inlineData"]["data"],
+            json!("iVBORw==")
+        );
+        assert_eq!(
+            ag_body["request"]["contents"][1]["parts"][0]["functionResponse"]["response"]["result"],
+            json!("compressed-tool")
+        );
+        assert_eq!(
+            ag_body["request"]["contents"][1]["parts"][1]["functionResponse"]["response"]["result"],
+            json!("{\"structured\":true}")
+        );
+
+        // 4. Fail-open when Headroom proxy is unreachable: body untouched, returns None
+        let original = json!({
+            "model": "gpt-4o",
+            "messages": [{ "role": "user", "content": "do not corrupt me" }]
+        });
+        let mut untouched = original.clone();
+        let (fail_stats, fail_diag) = compress_with_headroom(
+            &http,
+            &mut untouched,
+            HeadroomOptions {
+                enabled: true,
+                url: "http://127.0.0.1:1",
+                model: "gpt-4o",
+                format: Format::OpenAi,
+                compress_user_messages: false,
+                timeout_ms: Some(500),
+            },
+        )
+        .await;
+        assert!(fail_stats.is_none());
+        assert!(fail_diag.reason.is_some());
+        assert_eq!(untouched, original);
+
+        server.abort();
     }
 }

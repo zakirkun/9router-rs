@@ -184,6 +184,32 @@ impl<'a> DefaultExecutor<'a> {
                 return Ok(oc_url);
             }
         }
+        // Xiaomi TokenPlan regional routing MUST run before runtime_transport["baseUrl"] (`xiaomi-tokenplan.js`).
+        if self.provider == "xiaomi-tokenplan" {
+            if let Some(xmtp_url) = crate::executor::providers::resolve_xiaomi_tokenplan_url(
+                credentials,
+                &self.transport,
+            ) {
+                return Ok(xmtp_url);
+            }
+        }
+        // Moonshot Platform API key routing MUST run before runtime_transport["baseUrl"] and inspect
+        // `runtime_transport.format` first (`kimi.js` L10-19).
+        if self.provider == "kimi"
+            && crate::executor::providers::is_kimi_platform_api_key(credentials)
+        {
+            let rt_fmt = credentials
+                .runtime_transport
+                .as_ref()
+                .and_then(|rt| rt.get("format"))
+                .and_then(Value::as_str);
+            let effective_fmt = rt_fmt.unwrap_or_else(|| self.transport.wire_format().as_str());
+            return Ok(match effective_fmt {
+                "claude" => "https://api.moonshot.ai/anthropic/v1/messages".to_string(),
+                "openai-responses" => "https://api.moonshot.ai/v1/responses".to_string(),
+                _ => "https://api.moonshot.ai/v1/chat/completions".to_string(),
+            });
+        }
         // Multi-endpoint runtime transport
         if let Some(rt) = credentials.runtime_transport.as_ref() {
             if let Some(base) = rt
@@ -193,14 +219,6 @@ impl<'a> DefaultExecutor<'a> {
             {
                 let suffix = rt.get("urlSuffix").and_then(Value::as_str).unwrap_or("");
                 return Ok(format!("{base}{suffix}"));
-            }
-        }
-        if self.provider == "xiaomi-tokenplan" {
-            if let Some(xmtp_url) = crate::executor::providers::resolve_xiaomi_tokenplan_url(
-                credentials,
-                &self.transport,
-            ) {
-                return Ok(xmtp_url);
             }
         }
         if self.provider == "google-ai-plan" {
@@ -398,15 +416,6 @@ impl<'a> DefaultExecutor<'a> {
             };
             return Ok(format!("{base}:{action}"));
         }
-        if self.provider == "kimi"
-            && crate::executor::providers::is_kimi_platform_api_key(credentials)
-        {
-            return Ok(if self.transport.wire_format() == Format::Claude {
-                "https://api.moonshot.ai/anthropic/v1/messages".to_string()
-            } else {
-                "https://api.moonshot.ai/v1/chat/completions".to_string()
-            });
-        }
         if self.provider == "codex" && credentials.raw_headers.contains_key("x-9router-compact") {
             let base_urls = self.get_base_urls();
             let base = base_urls
@@ -462,8 +471,21 @@ impl<'a> DefaultExecutor<'a> {
         credentials: &Credentials,
         url: &str,
     ) -> Value {
+        self.transform_request_inner(model, body, stream, credentials, url)
+            .0
+    }
+
+    fn transform_request_inner(
+        &self,
+        model: &str,
+        body: Value,
+        stream: bool,
+        credentials: &Credentials,
+        url: &str,
+    ) -> (Value, Option<crate::executor::providers::GrokCliMeta>) {
         let mut transformed = apply_nous_attribution(self.provider, url, credentials, body);
         transformed = apply_json_schema_fallback(self.provider, transformed);
+        let mut grok_meta: Option<crate::executor::providers::GrokCliMeta> = None;
 
         if let Some(obj) = transformed.as_object_mut() {
             if !stream
@@ -540,11 +562,11 @@ impl<'a> DefaultExecutor<'a> {
             }
         }
         if self.provider == "grok-cli" {
-            let _ = crate::executor::providers::transform_grok_cli_request(
+            grok_meta = Some(crate::executor::providers::transform_grok_cli_request(
                 model,
                 &mut transformed,
                 credentials,
-            );
+            ));
         }
         if self.provider == "codebuddy-cn" {
             crate::executor::providers::transform_codebuddy_request(&mut transformed);
@@ -568,7 +590,7 @@ impl<'a> DefaultExecutor<'a> {
             transformed = crate::executor::providers::transform_google_ai_plan_body(
                 model,
                 &transformed,
-                stream,
+                true,
             );
         }
         if self.provider == "commandcode" {
@@ -584,12 +606,13 @@ impl<'a> DefaultExecutor<'a> {
         if self.provider == "kimchi" {
             crate::executor::providers::transform_kimchi_request(model, &mut transformed);
         }
-        finalize_claude_request(
+        let finalized = finalize_claude_request(
             transformed,
             self.provider,
             self.transport.wire_format(),
             credentials,
-        )
+        );
+        (finalized, grok_meta)
     }
 
     /// `buildHeaders(credentials, stream, url, model, body)` + user `providerOverrides.headers`.
@@ -625,6 +648,30 @@ impl<'a> DefaultExecutor<'a> {
         body: &Value,
         url: &str,
         provider_overrides: Option<&Map<String, Value>>,
+    ) -> IndexMap<String, String> {
+        self.build_headers_for_url_inner(
+            credentials,
+            stream,
+            model,
+            body,
+            url,
+            provider_overrides,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // internal helper sharing header construction between execute() and standalone callers
+    fn build_headers_for_url_inner(
+        &self,
+        credentials: &Credentials,
+        stream: bool,
+        model: &str,
+        body: &Value,
+        url: &str,
+        provider_overrides: Option<&Map<String, Value>>,
+        grok_meta: Option<&crate::executor::providers::GrokCliMeta>,
+        skip_opencode_apply: bool,
     ) -> IndexMap<String, String> {
         let mut headers = IndexMap::new();
         headers.insert("Content-Type".to_string(), "application/json".to_string());
@@ -850,13 +897,16 @@ impl<'a> DefaultExecutor<'a> {
                 is_lite,
             );
         } else if self.provider == "grok-cli" {
-            let mut body_copy = body.clone();
-            let meta = crate::executor::providers::transform_grok_cli_request(
-                model,
-                &mut body_copy,
-                credentials,
-            );
-            crate::executor::providers::apply_grok_cli_headers(&mut headers, credentials, &meta);
+            if let Some(meta) = grok_meta {
+                crate::executor::providers::apply_grok_cli_headers(&mut headers, credentials, meta);
+            } else {
+                let meta = crate::executor::providers::peek_grok_cli_meta(model, body, credentials);
+                crate::executor::providers::apply_grok_cli_headers(
+                    &mut headers,
+                    credentials,
+                    &meta,
+                );
+            }
         } else if self.provider == "iflow" {
             // iFlow only sends Authorization when apiKey is configured (`iflow.js` L67-69)
             if credentials.api_key_str().is_none() {
@@ -868,15 +918,17 @@ impl<'a> DefaultExecutor<'a> {
         } else if self.provider == "kiro" {
             crate::executor::providers::apply_kiro_headers(&mut headers, url, credentials);
         } else if matches!(self.provider, "opencode" | "opencode-go" | "opencode-zen") {
-            let mut dummy = body.clone();
-            let _ = crate::executor::providers::apply_opencode_request_full(
-                self.provider,
-                model,
-                url,
-                &mut headers,
-                &mut dummy,
-                credentials,
-            );
+            if !skip_opencode_apply {
+                let mut dummy = body.clone();
+                let _ = crate::executor::providers::apply_opencode_request_full(
+                    self.provider,
+                    model,
+                    url,
+                    &mut headers,
+                    &mut dummy,
+                    credentials,
+                );
+            }
         } else if self.provider == "trae" {
             if let Some(tok) = credentials.access_token_str() {
                 headers.insert("Authorization".into(), format!("Cloud-IDE-JWT {tok}"));
@@ -899,10 +951,15 @@ impl<'a> DefaultExecutor<'a> {
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".into(),
             );
         } else if self.provider == "google-ai-plan" {
-            // Billing fence: only OAuth bearer, never API key or DPoP proof
+            // Billing fence: plan OAuth bearer only, never API key, user project, or DPoP proof (`google-ai-plan.js` L594-603).
             remove_header_ci(&mut headers, "x-goog-api-key");
             remove_header_ci(&mut headers, "x-goog-user-project");
             remove_header_ci(&mut headers, "dpop");
+            remove_header_ci(&mut headers, "authorization");
+            if let Some(tok) = credentials.access_token_str() {
+                headers.insert("Authorization".into(), format!("Bearer {tok}"));
+            }
+            headers.insert("Accept".into(), "text/event-stream".into());
         } else if self.provider == "cursor" {
             let mid = credentials
                 .psd_str("machineId")
@@ -1017,6 +1074,23 @@ impl<'a> DefaultExecutor<'a> {
         cfg: &RuntimeConfig,
         req: ExecuteRequest<'_>,
     ) -> Result<ExecuteResponse, ExecutorError> {
+        if crate::executor::qoder_zed::handles_provider(self.provider) {
+            return crate::executor::qoder_zed::execute_provider(self.provider, clients, cfg, &req)
+                .await;
+        }
+        if crate::executor::web_http::handles_provider(self.provider) {
+            return crate::executor::web_http::execute_provider(self.provider, clients, cfg, &req)
+                .await;
+        }
+        if crate::executor::rpc_providers::handles_provider(self.provider) {
+            return crate::executor::rpc_providers::execute_provider(
+                self.provider,
+                clients,
+                cfg,
+                &req,
+            )
+            .await;
+        }
         let ExecuteRequest {
             model,
             body,
@@ -1077,119 +1151,164 @@ impl<'a> DefaultExecutor<'a> {
             }
         }
 
-        // Pre-flight credential minting / bootstrap for Vertex SA/ADC and MiMo Free
+        // Pre-flight credential minting / bootstrap for Vertex SA/ADC/partner-probe and MiMo Free
         let mut owned_creds: Option<Credentials> = None;
         if self.provider == "vertex" || self.provider == "vertex-partner" {
-            if let Some(sa) =
-                crate::executor::providers::parse_vertex_sa_json(credentials.api_key_str())
-            {
-                if let Some(refreshed) =
+            let sa = crate::executor::providers::parse_vertex_sa_json(credentials.api_key_str());
+            let adc = crate::executor::providers::parse_vertex_adc_json(credentials.api_key_str());
+            if let Some(sa) = sa {
+                let Some(refreshed) =
                     crate::executor::providers::mint_vertex_sa_token(clients, &sa).await
-                {
-                    let mut c = credentials.clone();
-                    c.access_token = refreshed.access_token;
-                    if c.project_id.is_none() {
-                        c.project_id = Some(sa.project_id);
-                    }
-                    owned_creds = Some(c);
+                else {
+                    return Err(ExecutorError::UpstreamStatus {
+                        status: 401,
+                        message: "Vertex: failed to mint access token from Service Account JSON"
+                            .into(),
+                    });
+                };
+                if refreshed.access_token.is_none() {
+                    return Err(ExecutorError::UpstreamStatus {
+                        status: 401,
+                        message: "Vertex: failed to mint access token from Service Account JSON"
+                            .into(),
+                    });
                 }
-            } else if let Some(adc) =
-                crate::executor::providers::parse_vertex_adc_json(credentials.api_key_str())
-            {
-                if let Some(refreshed) = crate::executor::providers::refresh_google_oauth_token(
+                let mut c = credentials.clone();
+                c.access_token = refreshed.access_token;
+                if c.project_id.is_none() {
+                    c.project_id = Some(sa.project_id);
+                }
+                owned_creds = Some(c);
+            } else if let Some(adc) = adc {
+                let Some(refreshed) = crate::executor::providers::refresh_google_oauth_token(
                     clients,
                     &adc.refresh_token,
                     &adc.client_id,
                     &adc.client_secret,
                 )
                 .await
-                {
-                    let mut c = credentials.clone();
-                    c.access_token = refreshed.access_token;
-                    if c.project_id.is_none() {
-                        c.project_id = adc.quota_project_id;
-                    }
-                    owned_creds = Some(c);
+                else {
+                    return Err(ExecutorError::UpstreamStatus {
+                        status: 401,
+                        message:
+                            "Vertex: failed to refresh access token from ADC JSON (authorized_user)"
+                                .into(),
+                    });
+                };
+                if refreshed.access_token.is_none() {
+                    return Err(ExecutorError::UpstreamStatus {
+                        status: 401,
+                        message:
+                            "Vertex: failed to refresh access token from ADC JSON (authorized_user)"
+                                .into(),
+                    });
                 }
-            }
-        } else if self.provider == "mimo-free" && credentials.access_token_str().is_none() {
-            if let Some(jwt) = crate::executor::providers::bootstrap_mimo_free_jwt(clients).await {
                 let mut c = credentials.clone();
-                c.access_token = Some(Secret::new(jwt));
+                c.access_token = refreshed.access_token;
+                if c.project_id.is_none() {
+                    c.project_id = adc.quota_project_id;
+                }
+                owned_creds = Some(c);
+            } else if self.provider == "vertex-partner"
+                && credentials
+                    .project_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                && credentials
+                    .psd_str("projectId")
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                let raw_key = credentials.api_key_str().unwrap_or("");
+                let Some(pid) =
+                    crate::executor::providers::resolve_vertex_project_id(clients, raw_key).await
+                else {
+                    return Err(ExecutorError::Config(
+                        "Vertex: could not resolve project_id from API key. Please add it manually in provider settings."
+                            .into(),
+                    ));
+                };
+                let mut c = credentials.clone();
+                c.project_id = Some(pid.clone());
+                c.provider_specific_data
+                    .insert("projectId".into(), json!(pid));
                 owned_creds = Some(c);
             }
+        } else if self.provider == "mimo-free" && credentials.access_token_str().is_none() {
+            let Some(jwt) = crate::executor::providers::bootstrap_mimo_free_jwt(clients).await
+            else {
+                return Err(ExecutorError::Transport(
+                    "MiMo bootstrap failed: could not obtain JWT".into(),
+                ));
+            };
+            let mut c = credentials.clone();
+            c.access_token = Some(Secret::new(jwt));
+            owned_creds = Some(c);
         }
         let mut credentials = owned_creds.unwrap_or_else(|| credentials.clone());
 
-        // GitHub Copilot Claude `/v1/messages` native routing (`github.js`)
+        // GitHub Copilot Claude `/v1/messages` native routing (`github.js` L130-133, 252-341)
         if self.provider == "github" && crate::executor::providers::is_copilot_claude_model(model) {
             let mut ctx = crate::translator::RequestCtx::new(Some("github"));
-            if let Ok(mut claude_body) =
+            let mut claude_body =
                 crate::translator::request::openai_to_claude::openai_to_claude_request(
                     model,
                     body.clone(),
                     true,
                     &mut ctx,
                 )
-            {
-                let mut tool_map_out: Option<IndexMap<String, String>> = None;
-                if let Some(obj) = claude_body.as_object_mut() {
-                    obj.insert("stream".into(), Value::Bool(true));
-                    if let Some(Value::Object(tm)) = obj.remove("_toolNameMap") {
-                        let m: IndexMap<String, String> = tm
-                            .into_iter()
-                            .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
-                            .collect();
-                        if !m.is_empty() {
-                            tool_map_out = Some(m);
-                        }
+                .map_err(|e| {
+                    ExecutorError::Config(format!("GitHub /v1/messages translation failed: {e}"))
+                })?;
+            let mut tool_map_out: Option<IndexMap<String, String>> = None;
+            if let Some(obj) = claude_body.as_object_mut() {
+                obj.insert("stream".into(), Value::Bool(true));
+                if let Some(Value::Object(tm)) = obj.remove("_toolNameMap") {
+                    let m: IndexMap<String, String> = tm
+                        .into_iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+                        .collect();
+                    if !m.is_empty() {
+                        tool_map_out = Some(m);
                     }
-                }
-                let msg_url = self
-                    .transport
-                    .extra
-                    .get("messagesUrl")
-                    .and_then(Value::as_str)
-                    .unwrap_or("https://api.githubcopilot.com/v1/messages")
-                    .to_string();
-                let mut headers = self.build_headers_for_url(
-                    &credentials,
-                    true,
-                    model,
-                    &claude_body,
-                    &msg_url,
-                    provider_overrides,
-                );
-                headers.insert("anthropic-version".into(), ANTHROPIC_API_VERSION.into());
-                let body_bytes = serde_json::to_vec(&claude_body)?;
-                let client = clients
-                    .client_for(&msg_url, Some(&credentials))
-                    .map_err(ExecutorError::Proxy)?;
-                let mut hmap = HeaderMap::new();
-                for (k, v) in &headers {
-                    if let (Ok(hn), Ok(hv)) = (
-                        HeaderName::try_from(k.as_str()),
-                        HeaderValue::try_from(v.as_str()),
-                    ) {
-                        hmap.insert(hn, hv);
-                    }
-                }
-                if let Ok(Ok(response)) = tokio::time::timeout(
-                    timeout,
-                    client.post(&msg_url).headers(hmap).body(body_bytes).send(),
-                )
-                .await
-                {
-                    return Ok(ExecuteResponse {
-                        response,
-                        url: msg_url,
-                        headers,
-                        transformed_body: claude_body,
-                        response_format: Some(Format::Claude),
-                        renamed_tool_names: tool_map_out,
-                    });
                 }
             }
+            let msg_url = self
+                .transport
+                .extra
+                .get("messagesUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("https://api.githubcopilot.com/v1/messages")
+                .to_string();
+            let mut headers = self.build_headers_for_url(
+                &credentials,
+                true,
+                model,
+                &claude_body,
+                &msg_url,
+                provider_overrides,
+            );
+            headers.insert("anthropic-version".into(), ANTHROPIC_API_VERSION.into());
+            let body_bytes = serde_json::to_vec(&claude_body)?;
+            let response = self
+                .send_post_with_retry_and_relay(
+                    clients,
+                    timeout,
+                    &msg_url,
+                    &mut headers,
+                    body_bytes,
+                    &credentials,
+                )
+                .await?;
+            return Ok(ExecuteResponse {
+                response,
+                url: msg_url,
+                headers,
+                transformed_body: claude_body,
+                response_format: Some(Format::Claude),
+                renamed_tool_names: tool_map_out,
+            });
         }
 
         // GitHub Copilot Responses escalation for models already known to require `/responses`
@@ -1215,11 +1334,7 @@ impl<'a> DefaultExecutor<'a> {
 
         let body_is_compact = body.get("_compact") == Some(&Value::Bool(true));
         let fallback_count = self.fallback_count_for(&credentials);
-        let effective_stream = if self.provider == "chatgpt" {
-            true
-        } else {
-            stream
-        };
+        let effective_stream = matches!(self.provider, "chatgpt" | "google-ai-plan") || stream;
 
         let mut last_error: Option<ExecutorError> = None;
         let mut last_status: u16 = 0;
@@ -1229,15 +1344,22 @@ impl<'a> DefaultExecutor<'a> {
             if self.provider == "codex" && body_is_compact && !url.ends_with("/compact") {
                 url = format!("{}/compact", url.trim_end_matches('/'));
             }
-            let mut transformed =
-                self.transform_request(model, body.clone(), effective_stream, &credentials, &url);
-            let mut headers = self.build_headers_for_url(
+            let (mut transformed, grok_meta) = self.transform_request_inner(
+                model,
+                body.clone(),
+                effective_stream,
+                &credentials,
+                &url,
+            );
+            let mut headers = self.build_headers_for_url_inner(
                 &credentials,
                 effective_stream,
                 model,
                 &transformed,
                 &url,
                 provider_overrides,
+                grok_meta.as_ref(),
+                true,
             );
             let mut renamed_tool_names: Option<IndexMap<String, String>> = None;
             if matches!(self.provider, "opencode" | "opencode-go" | "opencode-zen") {
@@ -1253,29 +1375,12 @@ impl<'a> DefaultExecutor<'a> {
             let body_bytes = serde_json::to_vec(&transformed)?;
 
             // Relay proxy pool support (vercel / cloudflare / deno / netlify)
-            let dispatch_url = if let Some(relay_url) = credentials
-                .psd_str("vercelRelayUrl")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if let Ok(parsed) = url::Url::parse(&url) {
-                    let target_origin = parsed.origin().ascii_serialization();
-                    let mut target_path = parsed.path().to_string();
-                    if let Some(q) = parsed.query() {
-                        target_path.push('?');
-                        target_path.push_str(q);
-                    }
-                    headers.insert("x-relay-target".to_string(), target_origin);
-                    headers.insert("x-relay-path".to_string(), target_path);
-                    relay_url.to_string()
-                } else {
-                    url.clone()
-                }
-            } else {
-                url.clone()
-            };
+            let dispatch_url = apply_relay_proxy_headers(&url, &mut headers, &credentials);
 
             let mut retries_done: usize = 0;
+            let mut gaip_403_retries: usize = 0;
+            let mut opencode_overload_attempts: usize = 0;
+            let mut codex_sse_retries: usize = 0;
             let mut force_fresh_socket = false;
             let mut mimo_rebootstrapped = false;
             loop {
@@ -1304,8 +1409,90 @@ impl<'a> DefaultExecutor<'a> {
                 let send_res = tokio::time::timeout(timeout, req.send()).await;
 
                 match send_res {
-                    Ok(Ok(response)) => {
+                    Ok(Ok(mut response)) => {
                         let status = response.status().as_u16();
+
+                        // MiniMax Code quota 402/403 → HTTP 429 remap BEFORE returning to `chat_core`
+                        // so `chat_core`'s 403 refresh branch never burns single-use OAuth refresh tokens (`minimax-code.js`).
+                        if self.provider.starts_with("minimax-code")
+                            && (status == 402 || status == 403)
+                        {
+                            let normalized =
+                                crate::executor::providers::normalize_minimax_quota_response(
+                                    response,
+                                )
+                                .await;
+                            return Ok(ExecuteResponse {
+                                response: normalized,
+                                url,
+                                headers,
+                                transformed_body: transformed,
+                                response_format: None,
+                                renamed_tool_names,
+                            });
+                        }
+
+                        // Google AI Plan: 403 PERMISSION_PROPAGATION retry backoff & Interactions → Gemini conversion (`google-ai-plan.js`).
+                        if self.provider == "google-ai-plan" {
+                            if status == 403 {
+                                let mut resp_headers = response.headers().clone();
+                                resp_headers.remove(reqwest::header::CONTENT_LENGTH);
+                                resp_headers.remove(reqwest::header::CONTENT_ENCODING);
+                                let err_text = response.text().await.unwrap_or_default();
+                                if crate::executor::providers::is_google_ai_plan_permission_propagation(
+                                    &err_text,
+                                ) {
+                                    if let Some(&delay_ms) =
+                                        crate::executor::providers::GAIP_PERMISSION_PROPAGATION_DELAYS_MS
+                                            .get(gaip_403_retries)
+                                    {
+                                        gaip_403_retries += 1;
+                                        tracing::debug!(
+                                            provider = "google-ai-plan",
+                                            attempt = gaip_403_retries,
+                                            delay_ms,
+                                            "retrying Google AI Plan permission propagation 403"
+                                        );
+                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                        continue;
+                                    }
+                                }
+                                let rebuilt = crate::executor::providers::build_synthetic_response(
+                                    403,
+                                    &resp_headers,
+                                    reqwest::Body::from(err_text),
+                                );
+                                return Ok(ExecuteResponse {
+                                    response: rebuilt,
+                                    url,
+                                    headers,
+                                    transformed_body: transformed,
+                                    response_format: None,
+                                    renamed_tool_names,
+                                });
+                            }
+                            if (200..300).contains(&status) {
+                                let converted = if stream {
+                                    crate::executor::providers::to_gemini_sse_response(
+                                        response, model,
+                                    )
+                                    .await
+                                } else {
+                                    crate::executor::providers::to_gemini_json_response(
+                                        response, model,
+                                    )
+                                    .await
+                                };
+                                return Ok(ExecuteResponse {
+                                    response: converted,
+                                    url,
+                                    headers,
+                                    transformed_body: transformed,
+                                    response_format: None,
+                                    renamed_tool_names,
+                                });
+                            }
+                        }
 
                         // MiMo Free 401/403: clear cached JWT, re-bootstrap once, and retry (`mimo-free.js`)
                         if self.provider == "mimo-free"
@@ -1363,18 +1550,210 @@ impl<'a> DefaultExecutor<'a> {
                             });
                         }
 
-                        // OpenCode session invalidation on 403/429
+                        // OpenCode free-lane 429 overload retry (8 attempts) + value-based session invalidation (`opencode.js` L483-507)
                         if self.provider == "opencode" && (status == 403 || status == 429) {
-                            let sk = crate::translator::formats::session::resolve_session_id(
-                                crate::translator::formats::session::SessionOpts {
-                                    headers: Some(&credentials.raw_headers),
-                                    body: Some(&transformed),
-                                    connection_id: credentials.connection_id.as_deref(),
-                                    workspace_id: credentials.psd_str("workspaceId"),
-                                    scope: self.provider,
-                                },
+                            if status == 429 {
+                                let mut resp_headers = response.headers().clone();
+                                resp_headers.remove(reqwest::header::CONTENT_LENGTH);
+                                resp_headers.remove(reqwest::header::CONTENT_ENCODING);
+                                let err_text = response.text().await.unwrap_or_default();
+                                if err_text.to_ascii_lowercase().contains("overloaded") {
+                                    opencode_overload_attempts += 1;
+                                    const OPENCODE_OVERLOAD_ATTEMPTS: usize = 8;
+                                    if opencode_overload_attempts < OPENCODE_OVERLOAD_ATTEMPTS {
+                                        let backoff =
+                                            (800u64 * opencode_overload_attempts as u64).min(4000);
+                                        let jitter =
+                                            rand::Rng::random_range(&mut rand::rng(), 0u64..250);
+                                        tracing::debug!(
+                                            provider = "opencode",
+                                            attempt = opencode_overload_attempts,
+                                            delay_ms = backoff + jitter,
+                                            "OpenCode free lane overloaded, retrying"
+                                        );
+                                        tokio::time::sleep(Duration::from_millis(backoff + jitter))
+                                            .await;
+                                        continue;
+                                    }
+                                    let rebuilt =
+                                        crate::executor::providers::build_synthetic_response(
+                                            429,
+                                            &resp_headers,
+                                            reqwest::Body::from(err_text),
+                                        );
+                                    return Ok(ExecuteResponse {
+                                        response: rebuilt,
+                                        url,
+                                        headers,
+                                        transformed_body: transformed,
+                                        response_format: None,
+                                        renamed_tool_names,
+                                    });
+                                }
+                                if let Some(sid) = headers.get("x-opencode-session") {
+                                    crate::executor::providers::forget_opencode_session_by_id(sid);
+                                }
+                                let rebuilt = crate::executor::providers::build_synthetic_response(
+                                    429,
+                                    &resp_headers,
+                                    reqwest::Body::from(err_text),
+                                );
+                                return Ok(ExecuteResponse {
+                                    response: rebuilt,
+                                    url,
+                                    headers,
+                                    transformed_body: transformed,
+                                    response_format: None,
+                                    renamed_tool_names,
+                                });
+                            }
+                            // 403 session rejection
+                            if let Some(sid) = headers.get("x-opencode-session") {
+                                crate::executor::providers::forget_opencode_session_by_id(sid);
+                            }
+                            return Ok(ExecuteResponse {
+                                response,
+                                url,
+                                headers,
+                                transformed_body: transformed,
+                                response_format: None,
+                                renamed_tool_names,
+                            });
+                        }
+
+                        // Codex 200-OK SSE bootstrap transient overload peeking (`codex.js` L367-416)
+                        if self.provider == "codex"
+                            && (200..300).contains(&status)
+                            && !body_is_compact
+                        {
+                            match crate::executor::providers::peek_codex_sse_transient_error(
+                                response,
+                            )
+                            .await
+                            {
+                                crate::executor::providers::CodexSsePeekResult::PassThrough(
+                                    rebuilt,
+                                ) => {
+                                    return Ok(ExecuteResponse {
+                                        response: rebuilt,
+                                        url,
+                                        headers,
+                                        transformed_body: transformed,
+                                        response_format: None,
+                                        renamed_tool_names,
+                                    });
+                                }
+                                crate::executor::providers::CodexSsePeekResult::Overload {
+                                    matched,
+                                    message,
+                                    account_fallback,
+                                    startup_overload,
+                                } => {
+                                    if account_fallback {
+                                        tracing::warn!(
+                                            provider = "codex",
+                                            matched = %matched,
+                                            "Codex SSE account fallback overload"
+                                        );
+                                        return Ok(ExecuteResponse {
+                                            response:
+                                                crate::executor::providers::codex_sse_error_response(
+                                                    503, &message,
+                                                ),
+                                            url,
+                                            headers,
+                                            transformed_body: transformed,
+                                            response_format: None,
+                                            renamed_tool_names,
+                                        });
+                                    }
+                                    let sse_entry = resolve_retry_entry(&self.transport, 503);
+                                    if codex_sse_retries < sse_entry.attempts {
+                                        codex_sse_retries += 1;
+                                        tracing::debug!(
+                                            provider = "codex",
+                                            matched = %matched,
+                                            startup_overload,
+                                            attempt = codex_sse_retries,
+                                            delay_ms = sse_entry.delay_ms,
+                                            "retrying Codex SSE transient overload"
+                                        );
+                                        if sse_entry.delay_ms > 0 {
+                                            tokio::time::sleep(Duration::from_millis(
+                                                sse_entry.delay_ms,
+                                            ))
+                                            .await;
+                                        }
+                                        continue;
+                                    }
+                                    return Ok(ExecuteResponse {
+                                        response:
+                                            crate::executor::providers::codex_sse_error_response(
+                                                503, &message,
+                                            ),
+                                        url,
+                                        headers,
+                                        transformed_body: transformed,
+                                        response_format: None,
+                                        renamed_tool_names,
+                                    });
+                                }
+                            }
+                        }
+
+                        // CodeBuddy SSE stream normalization (`codebuddyStream.js`)
+                        if matches!(self.provider, "codebuddy-cn" | "codebuddy-intl")
+                            && (200..300).contains(&status)
+                        {
+                            let is_sse = response
+                                .headers()
+                                .get(reqwest::header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|ct| {
+                                    ct.to_ascii_lowercase().contains("text/event-stream")
+                                });
+                            if is_sse {
+                                response =
+                                    crate::executor::providers::normalize_codebuddy_sse_stream(
+                                        response,
+                                    );
+                            }
+                        }
+
+                        // Antigravity bare 429 prompt rejection: do NOT retry or rotate all `baseUrls`
+                        // before `chat_core` can detect it and retry once with moved systemInstruction (`antigravity.js` L61-68).
+                        if self.provider == "antigravity" && status == 429 {
+                            let mut resp_headers = response.headers().clone();
+                            resp_headers.remove(reqwest::header::CONTENT_LENGTH);
+                            resp_headers.remove(reqwest::header::CONTENT_ENCODING);
+                            let err_text = response.text().await.unwrap_or_default();
+                            let rebuilt = crate::executor::providers::build_synthetic_response(
+                                429,
+                                &resp_headers,
+                                reqwest::Body::from(err_text.clone()),
                             );
-                            crate::executor::providers::forget_opencode_session(&sk);
+                            if is_antigravity_prompt_rejection(429, &err_text) {
+                                return Ok(ExecuteResponse {
+                                    response: rebuilt,
+                                    url,
+                                    headers,
+                                    transformed_body: transformed,
+                                    response_format: None,
+                                    renamed_tool_names,
+                                });
+                            }
+                            if url_index + 1 < fallback_count {
+                                last_status = 429;
+                                break;
+                            }
+                            return Ok(ExecuteResponse {
+                                response: rebuilt,
+                                url,
+                                headers,
+                                transformed_body: transformed,
+                                response_format: None,
+                                renamed_tool_names,
+                            });
                         }
 
                         let entry = resolve_retry_entry(&self.transport, status);
@@ -1451,6 +1830,93 @@ impl<'a> DefaultExecutor<'a> {
         }))
     }
 
+    async fn send_post_with_retry_and_relay(
+        &self,
+        clients: &HttpClients,
+        timeout: Duration,
+        url: &str,
+        headers: &mut IndexMap<String, String>,
+        body_bytes: Vec<u8>,
+        credentials: &Credentials,
+    ) -> Result<reqwest::Response, ExecutorError> {
+        let dispatch_url = apply_relay_proxy_headers(url, headers, credentials);
+        let mut retries_done: usize = 0;
+        let mut force_fresh_socket = false;
+        loop {
+            let client = if force_fresh_socket {
+                clients
+                    .fresh_client_for(&dispatch_url, Some(credentials))
+                    .map_err(ExecutorError::Proxy)?
+            } else {
+                clients
+                    .client_for(&dispatch_url, Some(credentials))
+                    .map_err(ExecutorError::Proxy)?
+            };
+            let mut hmap = HeaderMap::new();
+            for (k, v) in headers.iter() {
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::try_from(k.as_str()),
+                    HeaderValue::try_from(v.as_str()),
+                ) {
+                    hmap.insert(hn, hv);
+                }
+            }
+            let send_res = tokio::time::timeout(
+                timeout,
+                client
+                    .post(&dispatch_url)
+                    .headers(hmap)
+                    .body(body_bytes.clone())
+                    .send(),
+            )
+            .await;
+            match send_res {
+                Ok(Ok(response)) => {
+                    let status = response.status().as_u16();
+                    let entry = resolve_retry_entry(&self.transport, status);
+                    if entry.attempts > 0 && retries_done < entry.attempts {
+                        retries_done += 1;
+                        if status == 502 {
+                            force_fresh_socket = true;
+                        }
+                        if entry.delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(entry.delay_ms)).await;
+                        }
+                        continue;
+                    }
+                    return Ok(response);
+                }
+                Ok(Err(err)) => {
+                    let entry = resolve_retry_entry(&self.transport, 502);
+                    if entry.attempts > 0 && retries_done < entry.attempts {
+                        retries_done += 1;
+                        force_fresh_socket = true;
+                        if entry.delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(entry.delay_ms)).await;
+                        }
+                        continue;
+                    }
+                    return Err(ExecutorError::Transport(err.to_string()));
+                }
+                Err(_) => {
+                    let entry = resolve_retry_entry(&self.transport, 502);
+                    if entry.attempts > 0 && retries_done < entry.attempts {
+                        retries_done += 1;
+                        force_fresh_socket = true;
+                        if entry.delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(entry.delay_ms)).await;
+                        }
+                        continue;
+                    }
+                    return Err(ExecutorError::Timeout(format!(
+                        "Upstream did not send response headers within {} ms",
+                        timeout.as_millis()
+                    )));
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_github_responses(
         &self,
@@ -1480,7 +1946,7 @@ impl<'a> DefaultExecutor<'a> {
             .and_then(Value::as_str)
             .unwrap_or("https://api.githubcopilot.com/responses")
             .to_string();
-        let headers = self.build_headers_for_url(
+        let mut headers = self.build_headers_for_url(
             credentials,
             stream,
             model,
@@ -1489,34 +1955,16 @@ impl<'a> DefaultExecutor<'a> {
             provider_overrides,
         );
         let body_bytes = serde_json::to_vec(&resp_body)?;
-        let client = clients
-            .client_for(&responses_url, Some(credentials))
-            .map_err(ExecutorError::Proxy)?;
-        let mut hmap = HeaderMap::new();
-        for (k, v) in &headers {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::try_from(k.as_str()),
-                HeaderValue::try_from(v.as_str()),
-            ) {
-                hmap.insert(hn, hv);
-            }
-        }
-        let response = tokio::time::timeout(
-            timeout,
-            client
-                .post(&responses_url)
-                .headers(hmap)
-                .body(body_bytes)
-                .send(),
-        )
-        .await
-        .map_err(|_| {
-            ExecutorError::Timeout(format!(
-                "Upstream did not send response headers within {} ms",
-                timeout.as_millis()
-            ))
-        })?
-        .map_err(|e| ExecutorError::Transport(e.to_string()))?;
+        let response = self
+            .send_post_with_retry_and_relay(
+                clients,
+                timeout,
+                &responses_url,
+                &mut headers,
+                body_bytes,
+                credentials,
+            )
+            .await?;
         Ok(Some(ExecuteResponse {
             response,
             url: responses_url,
@@ -1636,11 +2084,19 @@ impl<'a> DefaultExecutor<'a> {
                     .and_then(Value::as_str)
                     .map(str::to_string)
             })
+            .or_else(|| {
+                crate::server::api::oauth_engine::fallback_oauth_client(self.provider)
+                    .map(|(cid, _)| cid.to_string())
+            })
     }
 
     fn oauth_client_secret(&self) -> Option<String> {
         self.oauth_env_var("CLIENT_SECRET")
             .or_else(|| self.transport.client_secret.clone())
+            .or_else(|| {
+                crate::server::api::oauth_engine::fallback_oauth_client(self.provider)
+                    .map(|(_, csec)| csec.to_string())
+            })
     }
 
     /// `refreshCredentials(credentials)` for OAuth providers declared in `PROVIDER_OAUTH` + known specials.
@@ -1651,6 +2107,38 @@ impl<'a> DefaultExecutor<'a> {
     ) -> Option<RefreshedCredentials> {
         if self.provider == "github" {
             return self.refresh_github_copilot(clients, credentials).await;
+        }
+        if self.provider == "google-ai-plan" {
+            let oauth = registry::oauth_config("google-ai-plan");
+            let cid = self.oauth_client_id(oauth).unwrap_or_default();
+            let csec = self
+                .oauth_client_secret()
+                .or_else(|| {
+                    oauth
+                        .and_then(|o| o.get("clientSecret"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            let turl = self
+                .transport
+                .token_url
+                .clone()
+                .or_else(|| {
+                    oauth
+                        .and_then(|o| o.get("tokenUrl"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "https://oauth2.googleapis.com/token".to_string());
+            return crate::executor::providers::refresh_google_ai_plan_token(
+                clients,
+                credentials,
+                &cid,
+                &csec,
+                &turl,
+            )
+            .await;
         }
         if matches!(
             self.provider,
@@ -1674,6 +2162,17 @@ impl<'a> DefaultExecutor<'a> {
             )
             .await;
         }
+        if self.provider == "cursor" {
+            return crate::executor::rpc_providers::refresh_cursor_dpop(clients, credentials).await;
+        }
+        if crate::executor::qoder_zed::handles_provider(self.provider) {
+            return crate::executor::qoder_zed::refresh_provider_token(
+                self.provider,
+                clients,
+                credentials,
+            )
+            .await;
+        }
         if self.provider == "kiro" {
             if let Some(res) =
                 crate::executor::providers::refresh_provider_specific("kiro", clients, credentials)
@@ -1689,7 +2188,7 @@ impl<'a> DefaultExecutor<'a> {
             .expose();
         match self.provider {
             "iflow" => self.refresh_iflow(clients, refresh_token).await,
-            "kiro" => self.refresh_kiro(clients, refresh_token).await,
+            "kiro" => self.refresh_kiro(clients, credentials, refresh_token).await,
             "cline" | "clinepass" => self.refresh_cline(clients, refresh_token).await,
             "kimi" | "kimi-coding" => self.refresh_kimi(clients, credentials, refresh_token).await,
             "kilocode" | "zed" | "windsurf" => None,
@@ -1984,17 +2483,20 @@ impl<'a> DefaultExecutor<'a> {
     async fn refresh_kiro(
         &self,
         clients: &HttpClients,
+        credentials: &Credentials,
         refresh_token: &str,
     ) -> Option<RefreshedCredentials> {
         let token_url = self.transport.token_url.as_deref()?;
-        let client = clients.client_for(token_url, None).ok()?;
+        let client = clients.client_for(token_url, Some(credentials)).ok()?;
+        let id_headers =
+            crate::executor::providers::build_kiro_identity_headers(credentials, "runtime");
+        let mut req = client.post(token_url).header("Accept", "application/json");
+        for (k, v) in id_headers {
+            req = req.header(k, v);
+        }
         let resp = tokio::time::timeout(
             Duration::from_secs(20),
-            client
-                .post(token_url)
-                .header("Accept", "application/json")
-                .json(&json!({ "refreshToken": refresh_token }))
-                .send(),
+            req.json(&json!({ "refreshToken": refresh_token })).send(),
         )
         .await
         .ok()?
@@ -2008,11 +2510,33 @@ impl<'a> DefaultExecutor<'a> {
             return None;
         }
         let tokens: Value = resp.json().await.ok()?;
-        Some(RefreshedCredentials {
-            access_token: tokens
-                .get("accessToken")
+        let at = tokens
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut psd_updates = Map::new();
+        if credentials.psd_str("profileArn").is_none_or(str::is_empty) {
+            let from_resp = tokens
+                .get("profileArn")
                 .and_then(Value::as_str)
-                .map(Secret::new),
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let resolved_arn = match from_resp {
+                Some(a) => Some(a),
+                None => match at.as_deref() {
+                    Some(tok) => {
+                        crate::executor::providers::fetch_kiro_profile_arn(clients, tok).await
+                    }
+                    None => None,
+                },
+            };
+            if let Some(a) = resolved_arn {
+                psd_updates.insert("profileArn".into(), json!(a));
+            }
+        }
+        Some(RefreshedCredentials {
+            access_token: at.map(Secret::new),
             refresh_token: Some(Secret::new(
                 tokens
                     .get("refreshToken")
@@ -2020,6 +2544,7 @@ impl<'a> DefaultExecutor<'a> {
                     .unwrap_or(refresh_token),
             )),
             expires_in: tokens.get("expiresIn").and_then(Value::as_i64),
+            psd_updates,
             ..Default::default()
         })
     }
@@ -2501,6 +3026,31 @@ fn inject_reasoning_content(
         }
     }
     body
+}
+
+fn apply_relay_proxy_headers(
+    url: &str,
+    headers: &mut IndexMap<String, String>,
+    credentials: &Credentials,
+) -> String {
+    if let Some(relay_url) = credentials
+        .psd_str("vercelRelayUrl")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(parsed) = url::Url::parse(url) {
+            let target_origin = parsed.origin().ascii_serialization();
+            let mut target_path = parsed.path().to_string();
+            if let Some(q) = parsed.query() {
+                target_path.push('?');
+                target_path.push_str(q);
+            }
+            headers.insert("x-relay-target".to_string(), target_origin);
+            headers.insert("x-relay-path".to_string(), target_path);
+            return relay_url.to_string();
+        }
+    }
+    url.to_string()
 }
 
 fn has_header_ci(headers: &IndexMap<String, String>, needle: &str) -> bool {
@@ -3118,5 +3668,156 @@ mod tests {
             .get("Anthropic-Beta")
             .unwrap()
             .contains("context-1m-2025-08-07"));
+    }
+
+    #[test]
+    fn xiaomi_tokenplan_and_kimi_platform_beat_runtime_transport_early_return() {
+        // Xiaomi TokenPlan regional routing works even when runtime_transport carries a baseUrl
+        let mut xmtp_creds = Credentials::default();
+        xmtp_creds
+            .provider_specific_data
+            .insert("region".into(), json!("ams"));
+        xmtp_creds.runtime_transport = Some(json!({
+            "format": "claude",
+            "baseUrl": "https://wrong.example.com/v1"
+        }));
+        let xmtp = DefaultExecutor::new("xiaomi-tokenplan");
+        let xmtp_url = xmtp.build_url("mimo-v2", true, 0, &xmtp_creds).unwrap();
+        assert!(
+            xmtp_url.contains("ams") && xmtp_url.ends_with("/anthropic/v1/messages"),
+            "unexpected xiaomi-tokenplan url: {xmtp_url}"
+        );
+
+        // Kimi Platform API key checks runtime_transport.format BEFORE runtime_transport.baseUrl
+        let mut kimi_creds = Credentials {
+            auth_type: Some("apikey".into()),
+            api_key: Some(Secret::new("sk-moonshot-platform-key")),
+            runtime_transport: Some(json!({
+                "format": "openai-responses",
+                "baseUrl": "https://api.kimi.com/coding/v1/messages"
+            })),
+            ..Credentials::default()
+        };
+        let kimi = DefaultExecutor::new("kimi");
+        assert_eq!(
+            kimi.build_url("kimi-k2", true, 0, &kimi_creds).unwrap(),
+            "https://api.moonshot.ai/v1/responses"
+        );
+        kimi_creds.runtime_transport = Some(json!({
+            "format": "claude",
+            "baseUrl": "https://api.kimi.com/coding/v1/messages"
+        }));
+        assert_eq!(
+            kimi.build_url("kimi-k2", true, 0, &kimi_creds).unwrap(),
+            "https://api.moonshot.ai/anthropic/v1/messages"
+        );
+        kimi_creds.runtime_transport = Some(json!({
+            "format": "openai",
+            "baseUrl": "https://api.kimi.com/coding/v1/chat/completions"
+        }));
+        assert_eq!(
+            kimi.build_url("kimi-k2", true, 0, &kimi_creds).unwrap(),
+            "https://api.moonshot.ai/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn grok_cli_transforms_once_and_headers_match_req_id_and_turn_idx() {
+        let mut creds = Credentials {
+            connection_id: Some("grok-single-turn-test".into()),
+            ..Credentials::default()
+        };
+        creds
+            .provider_specific_data
+            .insert("email".into(), json!("u@example.com"));
+        let exec = DefaultExecutor::new("grok-cli");
+        let body = json!({
+            "model": "grok-4.5",
+            "prompt_cache_key": "grok-unique-session-12345",
+            "input": [{ "type": "message", "role": "user", "content": "hi" }]
+        });
+        let (transformed, meta) = exec.transform_request_inner(
+            "grok-4.5",
+            body,
+            true,
+            &creds,
+            "https://api.x.ai/v1/responses",
+        );
+        let meta = meta.expect("grok meta");
+        assert_eq!(meta.turn_idx, 1);
+        let headers = exec.build_headers_for_url_inner(
+            &creds,
+            true,
+            "grok-4.5",
+            &transformed,
+            "https://api.x.ai/v1/responses",
+            None,
+            Some(&meta),
+            true,
+        );
+        assert_eq!(
+            headers.get("x-grok-req-id").map(String::as_str),
+            Some(meta.req_id.as_str())
+        );
+        assert_eq!(
+            headers.get("x-grok-turn-idx").map(String::as_str),
+            Some("1")
+        );
+        assert!(
+            headers
+                .get("x-grok-agent-id")
+                .is_some_and(|id| !id.is_empty()),
+            "lazy machine-id fallback should populate x-grok-agent-id"
+        );
+        // Standalone build_headers must NOT increment the turn counter
+        let h2 = exec.build_headers_for_url(
+            &creds,
+            true,
+            "grok-4.5",
+            &transformed,
+            "https://api.x.ai/v1/responses",
+            None,
+        );
+        assert_eq!(h2.get("x-grok-turn-idx").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn google_ai_plan_headers_enforce_billing_fence() {
+        let creds = Credentials {
+            api_key: Some(Secret::new("AIza-should-never-be-sent")),
+            access_token: Some(Secret::new("ya29.plan-bearer")),
+            ..Credentials::default()
+        };
+        let mut overrides = Map::new();
+        overrides.insert(
+            "headers".into(),
+            json!({
+                "x-goog-api-key": "bad",
+                "x-goog-user-project": "bad-proj",
+                "DPoP": "bad-proof",
+                "Authorization": "Bearer evil",
+                "X-Custom-Ok": "yes"
+            }),
+        );
+        let exec = DefaultExecutor::new("google-ai-plan");
+        let h = exec.build_headers(
+            &creds,
+            false,
+            "gemini-2.5-pro",
+            &json!({}),
+            Some(&overrides),
+        );
+        assert_eq!(
+            h.get("Authorization").map(String::as_str),
+            Some("Bearer ya29.plan-bearer")
+        );
+        assert_eq!(
+            h.get("Accept").map(String::as_str),
+            Some("text/event-stream")
+        );
+        assert!(!has_header_ci(&h, "x-goog-api-key"));
+        assert!(!has_header_ci(&h, "x-goog-user-project"));
+        assert!(!has_header_ci(&h, "dpop"));
+        assert_eq!(h.get("X-Custom-Ok").map(String::as_str), Some("yes"));
     }
 }

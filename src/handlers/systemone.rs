@@ -5,7 +5,10 @@ use crate::auth::api_key::extract_client_api_key;
 use crate::db::usage::UsageEntry;
 use crate::error::{error_response, format_provider_error, json_response, unavailable_response};
 use crate::executor::providers::generate_opencode_session_id;
-use crate::executor::{check_and_refresh_token, parse_upstream_error_for_provider};
+use crate::executor::{
+    check_and_refresh_token, parse_upstream_error_for_provider,
+    persist_refreshed_credentials_to_db, refresh_with_retry, DefaultExecutor, RefreshedCredentials,
+};
 use crate::registry;
 use crate::routing::credentials::{
     clear_account_error, mark_account_unavailable, CredentialLookup,
@@ -111,7 +114,11 @@ async fn lookup_custom_systemone_model(
         if entry.get("type").and_then(Value::as_str) != Some("systemone") {
             continue;
         }
-        let ep = entry.get("provider").and_then(Value::as_str).unwrap_or("");
+        let ep = entry
+            .get("providerAlias")
+            .or_else(|| entry.get("provider"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if ep != provider && ep != alias {
             continue;
         }
@@ -134,35 +141,24 @@ async fn lookup_custom_systemone_model(
     (None, None)
 }
 
-/// Execute a single System One upstream call for `(provider, model, creds)`.
-pub async fn execute_systemone_call(
-    state: &AppState,
+/// Resolve `(target_url, body_model)` for System One (`open-sse/handlers/systemoneCore.js:76-119`):
+/// `target_url` embeds the RAW `model` (e.g. `@cf/cloudflare/clef`) into `{model}`,
+/// whereas `requestBody.model` uses the short upstream selector (e.g. `clef`).
+pub fn resolve_systemone_target(
     provider: &str,
     model: &str,
     body: &Value,
     creds: &Credentials,
-) -> Result<(Value, Option<Map<String, Value>>), (u16, String, Option<i64>)> {
-    let (custom_upstream, custom_shape) =
-        lookup_custom_systemone_model(state, provider, model).await;
-    let cfg = systemone_config(provider);
-    let mut target_url =
-        build_systemone_url(creds.psd_str("baseUrl"), cfg.as_ref()).ok_or_else(|| {
-            (
-                400,
-                format!("Provider '{provider}' does not support System One."),
-                None,
-            )
-        })?;
-
-    let alias = registry::provider_alias(provider);
-    let resolved_upstream = custom_upstream.unwrap_or_else(|| {
-        let u = registry::models::get_model_upstream_id(&alias, model, Some(body));
-        if u.is_empty() {
-            model.to_string()
-        } else {
-            u
-        }
-    });
+    cfg: Option<&Value>,
+    custom_upstream: Option<String>,
+) -> Result<(String, String), (u16, String, Option<i64>)> {
+    let mut target_url = build_systemone_url(creds.psd_str("baseUrl"), cfg).ok_or_else(|| {
+        (
+            400,
+            format!("Provider '{provider}' does not support System One."),
+            None,
+        )
+    })?;
 
     if target_url.contains("{accountId}") {
         let Some(acct) = creds.psd_str("accountId").filter(|s| !s.is_empty()) else {
@@ -175,30 +171,44 @@ pub async fn execute_systemone_call(
         target_url = target_url.replace("{accountId}", acct);
     }
     if target_url.contains("{model}") {
-        target_url = target_url.replace("{model}", &resolved_upstream);
+        target_url = target_url.replace("{model}", model);
     }
 
-    if let Some(err) = validate_systemone_payload(body, provider, model, custom_shape.as_deref()) {
-        return Err((400, err.to_string(), None));
-    }
+    let alias = registry::provider_alias(provider);
+    let resolved_upstream = custom_upstream
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let u = registry::models::get_model_upstream_id(&alias, model, Some(body));
+            if u.is_empty() {
+                model.to_string()
+            } else {
+                u
+            }
+        });
 
-    let mut req_body = body.clone();
-    if let Some(obj) = req_body.as_object_mut() {
-        obj.insert("model".into(), json!(resolved_upstream));
-    }
+    Ok((target_url, resolved_upstream))
+}
 
+async fn send_systemone_http(
+    state: &AppState,
+    target_url: &str,
+    provider: &str,
+    cfg: Option<&Value>,
+    req_body: &Value,
+    creds: &Credentials,
+) -> Result<reqwest::Response, (u16, String, Option<i64>)> {
     let client = state
         .http
-        .client_for(&target_url, Some(creds))
+        .client_for(target_url, Some(creds))
         .map_err(|e| (502, e, None))?;
     let mut req = client
-        .post(&target_url)
+        .post(target_url)
         .header("Content-Type", "application/json");
     if let Some(tok) = creds.token() {
         req = req.header("Authorization", format!("Bearer {tok}"));
     }
     if let Some(hdrs) = cfg
-        .as_ref()
         .and_then(|c| c.get("headers"))
         .and_then(Value::as_object)
     {
@@ -212,9 +222,9 @@ pub async fn execute_systemone_call(
         req = req.header("x-opencode-session", generate_opencode_session_id());
     }
 
-    let resp = tokio::time::timeout(
+    tokio::time::timeout(
         state.config.fetch_connect_timeout,
-        req.body(serde_json::to_vec(&req_body).unwrap_or_default())
+        req.body(serde_json::to_vec(req_body).unwrap_or_default())
             .send(),
     )
     .await
@@ -231,7 +241,97 @@ pub async fn execute_systemone_call(
             format_provider_error(&e.to_string(), "502", None),
             None,
         )
-    })?;
+    })
+}
+
+fn apply_refreshed_credentials(creds: &mut Credentials, r: &RefreshedCredentials) {
+    if let Some(t) = &r.access_token {
+        creds.access_token = Some(t.clone());
+    }
+    if let Some(t) = &r.refresh_token {
+        creds.refresh_token = Some(t.clone());
+    }
+    if let Some(ct) = &r.copilot_token {
+        creds.copilot_token = Some(ct.clone());
+        creds
+            .provider_specific_data
+            .insert("copilotToken".into(), json!(ct.expose()));
+    }
+    if let Some(exp) = &r.copilot_token_expires_at {
+        creds
+            .provider_specific_data
+            .insert("copilotTokenExpiresAt".into(), json!(exp));
+    }
+    if let Some(ak) = &r.api_key {
+        creds.api_key = Some(ak.clone());
+    }
+    for (k, v) in &r.psd_updates {
+        creds.provider_specific_data.insert(k.clone(), v.clone());
+    }
+    if let Some(secs) = r.expires_in {
+        let exp = chrono::Utc::now() + chrono::Duration::seconds(secs);
+        creds.expires_at = Some(exp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+    }
+}
+
+/// Execute a single System One upstream call for `(provider, model, creds)`.
+pub async fn execute_systemone_call(
+    state: &AppState,
+    provider: &str,
+    model: &str,
+    body: &Value,
+    creds: &Credentials,
+) -> Result<(Value, Option<Map<String, Value>>), (u16, String, Option<i64>)> {
+    let (custom_upstream, custom_shape) =
+        lookup_custom_systemone_model(state, provider, model).await;
+    let cfg = systemone_config(provider);
+    let (target_url, resolved_upstream) =
+        resolve_systemone_target(provider, model, body, creds, cfg.as_ref(), custom_upstream)?;
+
+    if let Some(err) = validate_systemone_payload(body, provider, model, custom_shape.as_deref()) {
+        return Err((400, err.to_string(), None));
+    }
+
+    let mut req_body = body.clone();
+    if let Some(obj) = req_body.as_object_mut() {
+        obj.insert("model".into(), json!(resolved_upstream));
+    }
+
+    let mut resp =
+        send_systemone_http(state, &target_url, provider, cfg.as_ref(), &req_body, creds).await?;
+
+    // Handle 401/403 OAuth refresh + retry once, persisting refreshed tokens to DB
+    let executor = DefaultExecutor::new(provider);
+    let init_status = resp.status().as_u16();
+    if !executor.no_auth && (init_status == 401 || init_status == 403) {
+        let mut refreshed_creds = creds.clone();
+        if let Some(refreshed) =
+            refresh_with_retry(&executor, &state.http, &mut refreshed_creds, 3).await
+        {
+            if refreshed.has_credential_update() {
+                apply_refreshed_credentials(&mut refreshed_creds, &refreshed);
+                if let Some(cid) = refreshed_creds
+                    .connection_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && *s != "noauth")
+                {
+                    let _ = persist_refreshed_credentials_to_db(&state.db, cid, &refreshed).await;
+                }
+                if let Ok(retry_resp) = send_systemone_http(
+                    state,
+                    &target_url,
+                    provider,
+                    cfg.as_ref(),
+                    &req_body,
+                    &refreshed_creds,
+                )
+                .await
+                {
+                    resp = retry_resp;
+                }
+            }
+        }
+    }
 
     if !resp.status().is_success() {
         let parsed = parse_upstream_error_for_provider(Some(provider), resp).await;
@@ -502,5 +602,28 @@ mod tests {
             build_systemone_url(Some("https://my.host"), Some(&cfg)).as_deref(),
             Some("https://my.host/v1/systemone")
         );
+    }
+
+    #[test]
+    fn cloudflare_url_uses_raw_model_while_body_uses_short_selector() {
+        let mut creds = Credentials::default();
+        creds
+            .provider_specific_data
+            .insert("accountId".into(), json!("acct-123"));
+        let cfg = systemone_config("cloudflare-ai");
+        let (url, body_model) = resolve_systemone_target(
+            "cloudflare-ai",
+            "@cf/cloudflare/clef",
+            &json!({ "state": "hi", "questions": { "ok": { "type": "noul" } } }),
+            &creds,
+            cfg.as_ref(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://api.cloudflare.com/client/v4/accounts/acct-123/ai/run/@cf/cloudflare/clef"
+        );
+        assert_eq!(body_model, "clef");
     }
 }

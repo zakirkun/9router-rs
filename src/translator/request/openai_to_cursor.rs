@@ -183,6 +183,36 @@ pub fn openai_to_cursor_request(
                         "content": text,
                         "tool_calls": cleaned,
                     }));
+                } else if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                    let extracted_tool_calls: Vec<Value> = blocks
+                        .iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                        .filter_map(|b| {
+                            let id = b.get("id").and_then(Value::as_str).unwrap_or("");
+                            if id.is_empty() {
+                                return None;
+                            }
+                            let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
+                            Some(json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": input.to_string(),
+                                }
+                            }))
+                        })
+                        .collect();
+                    if !extracted_tool_calls.is_empty() {
+                        out_msgs.push(json!({
+                            "role": "assistant",
+                            "content": text,
+                            "tool_calls": extracted_tool_calls,
+                        }));
+                    } else if !text.is_empty() {
+                        out_msgs.push(json!({ "role": "assistant", "content": text }));
+                    }
                 } else if !text.is_empty() {
                     out_msgs.push(json!({ "role": "assistant", "content": text }));
                 }
@@ -204,4 +234,39 @@ pub fn openai_to_cursor_request(
     rest.insert("messages".into(), Value::Array(out_msgs));
     rest.insert("max_tokens".into(), json!(DEFAULT_MIN_TOKENS));
     Ok(Value::Object(rest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_assistant_tool_use_content_blocks() {
+        let mut ctx = RequestCtx::new(Some("cursor"));
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": "read foo.txt"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Reading file."},
+                        {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "foo.txt"}}
+                    ]
+                }
+            ]
+        });
+        let out = openai_to_cursor_request("claude-sonnet-4-5", body, true, &mut ctx).unwrap();
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"], "Reading file.");
+        let tcs = msgs[1]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0]["id"], "toolu_1");
+        assert_eq!(tcs[0]["function"]["name"], "read_file");
+        assert!(tcs[0]["function"]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains("foo.txt"));
+    }
 }

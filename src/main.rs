@@ -1,33 +1,49 @@
-//! Thin binary entrypoint: CLI subcommands OR RuntimeConfig → Telemetry → SQLite → Axum server
-//! with `<dataDir>/launcher.pid` lifecycle file, LAN exposure warning, and graceful shutdown
-//! on SIGINT / SIGTERM (Ctrl-C on Windows).
+//! Thin binary entrypoint: CLI subcommands OR RuntimeConfig → Telemetry → previous-instance
+//! takeover (`<dataDir>/launcher.pid`) → SQLite → Axum server with optional browser launch,
+//! LAN exposure warning, and graceful shutdown on SIGINT / SIGTERM (Ctrl-C on Windows).
 
 use anyhow::Context;
 use clap::Parser;
 use ninerouter::auth::machine_id::MachineIdentity;
-use ninerouter::cli::{Cli, Command, XaiCommand};
+use ninerouter::cli::{
+    effective_log_level, open_browser_detached, remove_pid_record_if_owner, resolve_video_base_url,
+    run_connect, run_show, run_xai_video, should_open_browser, stop_previous_instance,
+    write_pid_record, Cli, Command, ConnectArgs, XaiCommand, XaiVideoArgs,
+};
 use ninerouter::config::RuntimeConfig;
 use ninerouter::db::Db;
 use ninerouter::executor::HttpClients;
-use ninerouter::server::api::cli_tools::{apply_cli_tool_config, inspect_cli_tool, ALL_CLI_TOOLS};
 use ninerouter::server::build_router;
 use ninerouter::state::AppState;
 use ninerouter::telemetry;
 use std::net::SocketAddr;
+use std::path::Path;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     if let Some(cmd) = cli.command {
-        return run_subcommand(cmd).await;
+        return run_subcommand(cmd, cli.data_dir.as_deref()).await;
     }
 
     let cfg = RuntimeConfig::from_cli(&cli).context("failed to load runtime configuration")?;
-    telemetry::init_tracing(&cfg.log_level, cfg.log_json);
+    let effective_level = effective_log_level(&cli, &cfg.log_level);
+    let log_file = cli.log.then(|| cfg.data_dir.join("server.log"));
+    telemetry::init_tracing_with_log_file(&effective_level, cfg.log_json, log_file.as_deref());
+    if let Some(ref path) = log_file {
+        tracing::info!(log_file = %path.display(), "mirroring server logs to file");
+    }
 
     let pid_file = cfg.data_dir.join("launcher.pid");
-    let _ = std::fs::write(&pid_file, std::process::id().to_string());
+    let stopped_pids = stop_previous_instance(&pid_file, cfg.port).await;
+    if !stopped_pids.is_empty() {
+        tracing::info!(
+            pids = ?stopped_pids,
+            port = cfg.port,
+            "stopped previous 9Router instance"
+        );
+    }
 
     if cfg.host == "0.0.0.0" || cfg.host == "::" {
         tracing::warn!(
@@ -51,18 +67,33 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to bind TCP listener on {bind_addr}"))?;
     let local_addr = listener.local_addr()?;
+    let _ = write_pid_record(&pid_file, local_addr.port());
 
+    let display_host = if cfg.host == "0.0.0.0" || cfg.host == "::" {
+        "localhost".to_string()
+    } else {
+        cfg.host.clone()
+    };
+    let dashboard_url = format!("http://{display_host}:{}/dashboard", local_addr.port());
+
+    let data_dir = cfg.data_dir.clone();
     let state = AppState::new(cfg, db, http, machine);
     let shutdown_notify = std::sync::Arc::clone(&state.shutdown_notify);
     let _bg_refresh =
         ninerouter::auth::background_refresh::spawn_background_token_refresh(state.clone());
+    ninerouter::lifecycle::start_background_lifecycle(state.clone()).await;
     let app = build_router(state);
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         address = %local_addr,
+        dashboard = %dashboard_url,
         "9Router gateway listening"
     );
+
+    if should_open_browser(cli.no_browser, cli.tray) {
+        open_browser_detached(&dashboard_url);
+    }
 
     let serve_res = axum::serve(
         listener,
@@ -72,96 +103,103 @@ async fn main() -> anyhow::Result<()> {
     .await
     .context("HTTP server exited with error");
 
-    let _ = std::fs::remove_file(&pid_file);
+    ninerouter::lifecycle::stop_background_lifecycle().await;
+    ninerouter::server::api::mcp::kill_all_bridges().await;
+    ninerouter::server::api::aux_services::shutdown_aux_children(&data_dir).await;
+    ninerouter::server::api::cli_tools::mitm::stop_mitm_and_cleanup_dns(&data_dir).await;
+    remove_pid_record_if_owner(&pid_file, std::process::id());
     serve_res?;
     tracing::info!("9Router gateway shut down cleanly");
     Ok(())
 }
 
-async fn run_subcommand(cmd: Command) -> anyhow::Result<()> {
+async fn run_subcommand(cmd: Command, data_dir: Option<&Path>) -> anyhow::Result<()> {
     match cmd {
         Command::Connect {
-            url,
+            url_flag,
+            positionals,
             tools,
             api_key,
+            password,
+            save,
+            key_name,
             model,
+            fable,
+            opus,
+            sonnet,
+            haiku,
+            print_env,
+            reset,
+            json,
         } => {
-            let targets: Vec<String> = if tools.is_empty() {
-                vec!["claude".into(), "codex".into(), "opencode".into()]
-            } else {
-                tools
-            };
-            let mut results = Vec::new();
-            for t in &targets {
-                match apply_cli_tool_config(t, &url, api_key.as_deref(), model.as_deref()).await {
-                    Ok(status) => results.push(status),
-                    Err(e) => eprintln!("Failed to configure {t}: {e}"),
-                }
-            }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({ "connected": results }))?
-            );
-            Ok(())
+            run_connect(
+                ConnectArgs {
+                    url_flag,
+                    positionals,
+                    tools,
+                    api_key,
+                    password,
+                    save,
+                    key_name,
+                    model,
+                    fable,
+                    opus,
+                    sonnet,
+                    haiku,
+                    print_env,
+                    reset,
+                    json,
+                },
+                data_dir,
+            )
+            .await
         }
-        Command::Show { tools, json } => {
-            let targets: Vec<&str> = if tools.is_empty() {
-                ALL_CLI_TOOLS.to_vec()
-            } else {
-                tools.iter().map(String::as_str).collect()
-            };
-            let mut statuses = Vec::with_capacity(targets.len());
-            for t in &targets {
-                statuses.push(inspect_cli_tool(t).await);
-            }
-            if json {
-                println!("{}", serde_json::to_string_pretty(&statuses)?);
-            } else {
-                for s in statuses {
-                    let name = s.get("tool").and_then(|v| v.as_str()).unwrap_or("-");
-                    let cfg = s
-                        .get("configured")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let path = s.get("configPath").and_then(|v| v.as_str()).unwrap_or("");
-                    println!(
-                        "{:<14} {:<12} {}",
-                        name,
-                        if cfg { "configured" } else { "unconfigured" },
-                        path
-                    );
-                }
-            }
-            Ok(())
-        }
+        Command::Show {
+            tools,
+            tools_flag,
+            json,
+        } => run_show(tools, tools_flag, json).await,
         Command::Xai {
             action:
                 XaiCommand::Video {
-                    prompt,
+                    prompt_flag,
+                    prompt_pos,
+                    output,
                     model,
+                    duration,
+                    aspect_ratio,
+                    resolution,
+                    image,
+                    timeout,
+                    poll_interval_ms,
                     url,
+                    port,
+                    host,
                     api_key,
+                    json,
                 },
         } => {
-            let endpoint = format!("{}/v1/videos/generations", url.trim_end_matches('/'));
-            let client = reqwest::Client::new();
-            let mut req = client
-                .post(&endpoint)
-                .json(&serde_json::json!({ "model": model, "prompt": prompt }));
-            if let Some(k) = api_key.filter(|s| !s.is_empty()) {
-                req = req.header("Authorization", format!("Bearer {k}"));
-            }
-            let resp = req
-                .send()
-                .await
-                .with_context(|| format!("failed to contact {endpoint}"))?;
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            println!("{text}");
-            if !status.is_success() {
-                anyhow::bail!("video generation failed with HTTP {}", status.as_u16());
-            }
-            Ok(())
+            let prompt = prompt_flag
+                .or(prompt_pos)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("--prompt is required"))?;
+            let base_url = resolve_video_base_url(url.as_deref(), &host, port);
+            run_xai_video(XaiVideoArgs {
+                prompt,
+                output,
+                model,
+                duration,
+                aspect_ratio,
+                resolution,
+                image,
+                timeout_sec: timeout,
+                poll_interval_ms,
+                base_url,
+                api_key,
+                json,
+            })
+            .await
         }
     }
 }

@@ -22,8 +22,9 @@
       <!-- Product -->
       <div class="flex flex-col gap-4">
         <h4 class="font-bold text-white">Product</h4>
+        <a class="text-white/60 hover:text-[#e56a4a] text-sm transition-colors" href="/status">Model Status</a>
         <a class="text-white/60 hover:text-[#e56a4a] text-sm transition-colors" href="#features">Features</a>
-        <a class="text-white/60 hover:text-[#e56a4a] text-sm transition-colors" href="/dashboard">Dashboard</a>
+        <a class="text-white/60 hover:text-[#e56a4a] text-sm transition-colors" href="/dashboard" data-sveltekit-reload>Dashboard</a>
         <a class="text-white/60 hover:text-[#e56a4a] text-sm transition-colors" href="https://github.com/decolua/9router" target="_blank" rel="noopener noreferrer">Changelog</a>
       </div>
 

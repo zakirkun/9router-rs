@@ -3044,11 +3044,81 @@ pub fn looks_like_vision_model(model_id: &str) -> bool {
     VISION_NAME.as_ref().is_some_and(|re| re.is_match(&id))
 }
 
-fn refine(patch: Option<CapsPatch>, model: &str) -> Capabilities {
+fn refine(
+    patch: Option<CapsPatch>,
+    catalog_provider: &str,
+    model: &str,
+    provider: &str,
+    apply_runtime_overrides: bool,
+) -> Capabilities {
     let mut result = match patch {
         Some(p) => p.apply_over_default(),
         None => default_capabilities(),
     };
+
+    if apply_runtime_overrides {
+        // 1. Synced model-catalog.json modalities (strictly additive) & gateway limits
+        if let Some(modalities) = crate::catalog::get_catalog_modalities(catalog_provider, model) {
+            if modalities.vision {
+                result.vision = true;
+            }
+            if modalities.pdf {
+                result.pdf = true;
+            }
+            if modalities.audio_input {
+                result.audio_input = true;
+            }
+            if modalities.video_input {
+                result.video_input = true;
+            }
+        }
+        if let Some(limits) = crate::catalog::get_catalog_limits(catalog_provider, model) {
+            if let Some(cw) = limits.context_window.filter(|&v| v > 0) {
+                result.context_length = Some(cw);
+            }
+            if let Some(mo) = limits.max_output.filter(|&v| v > 0) {
+                result.max_output_tokens = Some(mo);
+            }
+        }
+
+        // 2. User-declared capabilities for custom models (SQLite `customModels` KV)
+        if let Some(declared) = crate::catalog::get_declared_caps(provider, model) {
+            if declared.vision {
+                result.vision = true;
+            }
+            if declared.pdf {
+                result.pdf = true;
+            }
+            if declared.audio_input {
+                result.audio_input = true;
+            }
+            if declared.video_input {
+                result.video_input = true;
+            }
+            if declared.image_output {
+                result.image_output = true;
+            }
+            if declared.audio_output {
+                result.audio_output = true;
+            }
+            if declared.search {
+                result.search = true;
+            }
+            if declared.tools {
+                result.tools = true;
+            }
+            if declared.reasoning {
+                result.reasoning = true;
+            }
+            if let Some(cw) = declared.context_window.filter(|&v| v > 0) {
+                result.context_length = Some(cw);
+            }
+            if let Some(mo) = declared.max_output.filter(|&v| v > 0) {
+                result.max_output_tokens = Some(mo);
+            }
+        }
+    }
+
     if !result.vision && looks_like_vision_model(model) {
         result.vision = true;
     }
@@ -3059,6 +3129,31 @@ fn refine(patch: Option<CapsPatch>, model: &str) -> Capabilities {
 ///
 /// Pass `""` for `provider` when provider-agnostic lookup is desired (mirrors JS `null`/`undefined`).
 pub fn get_capabilities_for_model(provider: &str, model: &str) -> Capabilities {
+    get_capabilities_for_model_inner(provider, model, provider, true)
+}
+
+/// `getCapabilitiesForModel(provider, model, catalogProvider)` with explicit catalog provider key.
+pub fn get_capabilities_for_model_with_catalog(
+    provider: &str,
+    model: &str,
+    catalog_provider: &str,
+) -> Capabilities {
+    get_capabilities_for_model_inner(provider, model, catalog_provider, true)
+}
+
+/// Pure static capability resolution ignoring synced `model-catalog.json` and custom model
+/// overrides — used by `catalog::collect_registry_entries` so repeated syncs compute deltas
+/// against hand-written tables without detaching the live catalog for concurrent requests.
+pub fn get_capabilities_for_model_static(provider: &str, model: &str) -> Capabilities {
+    get_capabilities_for_model_inner(provider, model, provider, false)
+}
+
+fn get_capabilities_for_model_inner(
+    provider: &str,
+    model: &str,
+    catalog_provider: &str,
+    apply_runtime_overrides: bool,
+) -> Capabilities {
     if model.is_empty() {
         return default_capabilities();
     }
@@ -3100,18 +3195,36 @@ pub fn get_capabilities_for_model(provider: &str, model: &str) -> Capabilities {
         .or_else(|| MODEL_CAPABILITIES.get(model))
         .or_else(|| MODEL_CAPABILITIES.get(normalized_model.as_str()))
     {
-        return refine(Some(patch), model);
+        return refine(
+            Some(patch),
+            catalog_provider,
+            model,
+            provider,
+            apply_runtime_overrides,
+        );
     }
 
     // 3. Pattern match (first match wins)
     for &(pattern, patch) in PATTERN_CAPABILITIES {
         if match_pattern(pattern, &normalized_model) || match_pattern(pattern, model) {
-            return refine(Some(patch), model);
+            return refine(
+                Some(patch),
+                catalog_provider,
+                model,
+                provider,
+                apply_runtime_overrides,
+            );
         }
     }
 
-    // 4. Safe floor + vision name heuristic
-    refine(None, model)
+    // 4. Safe floor + catalog/custom caps + vision name heuristic
+    refine(
+        None,
+        catalog_provider,
+        model,
+        provider,
+        apply_runtime_overrides,
+    )
 }
 
 /// `isGemini4Model(model)`.
@@ -3674,5 +3787,68 @@ mod tests {
         assert_eq!(agg.thinking_format.as_deref(), Some("openai"));
         assert_eq!(agg.context_length, Some(400_000));
         assert_eq!(agg.max_output_tokens, Some(128_000));
+    }
+
+    #[test]
+    fn catalog_overlay_precedence_respects_provider_short_circuit() {
+        let _lock = crate::catalog::GLOBAL_CATALOG_TEST_LOCK.blocking_lock();
+        let mut models = indexmap::IndexMap::new();
+        models.insert(
+            "github:claude-sonnet-4".to_string(),
+            crate::catalog::CatalogModalities {
+                vision: true,
+                pdf: true,
+                audio_input: true,
+                video_input: false,
+            },
+        );
+        models.insert(
+            "nvidia:nemotron-3-nano-omni-30b-a3b-reasoning".to_string(),
+            crate::catalog::CatalogModalities {
+                vision: true,
+                pdf: true,
+                audio_input: false,
+                video_input: false,
+            },
+        );
+        let mut providers = indexmap::IndexMap::new();
+        let mut gh_map = indexmap::IndexMap::new();
+        gh_map.insert(
+            "claude-sonnet-4".to_string(),
+            crate::catalog::CatalogLimits {
+                context_window: None,
+                max_output: Some(32_000),
+            },
+        );
+        providers.insert("github".to_string(), gh_map);
+        let mut nv_map = indexmap::IndexMap::new();
+        nv_map.insert(
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning".to_string(),
+            crate::catalog::CatalogLimits {
+                context_window: Some(999_999),
+                max_output: Some(99_999),
+            },
+        );
+        providers.insert("nvidia".to_string(), nv_map);
+
+        crate::catalog::set_catalog_data(crate::catalog::CatalogData {
+            models,
+            providers,
+            prices: indexmap::IndexMap::new(),
+        });
+
+        // Step 3 pattern match receives catalog modalities and limit delta
+        let gh = get_capabilities_for_model("github", "claude-sonnet-4");
+        assert!(gh.audio_input);
+        assert_eq!(gh.max_output_tokens, Some(32_000));
+
+        // Step 1 PROVIDER_CAPABILITIES short-circuits BEFORE catalog overlay
+        let nv =
+            get_capabilities_for_model("nvidia", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning");
+        assert!(!nv.vision);
+        assert_eq!(nv.context_length, Some(128_000));
+        assert_eq!(nv.max_output_tokens, Some(8_192));
+
+        crate::catalog::set_catalog_data(crate::catalog::CatalogData::default());
     }
 }

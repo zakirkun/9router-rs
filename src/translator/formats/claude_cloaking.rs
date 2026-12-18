@@ -16,10 +16,21 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 pub const CLAUDE_TOOL_SUFFIX: &str = "_ide";
 const CLAUDE_CODE_ENTRYPOINT: &str = "cli";
 const CLAUDE_CLI_VERSION_FLOOR: &str = "2.1.337";
+const CLAUDE_CLI_NPM_URL: &str = "https://registry.npmjs.org/@anthropic-ai/claude-code/latest";
+const CLAUDE_CLI_VERSION_TTL_MS: i64 = 6 * 60 * 60 * 1000; // 6 hours
+const CLAUDE_CLI_VERSION_RETRY_MS: i64 = 10 * 60 * 1000; // 10 minutes
+const CLAUDE_CLI_VERSION_TIMEOUT_MS: u64 = 3_000;
+
+const CLAUDE_OAUTH_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
+const ACCOUNT_IDENTITY_TTL_MS: i64 = 12 * 60 * 60 * 1000; // 12 hours
+const ACCOUNT_IDENTITY_RETRY_MS: i64 = 5 * 60 * 1000; // 5 minutes
+const ACCOUNT_IDENTITY_TIMEOUT_MS: u64 = 5_000;
+const MAX_ACCOUNT_IDENTITIES: usize = 2000;
 const BILLING_PREFIX: &str = "x-anthropic-billing-header:";
 const FINGERPRINT_SALT: &str = "59cf53e54c78";
 const FINGERPRINT_POSITIONS: [usize; 3] = [4, 7, 20];
@@ -100,6 +111,8 @@ const ANTHROPIC_BETA_FAST_MODE: &str = "fast-mode-2026-02-01";
 const ANTHROPIC_BETA_AFK_MODE: &str = "afk-mode-2026-01-31";
 
 static VERSION_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\d+\.\d+\.\d+$").ok());
+static CLAUDE_CLI_UA_VER_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"claude-cli/\d+\.\d+\.\d+").ok());
 static CCH_MODEL_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#""model":"[^"]*""#).ok());
 static CCH_MAX_TOKENS_RE: LazyLock<Option<Regex>> =
@@ -367,13 +380,416 @@ fn map_stainless_arch() -> String {
     }
 }
 
-pub fn get_claude_cli_version() -> String {
-    if let Ok(pinned) = std::env::var("CLAUDE_CLI_VERSION") {
-        if VERSION_RE.as_ref().is_some_and(|re| re.is_match(&pinned)) {
-            return pinned;
+// ---- Live Claude Code CLI version (`open-sse/utils/claudeCliVersion.js`) ----
+
+#[derive(Debug, Clone)]
+struct CliVersionCache {
+    fallback: String,
+    current: Option<String>,
+    next_check_at_ms: i64,
+    inflight: bool,
+}
+
+impl CliVersionCache {
+    fn new(floor: &str) -> Self {
+        Self {
+            fallback: floor.to_string(),
+            current: None,
+            next_check_at_ms: 0,
+            inflight: false,
         }
     }
-    CLAUDE_CLI_VERSION_FLOOR.to_string()
+
+    fn effective_version(&self) -> String {
+        if let Some(ref cur) = self.current {
+            if cmp_semver(cur, &self.fallback) == std::cmp::Ordering::Greater {
+                return cur.clone();
+            }
+        }
+        self.fallback.clone()
+    }
+
+    fn record_success(&mut self, version: &str, now: i64) -> bool {
+        if !is_valid_semver(version) {
+            return false;
+        }
+        self.current = Some(version.to_string());
+        self.next_check_at_ms = now + CLAUDE_CLI_VERSION_TTL_MS;
+        self.inflight = false;
+        true
+    }
+
+    fn record_failure(&mut self, now: i64) {
+        self.next_check_at_ms = now + CLAUDE_CLI_VERSION_RETRY_MS;
+        self.inflight = false;
+    }
+
+    fn should_fetch(&self, now: i64) -> bool {
+        !self.inflight && now >= self.next_check_at_ms
+    }
+}
+
+static CLI_VERSION_CACHE: LazyLock<Mutex<CliVersionCache>> =
+    LazyLock::new(|| Mutex::new(CliVersionCache::new(CLAUDE_CLI_VERSION_FLOOR)));
+
+#[derive(Debug, Clone)]
+struct CachedAccountIdentity {
+    uuid: Option<String>,
+    fetched_at_ms: i64,
+    inflight: bool,
+}
+
+static ACCOUNT_IDENTITY_CACHE: LazyLock<Mutex<IndexMap<String, CachedAccountIdentity>>> =
+    LazyLock::new(|| Mutex::new(IndexMap::new()));
+
+fn is_valid_semver(version: &str) -> bool {
+    VERSION_RE.as_ref().is_some_and(|re| re.is_match(version))
+}
+
+fn cmp_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| -> [u64; 3] {
+        let mut out = [0u64; 3];
+        for (slot, part) in out.iter_mut().zip(s.split('.')) {
+            *slot = part.parse::<u64>().unwrap_or(0);
+        }
+        out
+    };
+    parse(a).cmp(&parse(b))
+}
+
+/// Parse `"version"` from an npm registry response (`https://registry.npmjs.org/@anthropic-ai/claude-code/latest`).
+pub fn parse_npm_claude_cli_version(payload: &Value) -> Option<String> {
+    let version = payload.get("version").and_then(Value::as_str)?.trim();
+    if is_valid_semver(version) {
+        Some(version.to_string())
+    } else {
+        None
+    }
+}
+
+fn pinned_claude_cli_version() -> Option<String> {
+    std::env::var("CLAUDE_CLI_VERSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_valid_semver(s))
+}
+
+/// `getClaudeCliVersion()`: env pin > cached live npm version (if > floor) > bundled floor.
+pub fn get_claude_cli_version() -> String {
+    if let Some(pinned) = pinned_claude_cli_version() {
+        return pinned;
+    }
+    CLI_VERSION_CACHE
+        .lock()
+        .map(|c| c.effective_version())
+        .unwrap_or_else(|_| CLAUDE_CLI_VERSION_FLOOR.to_string())
+}
+
+fn record_external_claude_cli_version(version: &str) {
+    if !is_valid_semver(version) {
+        return;
+    }
+    if let Ok(mut cache) = CLI_VERSION_CACHE.lock() {
+        cache.record_success(version, now_ms());
+    }
+}
+
+/// Rewrite `claude-cli/x.y.z` in header values to the active live CLI version
+/// (`applyClaudeCliVersion` in `claudeCliVersion.js:70-85`).
+pub fn apply_claude_cli_version(headers: &mut IndexMap<String, String>) {
+    let version = get_claude_cli_version();
+    if !is_valid_semver(&version) || cmp_semver(&version, "1.0.0") == std::cmp::Ordering::Less {
+        return;
+    }
+    let Some(re) = CLAUDE_CLI_UA_VER_RE.as_ref() else {
+        return;
+    };
+    let replacement = format!("claude-cli/{version}");
+    for val in headers.values_mut() {
+        if val.contains("claude-cli/") {
+            let replaced = re.replace_all(val, replacement.as_str()).into_owned();
+            *val = replaced;
+        }
+    }
+}
+
+async fn fetch_claude_cli_version_from(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let resp = tokio::time::timeout(
+        timeout,
+        client.get(url).header("Accept", "application/json").send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = tokio::time::timeout(timeout, resp.json::<Value>())
+        .await
+        .ok()?
+        .ok()?;
+    parse_npm_claude_cli_version(&body)
+}
+
+async fn refresh_claude_cli_version_from(client: &reqwest::Client, url: &str) -> String {
+    if let Some(pinned) = pinned_claude_cli_version() {
+        return pinned;
+    }
+    let now = now_ms();
+    let should_run = {
+        let Ok(mut cache) = CLI_VERSION_CACHE.lock() else {
+            return get_claude_cli_version();
+        };
+        if !cache.should_fetch(now) {
+            return cache.effective_version();
+        }
+        cache.inflight = true;
+        true
+    };
+    if !should_run {
+        return get_claude_cli_version();
+    }
+
+    let fetched = fetch_claude_cli_version_from(
+        client,
+        url,
+        Duration::from_millis(CLAUDE_CLI_VERSION_TIMEOUT_MS),
+    )
+    .await;
+
+    let done_at = now_ms();
+    if let Ok(mut cache) = CLI_VERSION_CACHE.lock() {
+        match fetched {
+            Some(ref v) => {
+                cache.record_success(v, done_at);
+            }
+            None => {
+                cache.record_failure(done_at);
+            }
+        }
+        return cache.effective_version();
+    }
+    get_claude_cli_version()
+}
+
+// ---- Anthropic OAuth account.uuid lookup (`claudeCloaking.js:751-798`) ----
+
+/// Parse and validate `account.uuid` from `GET https://api.anthropic.com/api/oauth/profile`.
+pub fn parse_claude_account_uuid(profile: &Value) -> Option<String> {
+    let uuid = profile
+        .get("account")
+        .and_then(|a| a.get("uuid"))
+        .and_then(Value::as_str)?
+        .trim();
+    if is_uuid(uuid) {
+        Some(uuid.to_string())
+    } else {
+        None
+    }
+}
+
+fn account_identity_cache_key(credentials: &Credentials) -> Option<String> {
+    if let Some(cid) = credentials
+        .connection_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        return Some(cid.to_string());
+    }
+    credentials.token().map(|tok| {
+        let digest = hex::encode(Sha256::digest(tok.as_bytes()));
+        format!("tok:{digest}")
+    })
+}
+
+fn cache_claude_account_uuid(key: &str, uuid: Option<String>, fetched_at_ms: i64) {
+    if let Ok(mut cache) = ACCOUNT_IDENTITY_CACHE.lock() {
+        let prev_uuid = cache.get(key).and_then(|e| e.uuid.clone());
+        let resolved = uuid.or(prev_uuid);
+        if cache.len() >= MAX_ACCOUNT_IDENTITIES && !cache.contains_key(key) {
+            cache.shift_remove_index(0);
+        }
+        cache.insert(
+            key.to_string(),
+            CachedAccountIdentity {
+                uuid: resolved,
+                fetched_at_ms,
+                inflight: false,
+            },
+        );
+    }
+}
+
+fn lookup_cached_claude_account_uuid(credentials: &Credentials) -> Option<String> {
+    if let Some(prefetched) = credentials
+        .psd_str("_claudeAccountUuid")
+        .map(str::trim)
+        .filter(|s| is_uuid(s))
+    {
+        if let Some(key) = account_identity_cache_key(credentials) {
+            cache_claude_account_uuid(&key, Some(prefetched.to_string()), now_ms());
+        }
+        return Some(prefetched.to_string());
+    }
+
+    let cache = ACCOUNT_IDENTITY_CACHE.lock().ok()?;
+    if let Some(cid) = credentials
+        .connection_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(uuid) = cache.get(cid).and_then(|e| e.uuid.as_ref()) {
+            return Some(uuid.clone());
+        }
+    }
+    if let Some(tok) = credentials.token() {
+        let tok_key = format!("tok:{}", hex::encode(Sha256::digest(tok.as_bytes())));
+        if let Some(uuid) = cache.get(&tok_key).and_then(|e| e.uuid.as_ref()) {
+            return Some(uuid.clone());
+        }
+    }
+    None
+}
+
+async fn fetch_claude_account_uuid_from(
+    client: &reqwest::Client,
+    profile_url: &str,
+    access_token: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let ua = format!(
+        "claude-cli/{} (external, {CLAUDE_CODE_ENTRYPOINT})",
+        get_claude_cli_version()
+    );
+    let resp = tokio::time::timeout(
+        timeout,
+        client
+            .get(profile_url)
+            .header("Authorization", format!("Bearer {access_token}"))
+            .header("Accept", "application/json")
+            .header("anthropic-beta", ANTHROPIC_BETA_OAUTH)
+            .header("anthropic-version", "2023-06-01")
+            .header("User-Agent", ua)
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let profile = tokio::time::timeout(timeout, resp.json::<Value>())
+        .await
+        .ok()?
+        .ok()?;
+    parse_claude_account_uuid(&profile)
+}
+
+async fn ensure_claude_account_identity_from(
+    client: &reqwest::Client,
+    profile_url: &str,
+    credentials: &Credentials,
+) -> Option<String> {
+    let access_token = credentials.token().filter(|t| t.contains("sk-ant-oat"))?;
+    let key = account_identity_cache_key(credentials)?;
+    let now = now_ms();
+
+    {
+        let Ok(mut cache) = ACCOUNT_IDENTITY_CACHE.lock() else {
+            return None;
+        };
+        if let Some(entry) = cache.get(&key) {
+            if entry.inflight {
+                return entry.uuid.clone();
+            }
+            if entry.uuid.is_some() && now - entry.fetched_at_ms < ACCOUNT_IDENTITY_TTL_MS {
+                return entry.uuid.clone();
+            }
+            if entry.uuid.is_none() && now - entry.fetched_at_ms < ACCOUNT_IDENTITY_RETRY_MS {
+                return None;
+            }
+        }
+        let prev_uuid = cache.get(&key).and_then(|e| e.uuid.clone());
+        let prev_ts = cache.get(&key).map(|e| e.fetched_at_ms).unwrap_or(0);
+        cache.insert(
+            key.clone(),
+            CachedAccountIdentity {
+                uuid: prev_uuid,
+                fetched_at_ms: prev_ts,
+                inflight: true,
+            },
+        );
+    }
+
+    let fetched = fetch_claude_account_uuid_from(
+        client,
+        profile_url,
+        access_token,
+        Duration::from_millis(ACCOUNT_IDENTITY_TIMEOUT_MS),
+    )
+    .await;
+    cache_claude_account_uuid(&key, fetched, now_ms());
+    ACCOUNT_IDENTITY_CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&key).and_then(|e| e.uuid.clone()))
+}
+
+fn maybe_spawn_background_identity_and_version_refresh(credentials: &Credentials) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+
+    // Sync prefetched CLI version from `chat_core.rs` if present; otherwise refresh in background when stale.
+    if let Some(prefetched_ver) = credentials.psd_str("_claudeCliVersion") {
+        record_external_claude_cli_version(prefetched_ver);
+    } else if pinned_claude_cli_version().is_none() {
+        let needs_ver = CLI_VERSION_CACHE
+            .lock()
+            .is_ok_and(|c| c.should_fetch(now_ms()));
+        if needs_ver {
+            handle.spawn(async move {
+                if let Ok(client) = reqwest::Client::builder().build() {
+                    let _ = refresh_claude_cli_version_from(&client, CLAUDE_CLI_NPM_URL).await;
+                }
+            });
+        }
+    }
+
+    // If `chat_core.rs` didn't already supply `_claudeAccountUuid`, warm the profile cache non-blockingly.
+    if credentials.psd_str("_claudeAccountUuid").is_none() && is_claude_oauth_token(credentials) {
+        if let Some(key) = account_identity_cache_key(credentials) {
+            let now = now_ms();
+            let needs_uuid =
+                ACCOUNT_IDENTITY_CACHE
+                    .lock()
+                    .is_ok_and(|cache| match cache.get(&key) {
+                        None => true,
+                        Some(e) if e.inflight => false,
+                        Some(e) if e.uuid.is_some() => {
+                            now - e.fetched_at_ms >= ACCOUNT_IDENTITY_TTL_MS
+                        }
+                        Some(e) => now - e.fetched_at_ms >= ACCOUNT_IDENTITY_RETRY_MS,
+                    });
+            if needs_uuid {
+                let creds_clone = credentials.clone();
+                handle.spawn(async move {
+                    if let Ok(client) = reqwest::Client::builder().build() {
+                        let _ = ensure_claude_account_identity_from(
+                            &client,
+                            CLAUDE_OAUTH_PROFILE_URL,
+                            &creds_clone,
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+    }
 }
 
 // ---- xxHash64 & CCH / Build hash ----
@@ -1032,9 +1448,15 @@ pub fn apply_claude_request_headers(
         .or_else(|| credentials.psd_str("baseUrl"))
         .unwrap_or("");
     let official_anthropic = provider == "claude" || is_official_anthropic_base(base_url);
+    if let Some(prefetched_ver) = credentials.psd_str("_claudeCliVersion") {
+        record_external_claude_cli_version(prefetched_ver);
+    }
     if official_anthropic {
+        // Claude Code 2.1.337 sends application/json even for stream:true requests;
+        // Anthropic selects SSE from the body, not from Accept.
         headers.insert("Accept".into(), "application/json".into());
         headers.insert("Accept-Encoding".into(), "gzip, deflate, br, zstd".into());
+        apply_claude_cli_version(headers);
     }
     headers.insert(
         "Anthropic-Beta".into(),
@@ -1280,7 +1702,8 @@ fn connection_identity(credentials: &Credentials) -> (String, String) {
         .or_else(|| credentials.access_token_str())
         .unwrap_or("");
     let device_id = hex::encode(Sha256::digest(format!("claude-device:{seed}").as_bytes()));
-    let account_uuid = derive_uuid(&format!("claude-account:{seed}"));
+    let account_uuid = lookup_cached_claude_account_uuid(credentials)
+        .unwrap_or_else(|| derive_uuid(&format!("claude-account:{seed}")));
     (device_id, account_uuid)
 }
 
@@ -1424,6 +1847,11 @@ pub fn finalize_claude_request(
     if !is_claude_oauth_token(credentials) {
         return body;
     }
+
+    if let Some(prefetched_ver) = credentials.psd_str("_claudeCliVersion") {
+        record_external_claude_cli_version(prefetched_ver);
+    }
+    maybe_spawn_background_identity_and_version_refresh(credentials);
 
     let stripped = strip_billing_header(body);
     let with_prompt = ensure_claude_identity_prompt(stripped);
@@ -2101,5 +2529,118 @@ mod tests {
             headers.get("Anthropic-Beta").map(String::as_str),
             Some("claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,mid-conversation-system-2026-04-07,mid-conversation-tool-changes-2026-07-01,per-turn-control-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,advanced-tool-use-2025-11-20,effort-2025-11-24,fast-mode-2026-02-01,extended-cache-ttl-2025-04-11")
         );
+    }
+
+    #[test]
+    fn npm_claude_cli_version_parsing_and_floor_guards() {
+        assert_eq!(
+            parse_npm_claude_cli_version(&json!({ "version": "2.4.12" })),
+            Some("2.4.12".to_string())
+        );
+        assert_eq!(
+            parse_npm_claude_cli_version(&json!({ "version": "2.4.12-beta.1" })),
+            None
+        );
+        assert_eq!(
+            parse_npm_claude_cli_version(&json!({ "version": "" })),
+            None
+        );
+
+        let mut cache = CliVersionCache::new("2.1.337");
+        assert_eq!(cache.effective_version(), "2.1.337");
+        // Never downgrade below floor
+        assert!(cache.record_success("2.1.100", 1000));
+        assert_eq!(cache.effective_version(), "2.1.337");
+        // Newer version takes precedence and respects 6h TTL
+        assert!(cache.record_success("2.5.0", 2000));
+        assert_eq!(cache.effective_version(), "2.5.0");
+        assert!(!cache.should_fetch(2000 + CLAUDE_CLI_VERSION_TTL_MS - 1));
+        assert!(cache.should_fetch(2000 + CLAUDE_CLI_VERSION_TTL_MS));
+    }
+
+    #[tokio::test]
+    async fn claude_account_uuid_fetches_caches_and_populates_metadata_user_id() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let real_uuid = "11111111-2222-4333-8444-555555555555";
+        let app = Router::new()
+            .route(
+                "/api/oauth/profile",
+                get(move || {
+                    let h = Arc::clone(&hits_clone);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "account": { "uuid": real_uuid } }))
+                    }
+                }),
+            )
+            .route(
+                "/npm/latest",
+                get(|| async { Json(json!({ "version": "2.6.99" })) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let profile_url = format!("http://{addr}/api/oauth/profile");
+        let npm_url = format!("http://{addr}/npm/latest");
+
+        // Verify live npm fetch parsing against local mock registry
+        let live_ver = fetch_claude_cli_version_from(&client, &npm_url, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(live_ver, "2.6.99");
+
+        // Verify account UUID lookup, caching (second call hits cache), and metadata.user_id injection
+        let creds = Credentials {
+            connection_id: Some("conn-unit-profile-cache-test".into()),
+            access_token: Some(crate::secret::Secret::new("sk-ant-oat01-live-test")),
+            ..Credentials::default()
+        };
+        let first = ensure_claude_account_identity_from(&client, &profile_url, &creds).await;
+        assert_eq!(first.as_deref(), Some(real_uuid));
+        let second = ensure_claude_account_identity_from(&client, &profile_url, &creds).await;
+        assert_eq!(second.as_deref(), Some(real_uuid));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "second lookup must serve from 12h cache"
+        );
+
+        let body = json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 1024,
+            "messages": [{ "role": "user", "content": "Verify real account uuid" }]
+        });
+        let finalized = finalize_claude_request(body, "claude", Format::Claude, &creds);
+        let user_id_str = finalized["metadata"]["user_id"].as_str().unwrap();
+        let user_id: Value = serde_json::from_str(user_id_str).unwrap();
+        assert_eq!(user_id["account_uuid"], json!(real_uuid));
+
+        // Unreachable profile falls back cleanly to deterministic UUID derivation
+        let offline_creds = Credentials {
+            connection_id: Some("conn-unit-profile-offline-fallback".into()),
+            access_token: Some(crate::secret::Secret::new("sk-ant-oat01-offline")),
+            ..Credentials::default()
+        };
+        let fallback_res = ensure_claude_account_identity_from(
+            &client,
+            "http://127.0.0.1:1/unreachable",
+            &offline_creds,
+        )
+        .await;
+        assert_eq!(fallback_res, None);
+        let (_, derived) = connection_identity(&offline_creds);
+        assert!(is_uuid(&derived));
+
+        server.abort();
     }
 }

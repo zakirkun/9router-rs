@@ -19,14 +19,16 @@ pub fn parse_sse_line(line: &str, format: Option<Format>) -> Option<ParsedLine> 
     if line.is_empty() {
         return None;
     }
-    if format == Some(Format::Ollama) {
+    if matches!(format, Some(Format::Ollama | Format::CommandCode)) {
         let trimmed = line.trim();
         if trimmed.starts_with('{') {
             return serde_json::from_str::<Value>(trimmed)
                 .ok()
                 .map(ParsedLine::Json);
         }
-        return None;
+        if format == Some(Format::Ollama) {
+            return None;
+        }
     }
     let rest = line.strip_prefix("data:")?;
     let data = rest.trim();

@@ -236,6 +236,8 @@ pub async fn patch_settings(State(state): State<AppState>, body_bytes: Bytes) ->
     let update_proxy = body.contains_key("outboundProxyEnabled")
         || body.contains_key("outboundProxyUrl")
         || body.contains_key("outboundNoProxy");
+    let update_auto_ping =
+        body.contains_key("claudeAutoPing") || body.contains_key("codexAutoPing");
 
     match state.db.update_settings(body).await {
         Ok(updated) => {
@@ -244,6 +246,9 @@ pub async fn patch_settings(State(state): State<AppState>, body_bytes: Bytes) ->
             }
             if update_proxy {
                 state.http.apply_settings_proxy(&updated);
+            }
+            if update_auto_ping {
+                crate::lifecycle::reconfigure_quota_auto_ping(state.clone()).await;
             }
             json_response(
                 200,

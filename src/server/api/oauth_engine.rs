@@ -45,6 +45,21 @@ const GOOGLE_CLI_CLIENT_SECRET: &str = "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";
 const GOOGLE_AI_PLAN_CLIENT_ID: &str =
     "680186431664-n77kagmc2shlutibutg718vdv027dpl1.apps.googleusercontent.com";
 const GOOGLE_AI_PLAN_CLIENT_SECRET: &str = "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";
+const IFLOW_CLIENT_ID: &str = "10009311001";
+const IFLOW_CLIENT_SECRET: &str = "4Z3YjXycVsQvyGF1etiNlIBB4RsqSDtW";
+
+/// Public CLI OAuth client `(client_id, client_secret)` fallbacks for providers whose
+/// credentials are stripped from `assets/registry.json` (`open-sse/providers/shared.js`,
+/// `registry/{antigravity,gemini-cli,gemini,google-ai-plan,iflow}.js`).
+pub(crate) fn fallback_oauth_client(provider: &str) -> Option<(&'static str, &'static str)> {
+    match provider {
+        "antigravity" => Some((ANTIGRAVITY_CLIENT_ID, ANTIGRAVITY_CLIENT_SECRET)),
+        "gemini-cli" | "gemini" => Some((GOOGLE_CLI_CLIENT_ID, GOOGLE_CLI_CLIENT_SECRET)),
+        "google-ai-plan" => Some((GOOGLE_AI_PLAN_CLIENT_ID, GOOGLE_AI_PLAN_CLIENT_SECRET)),
+        "iflow" => Some((IFLOW_CLIENT_ID, IFLOW_CLIENT_SECRET)),
+        _ => None,
+    }
+}
 const GOOGLE_AI_PLAN_QUOTA_SCOPE: &str =
     "https://www.googleapis.com/auth/generative-language.peruserquota";
 
@@ -3999,11 +4014,11 @@ async fn exchange_tokens(
         "iflow" => {
             let token_url =
                 oauth_str("iflow", "tokenUrl").unwrap_or("https://iflow.cn/oauth/token");
-            let cid = oauth_str("iflow", "clientId").unwrap_or("10009311001");
+            let cid = oauth_str("iflow", "clientId").unwrap_or(IFLOW_CLIENT_ID);
             let csec = registry::transport("iflow")
                 .and_then(|t| t.client_secret.as_deref())
                 .or_else(|| oauth_str("iflow", "clientSecret"))
-                .unwrap_or("");
+                .unwrap_or(IFLOW_CLIENT_SECRET);
             let basic = base64::engine::general_purpose::STANDARD
                 .encode(format!("{cid}:{csec}").as_bytes());
             let client = state.http.client_for(token_url, None)?;

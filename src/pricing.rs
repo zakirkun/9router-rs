@@ -11,17 +11,17 @@ const PRICING_SNAPSHOT: &str = include_str!("../assets/pricing.json");
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct LongContextTier {
     pub threshold: f64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_1h: Option<f64>,
 }
 
@@ -32,13 +32,13 @@ pub struct ModelPricing {
     pub input: f64,
     #[serde(default)]
     pub output: f64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_1h: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_context: Option<LongContextTier>,
@@ -129,11 +129,13 @@ pub fn match_pattern(pattern: &str, model: &str) -> bool {
     true
 }
 
-/// Resolve built-in pricing via the 4-step fallback chain (`getPricingForModel`):
-/// 1. `PROVIDER_PRICING[provider][model]`
+/// Resolve pricing via the reference fallback chain
+/// (`open-sse/providers/pricing.js` + `src/lib/db/repos/pricingRepo.js`):
+/// 1. `PROVIDER_PRICING[provider][model]` (authoritative hand-written gateway price)
 /// 2. Free namespace (`ZERO_PRICING`)
-/// 3. `MODEL_PRICING[base_model]` / `MODEL_PRICING[model]`
-/// 4. `PATTERN_PRICING` glob match
+/// 3. Synced `model-catalog.json` price (`catalog::get_catalog_pricing`)
+/// 4. `MODEL_PRICING[base_model]` / `MODEL_PRICING[model]`
+/// 5. `PATTERN_PRICING` glob match
 pub fn resolve_default_pricing(provider: Option<&str>, model: &str) -> Option<ModelPricing> {
     if model.is_empty() {
         return None;
@@ -145,6 +147,11 @@ pub fn resolve_default_pricing(provider: Option<&str>, model: &str) -> Option<Mo
     }
     if is_free_model(model) {
         return Some(ModelPricing::zero());
+    }
+    if let Some(p) = provider.filter(|s| !s.is_empty()) {
+        if let Some(synced) = crate::catalog::get_catalog_pricing(p, model) {
+            return Some(synced);
+        }
     }
     let base_model = model.rsplit('/').next().unwrap_or(model);
     if let Some(m) = TABLE.model_pricing.get(base_model) {
@@ -159,6 +166,11 @@ pub fn resolve_default_pricing(provider: Option<&str>, model: &str) -> Option<Mo
         }
     }
     None
+}
+
+/// Alias for [`resolve_default_pricing`] matching `getPricingForModel` / `get_model_pricing`.
+pub fn get_model_pricing(provider: Option<&str>, model: &str) -> Option<ModelPricing> {
+    resolve_default_pricing(provider, model)
 }
 
 fn tok_f(tokens: &Map<String, Value>, a: &str, b: Option<&str>) -> f64 {
@@ -281,5 +293,60 @@ mod tests {
         // 0.2M * 0.50 ($0.10) + 0.1M * 2.50 ($0.25) = $0.35
         let lc_cost = calculate_cost_from_tokens(&lc_toks, &haiku);
         assert!((lc_cost - 0.35).abs() < 1e-6, "got {lc_cost}");
+    }
+
+    #[test]
+    fn catalog_pricing_override_respects_precedence() {
+        let _lock = crate::catalog::GLOBAL_CATALOG_TEST_LOCK.blocking_lock();
+        let mut prices = indexmap::IndexMap::new();
+        prices.insert(
+            "openai:gpt-4o".to_string(),
+            ModelPricing {
+                input: 1.99,
+                output: 7.99,
+                cached: Some(0.5),
+                reasoning: Some(7.99),
+                cache_creation: None,
+                cache_creation_1h: None,
+                long_context: None,
+            },
+        );
+        prices.insert(
+            "minimax:minimax-m4".to_string(),
+            ModelPricing {
+                input: 99.0,
+                output: 99.0,
+                ..ModelPricing::default()
+            },
+        );
+        prices.insert(
+            "cline:deepseek-chat".to_string(),
+            ModelPricing {
+                input: 5.0,
+                output: 10.0,
+                ..ModelPricing::default()
+            },
+        );
+        crate::catalog::set_catalog_data(crate::catalog::CatalogData {
+            models: indexmap::IndexMap::new(),
+            providers: indexmap::IndexMap::new(),
+            prices,
+        });
+
+        // Synced catalog overrides static MODEL_PRICING
+        let synced = get_model_pricing(Some("openai"), "gpt-4o").unwrap();
+        assert!((synced.input - 1.99).abs() < 1e-9);
+        assert!((synced.output - 7.99).abs() < 1e-9);
+
+        // Hand-written PROVIDER_PRICING stays authoritative over synced catalog
+        let prov = get_model_pricing(Some("minimax"), "MiniMax-M4").unwrap();
+        assert!((prov.input - 0.80).abs() < 1e-9);
+
+        // Free model namespaces stay $0 even if catalog has an entry for base id
+        let free = get_model_pricing(Some("cline"), "cline-free/deepseek-chat").unwrap();
+        assert_eq!(free.input, 0.0);
+        assert_eq!(free.output, 0.0);
+
+        crate::catalog::set_catalog_data(crate::catalog::CatalogData::default());
     }
 }

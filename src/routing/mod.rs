@@ -7,3 +7,4 @@ pub mod credentials;
 pub mod fallback;
 pub mod key_access;
 pub mod model;
+pub mod quota_guard;

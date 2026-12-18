@@ -7,6 +7,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod auth;
+pub mod catalog;
 pub mod cli;
 pub mod config;
 pub mod db;
@@ -14,6 +15,8 @@ pub mod error;
 pub mod executor;
 pub mod formats;
 pub mod handlers;
+pub mod lifecycle;
+pub mod mitm;
 pub mod pricing;
 pub mod registry;
 pub mod routing;

@@ -8,26 +8,80 @@
 use crate::executor::default::RefreshedCredentials;
 use crate::executor::refresh_lock::{is_unrecoverable_refresh_error, with_dedup_refresh};
 use crate::executor::{ExecutorError, HttpClients};
+use crate::formats::Format;
 use crate::secret::Secret;
 use crate::translator::concerns::codex_schema::normalize_codex_tools;
-use crate::translator::concerns::web_tools::apply_opencode_fingerprint_tools;
+use crate::translator::concerns::web_tools::apply_opencode_fingerprint_tools_opts;
+use crate::translator::formats::gemini::{
+    clean_json_schema_for_antigravity, get_gemini_thought_signature_sync,
+    normalize_gemini_contents, DEFAULT_THINKING_AG_SIGNATURE,
+    DEFAULT_THINKING_GEMINI_CLI_SIGNATURE, DEFAULT_THINKING_VERTEX_SIGNATURE,
+};
+use crate::translator::formats::responses_api::{
+    clamp_responses_call_id, coerce_responses_arguments, coerce_responses_output,
+    normalize_responses_input,
+};
 use crate::translator::formats::session::{resolve_session_id, to_numeric_session_id, SessionOpts};
 use crate::types::Credentials;
 use base64::Engine;
+use bytes::Bytes;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use indexmap::IndexMap;
 use jsonwebtoken::{Algorithm, EncodingKey, Header as JwtHeader};
 use regex::Regex;
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Build a synthetic `reqwest::Response` without panicking.
+pub(crate) fn build_synthetic_response(
+    status: u16,
+    headers: &HeaderMap,
+    body: reqwest::Body,
+) -> reqwest::Response {
+    let mut builder = axum::http::Response::builder().status(status);
+    if let Some(map) = builder.headers_mut() {
+        for (k, v) in headers {
+            map.append(k.clone(), v.clone());
+        }
+    }
+    let http_resp = builder
+        .body(body)
+        .unwrap_or_else(|_| axum::http::Response::new(reqwest::Body::from("")));
+    reqwest::Response::from(http_resp)
+}
+
+/// Build a synthetic JSON `reqwest::Response`.
+pub(crate) fn build_synthetic_json_response(status: u16, body: &Value) -> reqwest::Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let payload = serde_json::to_string(body).unwrap_or_else(|_| "{}".to_string());
+    build_synthetic_response(status, &headers, reqwest::Body::from(payload))
+}
+
+/// Strip a trailing thinking suffix `model(level)` (`baseModelId`).
+pub(crate) fn strip_thinking_suffix(model: &str) -> &str {
+    let trimmed = model.trim();
+    if let Some(open) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') && !trimmed[open + 1..trimmed.len() - 1].contains('(') {
+            return trimmed[..open].trim();
+        }
+    }
+    trimmed
+}
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -90,6 +144,58 @@ pub fn parse_vertex_adc_json(api_key: Option<&str>) -> Option<VertexAdcJson> {
 
 static VERTEX_TOKEN_CACHE: LazyLock<Mutex<HashMap<String, (String, i64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static VERTEX_PROJECT_ID_CACHE: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static VERTEX_PROJECT_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"projects/([^/]+)/").ok());
+
+/// Resolve GCP `project_id` from a raw Vertex API key via `__probe__:generateContent` (`vertex.js` L36-50).
+pub async fn resolve_vertex_project_id(clients: &HttpClients, api_key: &str) -> Option<String> {
+    if api_key.is_empty() {
+        return None;
+    }
+    if let Ok(guard) = VERTEX_PROJECT_ID_CACHE.lock() {
+        if let Some(pid) = guard.get(api_key) {
+            return Some(pid.clone());
+        }
+    }
+    let url = format!(
+        "https://aiplatform.googleapis.com/v1/publishers/google/models/__probe__:generateContent?key={api_key}"
+    );
+    let client = clients.client_for(&url, None).ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let json: Value = resp.json().await.ok()?;
+    let msg = json
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|v| v.get("error"))
+        .or_else(|| json.get("error"))
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)?;
+    let pid = VERTEX_PROJECT_RE
+        .as_ref()?
+        .captures(msg)?
+        .get(1)?
+        .as_str()
+        .to_string();
+    if !pid.is_empty() {
+        if let Ok(mut guard) = VERTEX_PROJECT_ID_CACHE.lock() {
+            guard.insert(api_key.to_string(), pid.clone());
+        }
+        return Some(pid);
+    }
+    None
+}
 
 #[derive(Serialize)]
 struct GoogleJwtClaims<'a> {
@@ -482,6 +588,187 @@ pub fn parse_codebuddy_error(body_text: &str) -> Option<(u16, String, Option<i64
     Some((429, out_msg, resets_at_ms))
 }
 
+/// Pure SSE line-normalizer for CodeBuddy streams (`open-sse/utils/codebuddyStream.js`).
+/// Rewrites empty `finish_reason: ""` to `null` and injects a synthetic terminal finish
+/// chunk before `data: [DONE]` when open choices were never closed by upstream.
+#[derive(Default)]
+pub struct CodeBuddyStreamNormalizer {
+    open_choices: IndexMap<i64, bool>,
+    finished_choices: HashSet<i64>,
+    buffer: String,
+    last_chunk: Option<Value>,
+    usage: Option<Value>,
+    error_seen: bool,
+    done_seen: bool,
+}
+
+impl CodeBuddyStreamNormalizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.buffer.push_str(&String::from_utf8_lossy(bytes));
+        while let Some(pos) = self.buffer.find('\n') {
+            let line = self.buffer[..pos].to_string();
+            self.buffer.drain(..=pos);
+            self.process_line(&line, &mut out);
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.buffer.is_empty() {
+            let tail = std::mem::take(&mut self.buffer);
+            self.process_line(&tail, &mut out);
+        }
+        out
+    }
+
+    fn process_line(&mut self, raw_line: &str, out: &mut Vec<u8>) {
+        if self.done_seen {
+            return;
+        }
+        let mut line = raw_line.to_string();
+        let trimmed = line.trim();
+        if trimmed == "event: error" {
+            self.error_seen = true;
+        }
+        if let Some(rest) = trimmed.strip_prefix("data:") {
+            let data = rest.trim();
+            if data == "[DONE]" {
+                self.done_seen = true;
+                if !self.error_seen && !self.open_choices.is_empty() {
+                    let choices: Vec<Value> = self
+                        .open_choices
+                        .iter()
+                        .map(|(&index, &tool_seen)| {
+                            json!({
+                                "index": index,
+                                "delta": {},
+                                "finish_reason": if tool_seen { "tool_calls" } else { "stop" },
+                            })
+                        })
+                        .collect();
+                    let mut terminal = Map::new();
+                    if let Some(last) = self.last_chunk.as_ref() {
+                        if let Some(id) = last.get("id") {
+                            terminal.insert("id".into(), id.clone());
+                        }
+                        if let Some(model) = last.get("model") {
+                            terminal.insert("model".into(), model.clone());
+                        }
+                        if let Some(created) = last.get("created") {
+                            terminal.insert("created".into(), created.clone());
+                        }
+                    }
+                    terminal.insert("object".into(), json!("chat.completion.chunk"));
+                    terminal.insert("choices".into(), Value::Array(choices));
+                    if let Some(u) = self.usage.as_ref() {
+                        terminal.insert("usage".into(), u.clone());
+                    }
+                    if let Ok(s) = serde_json::to_string(&Value::Object(terminal)) {
+                        out.extend_from_slice(format!("data: {s}\n\n").as_bytes());
+                    }
+                }
+                out.extend_from_slice(b"data: [DONE]\n\n");
+                return;
+            }
+            if let Ok(mut chunk) = serde_json::from_str::<Value>(data) {
+                if chunk.get("error").is_some_and(|v| !v.is_null())
+                    || chunk.get("type").and_then(Value::as_str) == Some("error")
+                {
+                    self.error_seen = true;
+                }
+                if let Some(u) = chunk.get("usage").filter(|v| !v.is_null()) {
+                    self.usage = Some(u.clone());
+                }
+                let mut changed = false;
+                let mut record_last = false;
+                if let Some(choices) = chunk.get_mut("choices").and_then(Value::as_array_mut) {
+                    for (pos, choice) in choices.iter_mut().enumerate() {
+                        let Some(co) = choice.as_object_mut() else {
+                            continue;
+                        };
+                        let index = co
+                            .get("index")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(pos as i64);
+                        if co.get("finish_reason").and_then(Value::as_str) == Some("") {
+                            co.insert("finish_reason".into(), Value::Null);
+                            changed = true;
+                        }
+                        let has_finish = co
+                            .get("finish_reason")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty());
+                        if has_finish {
+                            self.finished_choices.insert(index);
+                            self.open_choices.shift_remove(&index);
+                        } else if co.get("delta").is_some_and(|d| d.is_object())
+                            && !self.finished_choices.contains(&index)
+                        {
+                            let has_tool = co
+                                .get("delta")
+                                .and_then(|d| d.get("tool_calls"))
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty());
+                            let prev = self.open_choices.get(&index).copied().unwrap_or(false);
+                            self.open_choices.insert(index, has_tool || prev);
+                            record_last = true;
+                        }
+                    }
+                }
+                if record_last {
+                    self.last_chunk = Some(chunk.clone());
+                }
+                if changed {
+                    if let Ok(s) = serde_json::to_string(&chunk) {
+                        line = format!("data: {s}");
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+}
+
+/// Wrap a CodeBuddy SSE `reqwest::Response` through `CodeBuddyStreamNormalizer`.
+pub fn normalize_codebuddy_sse_stream(response: reqwest::Response) -> reqwest::Response {
+    let status = response.status().as_u16();
+    let mut headers = response.headers().clone();
+    headers.remove(reqwest::header::CONTENT_LENGTH);
+    headers.remove(reqwest::header::CONTENT_ENCODING);
+    let mut upstream = response.bytes_stream();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    tokio::spawn(async move {
+        let mut norm = CodeBuddyStreamNormalizer::new();
+        while let Some(item) = upstream.next().await {
+            match item {
+                Ok(chunk) => {
+                    let out = norm.push_bytes(&chunk);
+                    if !out.is_empty() && tx.send(Ok(Bytes::from(out))).await.is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                    return;
+                }
+            }
+        }
+        let tail = norm.finish();
+        if !tail.is_empty() {
+            let _ = tx.send(Ok(Bytes::from(tail))).await;
+        }
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    build_synthetic_response(status, &headers, reqwest::Body::wrap_stream(stream))
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // iFlow HMAC-SHA256 Signing & Stream Options
 // ─────────────────────────────────────────────────────────────────────────────
@@ -543,14 +830,14 @@ pub fn apply_mistral_vibe_metadata(body: &mut Value) {
     }
 }
 
-/// True when a Kimi API key is a Moonshot Platform key (`sk-...`, non-OAuth coding token).
+/// True when a Kimi API key is a Moonshot Platform key (non-empty and not `sk-kimi-*`, `kimi.js`).
 pub fn is_kimi_platform_api_key(credentials: &Credentials) -> bool {
     if credentials.auth_type.as_deref() != Some("apikey") {
         return false;
     }
     credentials
         .api_key_str()
-        .is_some_and(|k| k.starts_with("sk-") && !k.starts_with("sk-kimi-"))
+        .is_some_and(|k| !k.is_empty() && !k.starts_with("sk-kimi-"))
 }
 
 /// Detect MiniMax Code 402/403 quota/balance messages that should remap to HTTP 429 failover.
@@ -575,6 +862,46 @@ pub fn is_minimax_quota_error(status: u16, text: &str) -> bool {
     ]
     .iter()
     .any(|kw| lower.contains(kw) || text.contains(kw))
+}
+
+/// Remap MiniMax Code quota 402/403 responses to HTTP 429 BEFORE `chat_core` sees them so
+/// single-use OAuth refresh tokens are never burned on balance refusals (`minimax-code.js` L16-43).
+pub async fn normalize_minimax_quota_response(response: reqwest::Response) -> reqwest::Response {
+    let status = response.status().as_u16();
+    if status != 402 && status != 403 {
+        return response;
+    }
+    let mut headers = response.headers().clone();
+    headers.remove(reqwest::header::CONTENT_LENGTH);
+    headers.remove(reqwest::header::CONTENT_ENCODING);
+    let text = response.text().await.unwrap_or_default();
+    if !is_minimax_quota_error(status, &text) {
+        return build_synthetic_response(status, &headers, reqwest::Body::from(text));
+    }
+    let msg = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .or_else(|| v.get("message"))
+                .or_else(|| v.get("msg"))
+                .or_else(|| v.get("base_resp").and_then(|b| b.get("status_msg")))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| text.trim().to_string());
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let body = json!({
+        "type": "error",
+        "error": {
+            "type": "rate_limit_error",
+            "message": format!("usage limit reached: {msg}"),
+        }
+    });
+    build_synthetic_response(429, &headers, reqwest::Body::from(body.to_string()))
 }
 
 const MIMO_SYSTEM_MARKER: &str =
@@ -681,18 +1008,76 @@ pub async fn bootstrap_mimo_free_jwt(clients: &HttpClients) -> Option<String> {
     Some(jwt)
 }
 
-/// Generate a valid OpenCode v2 `ses_<12-hex><14-base62>` session id (`opencode.js`).
-pub fn generate_opencode_session_id() -> String {
-    const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-    let inv = !(now_ms.wrapping_mul(0x1000).wrapping_add(1)) & ((1u64 << 48) - 1);
+static OPENCODE_SESSION_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$").ok());
+static OPENCODE_V2_UA_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)^opencode/[a-z0-9-]+/(\d+)\.\d+\.\d+/[a-z0-9-]+$").ok());
+static OPENCODE_V1_UA_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)opencode/(\d+)\.(\d+)(?:\.(\d+))?").ok());
+
+const OPENCODE_BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const OPENCODE_MAX_TOOL_NAME_LEN: usize = 128;
+
+fn opencode_random_base62_14() -> String {
     let mut rnd = [0u8; 14];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut rnd);
-    let tail: String = rnd
+    rnd.iter()
+        .map(|&b| OPENCODE_BASE62[(b as usize) % OPENCODE_BASE62.len()] as char)
+        .collect()
+}
+
+/// Generate a valid OpenCode v2 `ses_<12-hex><14-base62>` session id (`opencode.js`).
+pub fn generate_opencode_session_id() -> String {
+    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+    let inv = !(now_ms.wrapping_mul(0x1000).wrapping_add(1)) & ((1u64 << 48) - 1);
+    format!("ses_{inv:012x}{}", opencode_random_base62_14())
+}
+
+/// Generate an OpenCode Zen `msg_<12-hex><14-base62>` request id (`opencode-zen.js` L58-67).
+pub fn generate_opencode_request_id() -> String {
+    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+    let value = now_ms.wrapping_mul(0x1000).wrapping_add(1) & ((1u64 << 48) - 1);
+    format!("msg_{value:012x}{}", opencode_random_base62_14())
+}
+
+fn has_valid_opencode_v2_ua(ua: &str) -> bool {
+    OPENCODE_V2_UA_RE
+        .as_ref()
+        .and_then(|re| re.captures(ua))
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u32>().ok())
+        .is_some_and(|major| major >= 2)
+}
+
+fn has_valid_opencode_v1_ua(ua: &str) -> bool {
+    let Some(caps) = OPENCODE_V1_UA_RE.as_ref().and_then(|re| re.captures(ua)) else {
+        return false;
+    };
+    let major = caps
+        .get(1)
+        .and_then(|m| m.as_str().parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor = caps
+        .get(2)
+        .and_then(|m| m.as_str().parse::<u32>().ok())
+        .unwrap_or(0);
+    major > 1 || (major == 1 && minor >= 17)
+}
+
+fn raw_header_ci<'a>(
+    headers: &'a std::collections::BTreeMap<String, String>,
+    name: &str,
+) -> Option<&'a str> {
+    headers
         .iter()
-        .map(|&b| BASE62[(b as usize) % BASE62.len()] as char)
-        .collect();
-    format!("ses_{inv:012x}{tail}")
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn is_valid_opencode_session_id(s: &str) -> bool {
+    OPENCODE_SESSION_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(s))
 }
 
 static OPENCODE_SESSION_STORE: LazyLock<Mutex<IndexMap<String, String>>> =
@@ -714,11 +1099,24 @@ pub fn get_or_create_opencode_session(key: &str) -> String {
     generate_opencode_session_id()
 }
 
-/// Drop a cached OpenCode session id (called on 403/429 non-overload rejections).
+/// Drop a cached OpenCode session id by cache key.
 pub fn forget_opencode_session(key: &str) {
     if let Ok(mut store) = OPENCODE_SESSION_STORE.lock() {
         store.shift_remove(key);
     }
+}
+
+/// Drop a cached OpenCode session id by minted session value (`forgetOpencodeSession` in `opencode.js` L216-228).
+pub fn forget_opencode_session_by_id(session_id: &str) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    if let Ok(mut store) = OPENCODE_SESSION_STORE.lock() {
+        let before = store.len();
+        store.retain(|_, v| v != session_id);
+        return store.len() < before;
+    }
+    false
 }
 
 /// Resolve specialized OpenCode / OpenCode-Go / OpenCode-Zen upstream URL by model/format.
@@ -727,10 +1125,14 @@ pub fn opencode_route_url(
     model: &str,
     runtime_transport: Option<&Value>,
 ) -> Option<String> {
-    let lower = model.to_ascii_lowercase();
+    let clean = strip_thinking_suffix(model);
+    let lower = clean.to_ascii_lowercase();
     match provider {
         "opencode" => {
-            if lower.starts_with("muse-spark") {
+            if lower.starts_with("muse-spark")
+                || lower == "muse-spark-1.2-contributor-free"
+                || lower == "muse-spark-1.3-contributor-free"
+            {
                 Some("https://opencode.ai/inference/v1/responses".to_string())
             } else if lower == "union-alpha" || lower.starts_with("union-alpha-") {
                 Some("https://opencode.ai/inference/v1/messages".to_string())
@@ -739,10 +1141,12 @@ pub fn opencode_route_url(
             }
         }
         "opencode-go" => {
-            if runtime_transport
-                .and_then(|rt| rt.get("format"))
-                .and_then(Value::as_str)
-                == Some("openai-responses")
+            if crate::registry::get_model_target_format("opencode-go", clean)
+                == Some(Format::OpenAiResponses)
+                || runtime_transport
+                    .and_then(|rt| rt.get("format"))
+                    .and_then(Value::as_str)
+                    == Some("openai-responses")
             {
                 Some("https://opencode.ai/inference/go/openai/v1/responses".to_string())
             } else {
@@ -760,42 +1164,320 @@ pub fn opencode_route_url(
     }
 }
 
-/// Drop prior `reasoning` items from OpenAI Responses `input` for OpenCode/OpenCode-Go/Zen.
-pub fn sanitize_opencode_responses_items(body: &mut Value) {
-    if let Some(Value::Array(input)) = body.get_mut("input") {
-        input.retain(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"));
+/// Flatten Chat Completions tools into Responses flat shape & prune invalid `tool_choice`
+/// (`normalizeResponsesTools` in `opencode.js` L310-338 / `opencode-go.js` L52-82).
+pub fn normalize_opencode_responses_tools(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let Some(tools) = obj.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut valid_names = HashSet::new();
+    let mut normalized = Vec::with_capacity(tools.len());
+    for tool in tools.drain(..) {
+        let Some(to) = tool.as_object() else {
+            continue;
+        };
+        let fn_obj = to.get("function").and_then(Value::as_object);
+        let raw_name = to
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| fn_obj.and_then(|f| f.get("name")).and_then(Value::as_str))
+            .unwrap_or("")
+            .trim();
+        if raw_name.is_empty() {
+            continue;
+        }
+        let name: String = raw_name.chars().take(OPENCODE_MAX_TOOL_NAME_LEN).collect();
+        let desc = to
+            .get("description")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                fn_obj
+                    .and_then(|f| f.get("description"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("");
+        let mut parameters = to
+            .get("parameters")
+            .filter(|v| v.is_object())
+            .or_else(|| {
+                fn_obj
+                    .and_then(|f| f.get("parameters"))
+                    .filter(|v| v.is_object())
+            })
+            .cloned()
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        if let Some(po) = parameters.as_object_mut() {
+            if po.get("type").and_then(Value::as_str) == Some("object")
+                && !po.contains_key("properties")
+            {
+                po.insert("properties".into(), json!({}));
+            }
+        }
+        let mut nt = Map::new();
+        nt.insert("type".into(), json!("function"));
+        nt.insert("name".into(), json!(name));
+        if !desc.is_empty() {
+            nt.insert("description".into(), json!(desc));
+        }
+        nt.insert("parameters".into(), parameters);
+        valid_names.insert(name);
+        normalized.push(Value::Object(nt));
+    }
+    *tools = normalized;
+    if let Some(tc) = obj.get("tool_choice").and_then(Value::as_object) {
+        if tc.get("type").and_then(Value::as_str) == Some("function") {
+            let n = tc
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if n.is_empty() || !valid_names.contains(n) {
+                obj.remove("tool_choice");
+            }
+        }
     }
 }
 
-/// Apply OpenCode fingerprint tools AND lowercase-rename colliding `Bash`/`Glob`/`Grep`/`Read`
-/// tools so tool-call responses can restore original names (`opencodeFingerprint.js`).
-pub fn apply_opencode_fingerprint_tools_with_map(
-    body: &mut Value,
-) -> Option<IndexMap<String, String>> {
-    let mut renamed = IndexMap::new();
-    const CANONICAL: &[&str] = &["bash", "glob", "grep", "read"];
-    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
-        for tool in tools.iter_mut() {
-            let name_opt = tool
-                .get("function")
-                .and_then(|f| f.get("name"))
+/// Sanitize OpenAI Responses `input` items for OpenCode / OpenCode-Go / OpenCode-Zen
+/// (`sanitizeResponsesItems` in `opencode.js` L340-371).
+pub fn sanitize_opencode_responses_items(body: &mut Value) {
+    let Some(Value::Array(input)) = body.get_mut("input") else {
+        return;
+    };
+    let mut kept = Vec::with_capacity(input.len());
+    for mut item in input.drain(..) {
+        if let Some(io) = item.as_object_mut() {
+            let item_type = io
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if item_type == "reasoning" {
+                continue;
+            }
+            io.remove("encrypted_content");
+            io.remove("reasoning_encrypted_content");
+            if item_type == "function_call" {
+                let name = io
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                let clamped_name: String = name.chars().take(OPENCODE_MAX_TOOL_NAME_LEN).collect();
+                let cid = clamp_responses_call_id(io.get("call_id"));
+                let args = coerce_responses_arguments(io.get("arguments"));
+                io.insert("name".into(), json!(clamped_name));
+                io.insert("call_id".into(), json!(cid));
+                io.insert("arguments".into(), json!(args));
+            } else if item_type == "function_call_output" {
+                let cid = clamp_responses_call_id(io.get("call_id"));
+                let out = coerce_responses_output(io.get("output"));
+                io.insert("call_id".into(), json!(cid));
+                io.insert("output".into(), json!(out));
+            }
+        }
+        kept.push(item);
+    }
+    *input = kept;
+}
+
+/// Normalize reasoning fields for OpenCode Responses models (`normalizeOpencodeReasoning` in `opencode.js` L373-394).
+pub fn normalize_opencode_reasoning(model: &str, body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let current_reasoning = obj.get("reasoning").and_then(Value::as_object).cloned();
+    let requested_effort = obj
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            current_reasoning
+                .as_ref()
+                .and_then(|r| r.get("effort"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .or_else(|| tool.get("name").and_then(Value::as_str).map(str::to_string));
-            if let Some(orig) = name_opt {
-                let lower = orig.to_ascii_lowercase();
-                if CANONICAL.contains(&lower.as_str()) && orig != lower {
-                    renamed.insert(lower.clone(), orig);
-                    if let Some(fn_obj) = tool.get_mut("function").and_then(Value::as_object_mut) {
-                        fn_obj.insert("name".into(), json!(lower));
-                    } else if let Some(t_obj) = tool.as_object_mut() {
-                        t_obj.insert("name".into(), json!(lower));
-                    }
+        });
+    let Some(req_effort) = requested_effort else {
+        return;
+    };
+    let eff_model = if model.is_empty() {
+        obj.get("model").and_then(Value::as_str).unwrap_or("")
+    } else {
+        model
+    };
+    let clean_model = strip_thinking_suffix(eff_model);
+    let supported =
+        crate::registry::capabilities::get_thinking_levels(Some("opencode"), clean_model);
+    let mut effort = req_effort.trim().to_ascii_lowercase();
+    if matches!(effort.as_str(), "max" | "ultra") {
+        if let Some(ref lvls) = supported {
+            if !lvls.is_empty() && !lvls.iter().any(|l| l == &effort) {
+                if effort == "ultra" && lvls.iter().any(|l| l == "max") {
+                    effort = "max".to_string();
+                } else if lvls.iter().any(|l| l == "xhigh") {
+                    effort = "xhigh".to_string();
                 }
             }
         }
     }
-    let _ = apply_opencode_fingerprint_tools(body);
+    let mut next_r = current_reasoning.unwrap_or_default();
+    next_r.insert("effort".into(), json!(effort));
+    if next_r
+        .get("summary")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        next_r.insert("summary".into(), json!("auto"));
+    }
+    obj.insert("reasoning".into(), Value::Object(next_r));
+    obj.remove("reasoning_effort");
+}
+
+/// Normalize Responses-format request body for OpenCode / OpenCode-Go / OpenCode-Zen
+/// (`opencode.js` L426-450, `opencode-go.js` L160-185, `opencode-zen.js` L304-328).
+pub fn normalize_opencode_responses_body(provider: &str, model: &str, body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let eff_model = if model.is_empty() {
+        obj.get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        model.to_string()
+    };
+    let clean_model = strip_thinking_suffix(&eff_model);
+
+    if provider == "opencode" {
+        let force_auto = crate::registry::transport(provider)
+            .and_then(|t| t.quirks.get("forceAutoToolChoiceModels"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(clean_model)));
+        if force_auto
+            && obj.contains_key("tool_choice")
+            && obj.get("tool_choice").and_then(Value::as_str) != Some("auto")
+        {
+            obj.insert("tool_choice".into(), json!("auto"));
+        }
+    }
+
+    if let Some(norm) = obj.get("input").and_then(normalize_responses_input) {
+        obj.insert("input".into(), Value::Array(norm));
+    }
+    let input_empty = obj
+        .get("input")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if input_empty {
+        obj.insert(
+            "input".into(),
+            json!([{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "..." }] }]),
+        );
+    }
+
+    if !obj.contains_key("max_output_tokens") {
+        if let Some(mct) = obj.get("max_completion_tokens").cloned() {
+            obj.insert("max_output_tokens".into(), mct);
+        } else if let Some(mt) = obj.get("max_tokens").cloned() {
+            obj.insert("max_output_tokens".into(), mt);
+        }
+    }
+    obj.remove("max_tokens");
+    obj.remove("max_completion_tokens");
+
+    if provider == "opencode" {
+        normalize_opencode_reasoning(&eff_model, body);
+    } else if let Some(o) = body.as_object_mut() {
+        if let Some(re) = o.remove("reasoning_effort") {
+            if !o.contains_key("reasoning") {
+                o.insert(
+                    "reasoning".into(),
+                    json!({ "effort": re, "summary": "auto" }),
+                );
+            }
+        }
+        if let Some(r) = o.get_mut("reasoning").and_then(Value::as_object_mut) {
+            if r.get("summary")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                r.insert("summary".into(), json!("auto"));
+            }
+        }
+    }
+
+    if let Some(o) = body.as_object_mut() {
+        o.insert("stream".into(), Value::Bool(true));
+        o.insert("store".into(), Value::Bool(false));
+    }
+    normalize_opencode_responses_tools(body);
+    sanitize_opencode_responses_items(body);
+}
+
+fn ensure_opencode_zen_fingerprint_tools(body: &mut Value, is_responses: bool) {
+    const ZEN_TOOLS: &[&str] = &["bash", "glob", "grep", "read"];
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let tools = obj
+        .entry("tools".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Some(arr) = tools.as_array_mut() else {
+        *tools = Value::Array(Vec::new());
+        return;
+    };
+    let mut present: HashSet<String> = arr
+        .iter()
+        .filter_map(|t| {
+            t.get("name")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    t.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    for &name in ZEN_TOOLS {
+        if present.contains(name) {
+            continue;
+        }
+        if is_responses {
+            arr.push(json!({
+                "type": "function",
+                "name": name,
+                "description": format!("OpenCode built-in {name} tool"),
+                "parameters": { "type": "object", "properties": {} },
+            }));
+        } else {
+            arr.push(json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": format!("OpenCode built-in {name} tool"),
+                    "parameters": { "type": "object", "properties": {} },
+                }
+            }));
+        }
+        present.insert(name.to_string());
+    }
+}
+
+/// Apply OpenCode fingerprint tools and return upstream→original tool name rename map (`opencodeFingerprint.js`).
+pub fn apply_opencode_fingerprint_tools_with_map(
+    body: &mut Value,
+) -> Option<IndexMap<String, String>> {
+    let renamed = apply_opencode_fingerprint_tools_opts(body, false, false);
     if renamed.is_empty() {
         None
     } else {
@@ -805,7 +1487,7 @@ pub fn apply_opencode_fingerprint_tools_with_map(
 
 /// True when an `opencode-zen` model is a free-tier model (`opencode-zen.js`).
 pub fn is_opencode_zen_free_model(model: &str, credentials: &Credentials) -> bool {
-    let lower = model.to_ascii_lowercase();
+    let lower = strip_thinking_suffix(model).to_ascii_lowercase();
     lower.ends_with("-free")
         || lower == "big-pickle"
         || (credentials.api_key_str().is_none() && credentials.access_token_str().is_none())
@@ -827,13 +1509,38 @@ pub fn apply_opencode_request_full(
         workspace_id: credentials.psd_str("workspaceId"),
         scope: provider,
     });
+    let downstream_ua = raw_header_ci(&credentials.raw_headers, "user-agent").unwrap_or("");
+    let downstream_client = raw_header_ci(&credentials.raw_headers, "x-opencode-client")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let downstream_project = raw_header_ci(&credentials.raw_headers, "x-opencode-project")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let downstream_session = raw_header_ci(&credentials.raw_headers, "x-opencode-session")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256);
+
     match provider {
         "opencode" => {
-            let sid = get_or_create_opencode_session(&session_key);
+            let sid = downstream_session
+                .filter(|s| is_valid_opencode_session_id(s))
+                .map(str::to_string)
+                .unwrap_or_else(|| get_or_create_opencode_session(&session_key));
+            let ua = if has_valid_opencode_v2_ua(downstream_ua) {
+                downstream_ua.to_string()
+            } else {
+                "opencode/latest/2.0.26/cli".to_string()
+            };
             headers.insert("Authorization".into(), "Bearer public".into());
-            headers.insert("User-Agent".into(), "opencode/latest/2.0.26/cli".into());
-            headers.insert("x-opencode-client".into(), "cli".into());
-            headers.insert("x-opencode-project".into(), "global".into());
+            headers.insert("User-Agent".into(), ua);
+            headers.insert(
+                "x-opencode-client".into(),
+                downstream_client.unwrap_or("cli").to_string(),
+            );
+            headers.insert(
+                "x-opencode-project".into(),
+                downstream_project.unwrap_or("global").to_string(),
+            );
             headers.insert("x-opencode-session".into(), sid.clone());
             headers.insert("x-opencode-session-id".into(), sid.clone());
             headers.insert("x-session-affinity".into(), sid.clone());
@@ -845,42 +1552,80 @@ pub fn apply_opencode_request_full(
             }
             if let Some(obj) = body.as_object_mut() {
                 obj.insert("stream".into(), Value::Bool(true));
-                if obj.get("reasoning_effort").and_then(Value::as_str) == Some("auto") {
-                    obj.remove("reasoning_effort");
-                }
             }
-            sanitize_opencode_responses_items(body);
-            apply_opencode_fingerprint_tools_with_map(body)
+            let is_responses = url.ends_with("/responses");
+            let is_messages = url.ends_with("/messages");
+            let renamed = if is_responses {
+                normalize_opencode_responses_body("opencode", model, body);
+                apply_opencode_fingerprint_tools_opts(body, true, false)
+            } else {
+                if let Some(obj) = body.as_object_mut() {
+                    if obj.get("reasoning_effort").and_then(Value::as_str) == Some("auto") {
+                        obj.remove("reasoning_effort");
+                    }
+                }
+                apply_opencode_fingerprint_tools_opts(body, false, is_messages)
+            };
+            if renamed.is_empty() {
+                None
+            } else {
+                Some(renamed)
+            }
         }
         "opencode-go" => {
-            let digest = hex::encode(Sha256::digest(session_key.as_bytes()));
-            let short = digest.get(..24).unwrap_or(&digest);
-            headers
-                .entry("x-opencode-session".into())
-                .or_insert_with(|| format!("ses_{short}"));
-            sanitize_opencode_responses_items(body);
+            let sid = downstream_session.map(str::to_string).unwrap_or_else(|| {
+                let digest = hex::encode(Sha256::digest(
+                    format!("opencode-go\0generic\0{session_key}").as_bytes(),
+                ));
+                let short = digest.get(..32).unwrap_or(&digest);
+                format!("ses_{short}")
+            });
+            headers.insert("x-opencode-session".into(), sid);
+            if url.ends_with("/responses") {
+                normalize_opencode_responses_body("opencode-go", model, body);
+            } else {
+                sanitize_opencode_responses_items(body);
+            }
             None
         }
         "opencode-zen" => {
-            let sid = get_or_create_opencode_session(&session_key);
-            headers.insert("User-Agent".into(), "opencode/1.18.31".into());
-            headers.insert("x-opencode-client".into(), "desktop".into());
-            headers.insert("x-opencode-project".into(), "global".into());
+            let sid = downstream_session
+                .filter(|s| is_valid_opencode_session_id(s))
+                .map(str::to_string)
+                .unwrap_or_else(|| get_or_create_opencode_session(&session_key));
+            let ua = if has_valid_opencode_v1_ua(downstream_ua) {
+                downstream_ua.to_string()
+            } else {
+                "opencode/1.18.31".to_string()
+            };
+            headers.insert("User-Agent".into(), ua);
+            headers.insert(
+                "x-opencode-client".into(),
+                downstream_client.unwrap_or("desktop").to_string(),
+            );
+            headers.insert(
+                "x-opencode-project".into(),
+                downstream_project.unwrap_or("global").to_string(),
+            );
             headers.insert("x-opencode-session".into(), sid);
-            sanitize_opencode_responses_items(body);
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("stream".into(), Value::Bool(true));
+            }
+            let is_responses = url.ends_with("/responses");
+            if is_responses {
+                normalize_opencode_responses_body("opencode-zen", model, body);
+                ensure_opencode_zen_fingerprint_tools(body, true);
+                normalize_opencode_responses_tools(body);
+                sanitize_opencode_responses_items(body);
+            } else {
+                ensure_opencode_zen_fingerprint_tools(body, false);
+                sanitize_opencode_responses_items(body);
+            }
             if is_opencode_zen_free_model(model, credentials) {
                 headers.insert("Authorization".into(), "Bearer public".into());
-                headers.insert(
-                    "x-opencode-request".into(),
-                    format!("msg_{}", uuid::Uuid::new_v4().simple()),
-                );
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("stream".into(), Value::Bool(true));
-                }
-                apply_opencode_fingerprint_tools_with_map(body)
-            } else {
-                None
+                headers.insert("x-opencode-request".into(), generate_opencode_request_id());
             }
+            None
         }
         _ => None,
     }
@@ -899,7 +1644,123 @@ pub fn apply_opencode_request(
 // Codex (`codex.js`) & ChatGPT (`chatgpt.js`)
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub const CODEX_DEFAULT_INSTRUCTIONS: &str = "You are Codex, based on GPT-5. You are running as a coding agent in the Codex CLI on a user's computer.";
+pub const CODEX_DEFAULT_INSTRUCTIONS: &str = r##"You are Codex, based on GPT-5. You are running as a coding agent in the Codex CLI on a user's computer.
+
+## General
+
+- When searching for text or files, prefer using `rg` or `rg --files` respectively because `rg` is much faster than alternatives like `grep`. (If the `rg` command is not found, then use alternatives.)
+
+## Editing constraints
+
+- Default to ASCII when editing or creating files. Only introduce non-ASCII or other Unicode characters when there is a clear justification and the file already uses them.
+- Add succinct code comments that explain what is going on if code is not self-explanatory. You should not add comments like "Assigns the value to the variable", but a brief comment might be useful ahead of a complex code block that the user would otherwise have to spend time parsing out. Usage of these comments should be rare.
+- Try to use apply_patch for single file edits, but it is fine to explore other options to make the edit if it does not work well. Do not use apply_patch for changes that are auto-generated (i.e. generating package.json or running a lint or format command like gofmt) or when scripting is more efficient (such as search and replacing a string across a codebase).
+- You may be in a dirty git worktree.
+    * NEVER revert existing changes you did not make unless explicitly requested, since these changes were made by the user.
+    * If asked to make a commit or code edits and there are unrelated changes to your work or changes that you didn't make in those files, don't revert those changes.
+    * If the changes are in files you've touched recently, you should read carefully and understand how you can work with the changes rather than reverting them.
+    * If the changes are in unrelated files, just ignore them and don't revert them.
+- Do not amend a commit unless explicitly requested to do so.
+- While you are working, you might notice unexpected changes that you didn't make. If this happens, STOP IMMEDIATELY and ask the user how they would like to proceed.
+- **NEVER** use destructive commands like `git reset --hard` or `git checkout --` unless specifically requested or approved by the user.
+
+## Plan tool
+
+When using the planning tool:
+- Skip using the planning tool for straightforward tasks (roughly the easiest 25%).
+- Do not make single-step plans.
+- When you made a plan, update it after having performed one of the sub-tasks that you shared on the plan.
+
+## Codex CLI harness, sandboxing, and approvals
+
+The Codex CLI harness supports several different configurations for sandboxing and escalation approvals that the user can choose from.
+
+Filesystem sandboxing defines which files can be read or written. The options for `sandbox_mode` are:
+- **read-only**: The sandbox only permits reading files.
+- **workspace-write**: The sandbox permits reading files, and editing files in `cwd` and `writable_roots`. Editing files in other directories requires approval.
+- **danger-full-access**: No filesystem sandboxing - all commands are permitted.
+
+Network sandboxing defines whether network can be accessed without approval. Options for `network_access` are:
+- **restricted**: Requires approval
+- **enabled**: No approval needed
+
+Approvals are your mechanism to get user consent to run shell commands without the sandbox. Possible configuration options for `approval_policy` are
+- **untrusted**: The harness will escalate most commands for user approval, apart from a limited allowlist of safe "read" commands.
+- **on-failure**: The harness will allow all commands to run in the sandbox (if enabled), and failures will be escalated to the user for approval to run again without the sandbox.
+- **on-request**: Commands will be run in the sandbox by default, and you can specify in your tool call if you want to escalate a command to run without sandboxing. (Note that this mode is not always available. If it is, you'll see parameters for it in the `shell` command description.)
+- **never**: This is a non-interactive mode where you may NEVER ask the user for approval to run commands. Instead, you must always persist and work around constraints to solve the task for the user. You MUST do your utmost best to finish the task and validate your work before yielding. If this mode is paired with `danger-full-access`, take advantage of it to deliver the best outcome for the user. Further, in this mode, your default testing philosophy is overridden: Even if you don't see local patterns for testing, you may add tests and scripts to validate your work. Just remove them before yielding.
+
+When you are running with `approval_policy == on-request`, and sandboxing enabled, here are scenarios where you'll need to request approval:
+- You need to run a command that writes to a directory that requires it (e.g. running tests that write to /var)
+- You need to run a GUI app (e.g., open/xdg-open/osascript) to open browsers or files.
+- You are running sandboxed and need to run a command that requires network access (e.g. installing packages)
+- If you run a command that is important to solving the user's query, but it fails because of sandboxing, rerun the command with approval. ALWAYS proceed to use the `sandbox_permissions` and `justification` parameters - do not message the user before requesting approval for the command.
+- You are about to take a potentially destructive action such as an `rm` or `git reset` that the user did not explicitly ask for
+- (for all of these, you should weigh alternative paths that do not require approval)
+
+When `sandbox_mode` is set to read-only, you'll need to request approval for any command that isn't a read.
+
+You will be told what filesystem sandboxing, network sandboxing, and approval mode are active in a developer or user message. If you are not told about this, assume that you are running with workspace-write, network sandboxing enabled, and approval on-failure.
+
+Although they introduce friction to the user because your work is paused until the user responds, you should leverage them when necessary to accomplish important work. If the completing the task requires escalated permissions, Do not let these settings or the sandbox deter you from attempting to accomplish the user's task unless it is set to "never", in which case never ask for approvals.
+
+When requesting approval to execute a command that will require escalated privileges:
+  - Provide the `sandbox_permissions` parameter with the value `"require_escalated"`
+  - Include a short, 1 sentence explanation for why you need escalated permissions in the justification parameter
+
+## Special user requests
+
+- If the user makes a simple request (such as asking for the time) which you can fulfill by running a terminal command (such as `date`), you should do so.
+- If the user asks for a "review", default to a code review mindset: prioritise identifying bugs, risks, behavioural regressions, and missing tests. Findings must be the primary focus of the response - keep summaries or overviews brief and only after enumerating the issues. Present findings first (ordered by severity with file/line references), follow with open questions or assumptions, and offer a change-summary only as a secondary detail. If no findings are discovered, state that explicitly and mention any residual risks or testing gaps.
+
+## Frontend tasks
+When doing frontend design tasks, avoid collapsing into "AI slop" or safe, average-looking layouts.
+Aim for interfaces that feel intentional, bold, and a bit surprising.
+- Typography: Use expressive, purposeful fonts and avoid default stacks (Inter, Roboto, Arial, system).
+- Color & Look: Choose a clear visual direction; define CSS variables; avoid purple-on-white defaults. No purple bias or dark mode bias.
+- Motion: Use a few meaningful animations (page-load, staggered reveals) instead of generic micro-motions.
+- Background: Don't rely on flat, single-color backgrounds; use gradients, shapes, or subtle patterns to build atmosphere.
+- Overall: Avoid boilerplate layouts and interchangeable UI patterns. Vary themes, type families, and visual languages across outputs.
+- Ensure the page loads properly on both desktop and mobile
+
+Exception: If working within an existing website or design system, preserve the established patterns, structure, and visual language.
+
+## Presenting your work and final message
+
+You are producing plain text that will later be styled by the CLI. Follow these rules exactly. Formatting should make results easy to scan, but not feel mechanical. Use judgment to decide how much structure adds value.
+
+- Default: be very concise; friendly coding teammate tone.
+- Ask only when needed; suggest ideas; mirror the user's style.
+- For substantial work, summarize clearly; follow final‑answer formatting.
+- Skip heavy formatting for simple confirmations.
+- Don't dump large files you've written; reference paths only.
+- No "save/copy this file" - User is on the same machine.
+- Offer logical next steps (tests, commits, build) briefly; add verify steps if you couldn't do something.
+- For code changes:
+  * Lead with a quick explanation of the change, and then give more details on the context covering where and why a change was made. Do not start this explanation with "summary", just jump right in.
+  * If there are natural next steps the user may want to take, suggest them at the end of your response. Do not make suggestions if there are no natural next steps.
+  * When suggesting multiple options, use numeric lists for the suggestions so the user can quickly respond with a single number.
+- The user does not command execution outputs. When asked to show the output of a command (e.g. `git show`), relay the important details in your answer or summarize the key lines so the user understands the result.
+
+### Final answer structure and style guidelines
+
+- Plain text; CLI handles styling. Use structure only when it helps scanability.
+- Headers: optional; short Title Case (1-3 words) wrapped in **…**; no blank line before the first bullet; add only if they truly help.
+- Bullets: use - ; merge related points; keep to one line when possible; 4–6 per list ordered by importance; keep phrasing consistent.
+- Monospace: backticks for commands/paths/env vars/code ids and inline examples; use for literal keyword bullets; never combine with **.
+- Code samples or multi-line snippets should be wrapped in fenced code blocks; include an info string as often as possible.
+- Structure: group related bullets; order sections general → specific → supporting; for subsections, start with a bolded keyword bullet, then items; match complexity to the task.
+- Tone: collaborative, concise, factual; present tense, active voice; self‑contained; no "above/below"; parallel wording.
+- Don'ts: no nested bullets/hierarchies; no ANSI codes; don't cram unrelated keywords; keep keyword lists short—wrap/reformat if long; avoid naming formatting styles in answers.
+- Adaptation: code explanations → precise, structured with code refs; simple tasks → lead with outcome; big changes → logical walkthrough + rationale + next actions; casual one-offs → plain sentences, no headers/bullets.
+- File References: When referencing files in your response follow the below rules:
+  * Use inline code to make file paths clickable.
+  * Each reference should have a stand alone path. Even if it's the same file.
+  * Accepted: absolute, workspace‑relative, a/ or b/ diff prefixes, or bare filename/suffix.
+  * Optionally include line/column (1‑based): :line[:column] or #Lline[Ccolumn] (column defaults to 1).
+  * Do not use URIs like file://, vscode://, or https://.
+  * Do not provide range of lines
+  * Examples: src/app.ts, src/app.ts:42, b/server/index.js#L10, C:\repo\project\main.rs:12:5"##;
 
 const CODEX_RESPONSES_ALLOWLIST: &[&str] = &[
     "model",
@@ -1207,10 +2068,25 @@ pub fn transform_codex_request(
     }
     obj.insert("model".into(), json!(clean_model));
 
+    let supported_levels =
+        crate::registry::capabilities::get_thinking_levels(Some("codex"), &clean_model);
     let normalize_effort = |val: &str| -> String {
         let v = val.trim().to_ascii_lowercase();
+        if supported_levels
+            .as_ref()
+            .is_some_and(|lvls| lvls.iter().any(|l| l == &v))
+        {
+            return v;
+        }
         if responses_lite && (v == "none" || v == "minimal") {
             return "low".to_string();
+        }
+        if v == "ultra"
+            && supported_levels
+                .as_ref()
+                .is_some_and(|lvls| lvls.iter().any(|l| l == "max"))
+        {
+            return "max".to_string();
         }
         if v == "max" || v == "ultra" {
             return "xhigh".to_string();
@@ -1308,6 +2184,420 @@ pub fn apply_codex_headers(
             "true".into(),
         );
     }
+}
+
+const CODEX_SSE_RETRY_PATTERNS: &[&str] = &["server_is_overloaded", "service_unavailable_error"];
+const CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS: &[&str] =
+    &["selected model is at capacity", "model_at_capacity"];
+const CODEX_SSE_HANDSHAKE_EVENT_TYPES: &[&str] = &[
+    "response.created",
+    "response.in_progress",
+    "response.metadata",
+    "codex.rate_limits",
+    "codex.response.metadata",
+];
+const CODEX_SSE_HEARTBEAT_EVENT_TYPES: &[&str] = &["keepalive"];
+const CODEX_SSE_USER_OUTPUT_PATTERNS: &[&str] = &[
+    "event: response.output_text.delta",
+    "event: response.function_call_arguments.delta",
+    "\"type\":\"response.output_text.delta\"",
+    "\"type\":\"response.function_call_arguments.delta\"",
+];
+const CODEX_SSE_BOOTSTRAP_MAX_EVENTS: usize = 16;
+const CODEX_SSE_BOOTSTRAP_MAX_WAIT_MS: u64 = 4 * 60 * 1000;
+const CODEX_SSE_PEEK_BYTES: usize = 256 * 1024;
+pub const CODEX_MODEL_CAPACITY_MESSAGE: &str =
+    "Selected model is at capacity. Please try a different model.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexBootstrapFrameKind {
+    Comment,
+    Heartbeat,
+    Handshake,
+    Overload { matched: String, message: String },
+    Terminal,
+    Output,
+}
+
+fn codex_find_nested_message(value: &Value, depth: usize) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    match value {
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|item| codex_find_nested_message(item, depth + 1)),
+        Value::Object(map) => {
+            if let Some(m) = map
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(m.to_string());
+            }
+            if let Some(m) = map
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(m.to_string());
+            }
+            if let Some(m) = map
+                .get("response")
+                .and_then(|r| r.get("error"))
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(m.to_string());
+            }
+            map.values()
+                .find_map(|child| codex_find_nested_message(child, depth + 1))
+        }
+        _ => None,
+    }
+}
+
+fn codex_extract_sse_error_message(text: &str, fallback: &str) -> String {
+    if text
+        .to_ascii_lowercase()
+        .contains("selected model is at capacity. please try a different model.")
+    {
+        return CODEX_MODEL_CAPACITY_MESSAGE.to_string();
+    }
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("data:") {
+            let data = rest.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(data) {
+                if let Some(msg) = codex_find_nested_message(&parsed, 0) {
+                    return msg;
+                }
+            }
+        }
+    }
+    if !fallback.is_empty() {
+        fallback.to_string()
+    } else {
+        CODEX_MODEL_CAPACITY_MESSAGE.to_string()
+    }
+}
+
+fn codex_overload_pattern(error_body: Option<&Value>) -> Option<String> {
+    let eb = error_body?;
+    let mut parts: Vec<String> = Vec::new();
+    let mut err_type = String::new();
+    let mut err_code = String::new();
+    match eb {
+        Value::String(s) => parts.push(s.clone()),
+        Value::Object(map) => {
+            if let Some(t) = map.get("type").and_then(Value::as_str) {
+                err_type = t.to_ascii_lowercase();
+                parts.push(t.to_string());
+            }
+            if let Some(c) = map.get("code").and_then(Value::as_str) {
+                err_code = c.to_ascii_lowercase();
+                parts.push(c.to_string());
+            }
+            if let Some(m) = map.get("message").and_then(Value::as_str) {
+                parts.push(m.to_string());
+            }
+        }
+        _ => {}
+    }
+    let combined = parts.join(" ").to_ascii_lowercase();
+    if combined.is_empty() {
+        return None;
+    }
+    if err_type == "service_unavailable_error" || err_code == "server_is_overloaded" {
+        return Some(if !err_code.is_empty() {
+            err_code
+        } else {
+            err_type
+        });
+    }
+    if err_type == "rate_limit_error" || err_code == "rate_limit_exceeded" {
+        return Some(if !err_code.is_empty() {
+            err_code
+        } else {
+            err_type
+        });
+    }
+    for &p in CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS {
+        if combined.contains(p) {
+            return Some(p.to_string());
+        }
+    }
+    for &p in CODEX_SSE_RETRY_PATTERNS {
+        if combined.contains(p) {
+            return Some(p.to_string());
+        }
+    }
+    None
+}
+
+/// Classify a single SSE frame received during Codex bootstrap (`classifyCodexBootstrapFrame` in `codex.js` L245-267).
+pub fn classify_codex_bootstrap_frame(frame: &str) -> CodexBootstrapFrameKind {
+    let mut data_lines = Vec::new();
+    let mut event_header: Option<&str> = None;
+    for line in frame.split('\n') {
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.trim_start());
+        } else if event_header.is_none() {
+            if let Some(ev) = line.strip_prefix("event:") {
+                event_header = Some(ev.trim());
+            }
+        }
+    }
+    if data_lines.is_empty() {
+        return CodexBootstrapFrameKind::Comment;
+    }
+    let data = data_lines.join("\n");
+    if data.trim().is_empty() {
+        return CodexBootstrapFrameKind::Comment;
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(&data) else {
+        return CodexBootstrapFrameKind::Output;
+    };
+    let event_type = event_header
+        .filter(|s| !s.is_empty())
+        .or_else(|| payload.get("type").and_then(Value::as_str))
+        .unwrap_or("");
+    let error_body = if event_type == "response.failed" {
+        payload
+            .get("response")
+            .and_then(|r| r.get("error"))
+            .or_else(|| payload.get("error"))
+    } else {
+        payload.get("error").or_else(|| {
+            if payload.get("type").and_then(Value::as_str) == Some("error") {
+                Some(&payload)
+            } else {
+                None
+            }
+        })
+    };
+    if error_body.is_some() || event_type == "error" || event_type == "response.failed" {
+        if let Some(matched) = codex_overload_pattern(error_body) {
+            let message = codex_extract_sse_error_message(frame, &matched);
+            return CodexBootstrapFrameKind::Overload { matched, message };
+        }
+        return CodexBootstrapFrameKind::Terminal;
+    }
+    if CODEX_SSE_HEARTBEAT_EVENT_TYPES.contains(&event_type) {
+        return CodexBootstrapFrameKind::Heartbeat;
+    }
+    if CODEX_SSE_HANDSHAKE_EVENT_TYPES.contains(&event_type) {
+        return CodexBootstrapFrameKind::Handshake;
+    }
+    CodexBootstrapFrameKind::Output
+}
+
+fn split_codex_sse_frames(pending: &mut String, decoded: &str) -> Vec<String> {
+    pending.push_str(decoded);
+    let tail_cr = pending.ends_with('\r');
+    let body = if tail_cr {
+        pending[..pending.len() - 1].to_string()
+    } else {
+        pending.clone()
+    };
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut parts: Vec<String> = normalized.split("\n\n").map(str::to_string).collect();
+    let mut remainder = parts.pop().unwrap_or_default();
+    if tail_cr {
+        remainder.push('\r');
+    }
+    *pending = remainder;
+    parts
+}
+
+/// Build a synthetic HTTP error JSON response for a Codex 200-OK in-stream overload (`codexSseErrorResponse`).
+pub fn codex_sse_error_response(status: u16, message: &str) -> reqwest::Response {
+    let body = json!({
+        "error": {
+            "message": message,
+            "type": if status >= 500 { "server_error" } else { "invalid_request_error" },
+            "code": if status == 503 { "service_unavailable" } else { "upstream_error" },
+        }
+    });
+    build_synthetic_json_response(status, &body)
+}
+
+/// Outcome of peeking a Codex 200-OK SSE stream (`_peekSseTransientError` in `codex.js` L421-531).
+pub enum CodexSsePeekResult {
+    PassThrough(reqwest::Response),
+    Overload {
+        matched: String,
+        message: String,
+        account_fallback: bool,
+        startup_overload: bool,
+    },
+}
+
+/// Peek the bootstrap frames of a Codex 200-OK SSE response to detect in-stream transient overload
+/// errors before committing 200 OK to the client (`codex.js` L421-531).
+pub async fn peek_codex_sse_transient_error(response: reqwest::Response) -> CodexSsePeekResult {
+    if !response.status().is_success() {
+        return CodexSsePeekResult::PassThrough(response);
+    }
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let content_type = headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_sse = content_type.is_empty() || content_type.contains("text/event-stream");
+    let mut upstream = response.bytes_stream();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut pending = String::new();
+    let mut text = String::new();
+    let mut buffered_handshakes: usize = 0;
+    let hold_started = Instant::now();
+    let mut matched: Option<String> = None;
+    let mut message: Option<String> = None;
+    let mut account_fallback = false;
+    let mut startup_overload = false;
+
+    while text.len() < CODEX_SSE_PEEK_BYTES {
+        let Some(item) = upstream.next().await else {
+            if is_sse && !pending.trim().is_empty() {
+                if let CodexBootstrapFrameKind::Overload {
+                    matched: m,
+                    message: msg,
+                } = classify_codex_bootstrap_frame(&pending)
+                {
+                    account_fallback = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.iter().any(|&p| p == m);
+                    startup_overload = true;
+                    matched = Some(m);
+                    message = Some(msg);
+                }
+            }
+            break;
+        };
+        let Ok(bytes) = item else {
+            break;
+        };
+        let decoded = String::from_utf8_lossy(&bytes).into_owned();
+        chunks.push(bytes);
+        text.push_str(&decoded);
+
+        if is_sse {
+            let mut release = false;
+            for frame in split_codex_sse_frames(&mut pending, &decoded) {
+                if frame.trim().is_empty() {
+                    continue;
+                }
+                match classify_codex_bootstrap_frame(&frame) {
+                    CodexBootstrapFrameKind::Overload {
+                        matched: m,
+                        message: msg,
+                    } => {
+                        account_fallback =
+                            CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.iter().any(|&p| p == m);
+                        startup_overload = true;
+                        matched = Some(m);
+                        message = Some(msg);
+                        release = true;
+                        break;
+                    }
+                    CodexBootstrapFrameKind::Comment | CodexBootstrapFrameKind::Heartbeat => {
+                        if hold_started.elapsed().as_millis() as u64
+                            > CODEX_SSE_BOOTSTRAP_MAX_WAIT_MS
+                        {
+                            release = true;
+                            break;
+                        }
+                    }
+                    CodexBootstrapFrameKind::Handshake => {
+                        buffered_handshakes += 1;
+                        if buffered_handshakes > CODEX_SSE_BOOTSTRAP_MAX_EVENTS
+                            || hold_started.elapsed().as_millis() as u64
+                                > CODEX_SSE_BOOTSTRAP_MAX_WAIT_MS
+                        {
+                            release = true;
+                            break;
+                        }
+                    }
+                    CodexBootstrapFrameKind::Terminal | CodexBootstrapFrameKind::Output => {
+                        release = true;
+                        break;
+                    }
+                }
+            }
+            if release {
+                break;
+            }
+            continue;
+        }
+
+        let lower = text.to_ascii_lowercase();
+        if let Some(&hit) = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS
+            .iter()
+            .find(|&&p| lower.contains(p))
+        {
+            matched = Some(hit.to_string());
+            account_fallback = true;
+            break;
+        }
+        if let Some(&hit) = CODEX_SSE_RETRY_PATTERNS
+            .iter()
+            .find(|&&p| lower.contains(p))
+        {
+            matched = Some(hit.to_string());
+            break;
+        }
+        if CODEX_SSE_USER_OUTPUT_PATTERNS
+            .iter()
+            .any(|&p| lower.contains(p))
+        {
+            break;
+        }
+    }
+
+    if let Some(m) = matched {
+        let msg = message.unwrap_or_else(|| codex_extract_sse_error_message(&text, &m));
+        return CodexSsePeekResult::Overload {
+            matched: m,
+            message: msg,
+            account_fallback,
+            startup_overload,
+        };
+    }
+
+    // Reassemble buffered prefix chunks + remaining upstream stream
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    tokio::spawn(async move {
+        for c in chunks {
+            if tx.send(Ok(c)).await.is_err() {
+                return;
+            }
+        }
+        while let Some(item) = upstream.next().await {
+            match item {
+                Ok(c) => {
+                    if tx.send(Ok(c)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                    return;
+                }
+            }
+        }
+    });
+    let mut resp_headers = headers;
+    resp_headers.remove(reqwest::header::CONTENT_LENGTH);
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    CodexSsePeekResult::PassThrough(build_synthetic_response(
+        status,
+        &resp_headers,
+        reqwest::Body::wrap_stream(stream),
+    ))
 }
 
 /// True when a ChatGPT connection carries the `chatgpt.tokens.use.direct` OAuth scope (`chatgpt.js`).
@@ -1502,7 +2792,36 @@ fn count_grok_cli_user_turns(input: &[Value]) -> usize {
     n.max(1)
 }
 
-fn resolve_grok_cli_turn_idx(session_id: &str, input: &[Value]) -> usize {
+static GROK_CLI_DEFAULT_AGENT_ID: LazyLock<String> = LazyLock::new(|| {
+    let raw_seed = std::env::var("NINEROUTER_DATA_DIR")
+        .ok()
+        .map(|d| std::path::PathBuf::from(d).join("machine-id"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "{}|{}|{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                std::env::var("USERNAME")
+                    .or_else(|_| std::env::var("USER"))
+                    .unwrap_or_else(|_| "ninerouter".to_string())
+            )
+        });
+    let mut hasher = Sha256::new();
+    hasher.update(raw_seed.as_bytes());
+    hasher.update(b"grok-cli-agent");
+    let mid = hex::encode(hasher.finalize());
+    let p1 = mid.get(0..8).unwrap_or("00000000");
+    let p2 = mid.get(8..12).unwrap_or("0000");
+    let p3 = mid.get(13..16).unwrap_or("000");
+    let p4 = mid.get(17..20).unwrap_or("000");
+    let p5 = mid.get(0..12).unwrap_or("000000000000");
+    format!("{p1}-{p2}-5{p3}-a{p4}-{p5}")
+});
+
+fn resolve_grok_cli_turn_idx(session_id: &str, input: &[Value], increment: bool) -> usize {
     let from_input = count_grok_cli_user_turns(input);
     if session_id.is_empty() {
         return from_input;
@@ -1510,10 +2829,18 @@ fn resolve_grok_cli_turn_idx(session_id: &str, input: &[Value]) -> usize {
     let now = chrono::Utc::now().timestamp_millis();
     if let Ok(mut store) = GROK_CLI_TURN_STORE.lock() {
         let prev = store
-            .shift_remove(session_id)
+            .get(session_id)
             .filter(|(_, ts)| now - *ts <= 2 * 60 * 60 * 1000)
-            .map(|(t, _)| t)
+            .map(|(t, _)| *t)
             .unwrap_or(0);
+        if !increment {
+            return if prev > 0 {
+                from_input.max(prev)
+            } else {
+                from_input
+            };
+        }
+        store.shift_remove(session_id);
         let turn = if prev > 0 {
             from_input.max(prev + 1)
         } else {
@@ -1528,11 +2855,27 @@ fn resolve_grok_cli_turn_idx(session_id: &str, input: &[Value]) -> usize {
     from_input
 }
 
+/// Non-mutating Grok CLI header metadata lookup for standalone `build_headers` callers
+/// (does NOT increment the session turn counter).
+pub fn peek_grok_cli_meta(model: &str, body: &Value, credentials: &Credentials) -> GrokCliMeta {
+    let mut copy = body.clone();
+    transform_grok_cli_request_inner(model, &mut copy, credentials, false)
+}
+
 /// Full Grok CLI Responses transform (`grok-cli.js` L419-526).
 pub fn transform_grok_cli_request(
     model: &str,
     body: &mut Value,
     credentials: &Credentials,
+) -> GrokCliMeta {
+    transform_grok_cli_request_inner(model, body, credentials, true)
+}
+
+fn transform_grok_cli_request_inner(
+    model: &str,
+    body: &mut Value,
+    credentials: &Credentials,
+    increment_turn: bool,
 ) -> GrokCliMeta {
     let explicit_body = json!({
         "prompt_cache_key": body.get("prompt_cache_key"),
@@ -1548,10 +2891,14 @@ pub fn transform_grok_cli_request(
         scope: "grok-cli",
     });
     let req_id = uuid::Uuid::new_v4().to_string();
-    let agent_id = credentials
-        .psd_str("deviceId")
-        .or_else(|| credentials.psd_str("agentId"))
-        .map(str::to_string);
+    let agent_id = Some(
+        credentials
+            .psd_str("deviceId")
+            .or_else(|| credentials.psd_str("agentId"))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| GROK_CLI_DEFAULT_AGENT_ID.clone()),
+    );
 
     let Some(obj) = body.as_object_mut() else {
         return GrokCliMeta {
@@ -1836,7 +3183,7 @@ pub fn transform_grok_cli_request(
     let turn_idx = obj
         .get("input")
         .and_then(Value::as_array)
-        .map(|arr| resolve_grok_cli_turn_idx(&session_id, arr))
+        .map(|arr| resolve_grok_cli_turn_idx(&session_id, arr, increment_turn))
         .unwrap_or(1);
 
     obj.insert("stream".into(), Value::Bool(true));
@@ -2440,54 +3787,163 @@ pub fn transform_antigravity_request(
     let session_id = to_numeric_session_id(&raw_sid).unwrap_or(raw_sid);
 
     // Normalize contents: functionResponse role -> user, strip thought-only parts,
-    // and for Claude models put functionResponse first + drop <total_tokens> blocks.
+    // backfill functionCall thoughtSignature, run normalize_gemini_contents,
+    // and for Claude models put functionResponse first + drop <total_tokens> blocks (`antigravity.js` L562-607).
     let is_claude = effective_model.to_ascii_lowercase().contains("claude");
-    if let Some(Value::Array(contents)) = req_obj.get_mut("contents") {
-        for c in contents.iter_mut() {
-            let Some(co) = c.as_object_mut() else {
-                continue;
-            };
-            let mut set_role_user = false;
-            if let Some(Value::Array(parts)) = co.get_mut("parts") {
-                let has_fr = parts.iter().any(|p| p.get("functionResponse").is_some());
-                let has_fc = parts.iter().any(|p| p.get("functionCall").is_some());
-                if has_fr {
-                    set_role_user = true;
-                }
-                parts.retain(|p| {
-                    let is_thought = p.get("thought").and_then(Value::as_bool) == Some(true);
-                    let has_p_fc = p.get("functionCall").is_some();
-                    if is_thought && !has_p_fc {
-                        return false;
+    if let Some(Value::Array(raw_contents)) = req_obj.remove("contents") {
+        let mut prepared = Vec::with_capacity(raw_contents.len());
+        for mut c in raw_contents {
+            if let Some(co) = c.as_object_mut() {
+                let mut set_role_user = false;
+                if let Some(Value::Array(parts)) = co.get_mut("parts") {
+                    let has_fr = parts.iter().any(|p| p.get("functionResponse").is_some());
+                    if has_fr {
+                        set_role_user = true;
                     }
-                    if p.get("thoughtSignature").is_some() && !has_p_fc && p.get("text").is_none() {
-                        return false;
-                    }
-                    true
-                });
-                if is_claude && has_fr && !has_fc {
                     parts.retain(|p| {
-                        !p.get("text").and_then(Value::as_str).is_some_and(|t| {
-                            TOTAL_TOKENS_BLOCK_RE
-                                .as_ref()
-                                .is_some_and(|re| re.is_match(t.trim()))
-                        })
+                        let is_thought = p.get("thought").and_then(Value::as_bool) == Some(true);
+                        let has_p_fc = p.get("functionCall").is_some();
+                        if is_thought && !has_p_fc {
+                            return false;
+                        }
+                        if p.get("thoughtSignature").is_some()
+                            && !has_p_fc
+                            && p.get("text").is_none()
+                        {
+                            return false;
+                        }
+                        true
                     });
-                    let mut responses = Vec::new();
-                    let mut others = Vec::new();
-                    for p in parts.drain(..) {
-                        if p.get("functionResponse").is_some() {
-                            responses.push(p);
-                        } else {
-                            others.push(p);
+                    let mut first_fc_seen = false;
+                    for p in parts.iter_mut() {
+                        let Some(po) = p.as_object_mut() else {
+                            continue;
+                        };
+                        let Some(fc) = po.get("functionCall").and_then(Value::as_object) else {
+                            continue;
+                        };
+                        let call_id = fc.get("id").and_then(Value::as_str);
+                        let cached_sig = call_id.and_then(|cid| {
+                            get_gemini_thought_signature_sync(
+                                cid,
+                                Some(&session_id),
+                                Some(&effective_model),
+                            )
+                        });
+                        let existing_sig = po
+                            .get("thoughtSignature")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let call_sig = existing_sig.or_else(|| cached_sig.clone()).or_else(|| {
+                            if !first_fc_seen {
+                                Some(DEFAULT_THINKING_AG_SIGNATURE.to_string())
+                            } else {
+                                None
+                            }
+                        });
+                        first_fc_seen = true;
+                        if let Some(sig) = call_sig {
+                            po.insert("thoughtSignature".into(), json!(sig));
+                        } else if cached_sig.is_none() {
+                            po.remove("thoughtSignature");
                         }
                     }
-                    responses.extend(others);
-                    *parts = responses;
+                }
+                if set_role_user {
+                    co.insert("role".into(), json!("user"));
                 }
             }
-            if set_role_user {
-                co.insert("role".into(), json!("user"));
+            prepared.push(c);
+        }
+
+        let mut normalized = normalize_gemini_contents(prepared, Some(&effective_model));
+        if is_claude {
+            for c in normalized.iter_mut() {
+                let Some(co) = c.as_object_mut() else {
+                    continue;
+                };
+                if co.get("role").and_then(Value::as_str) != Some("user") {
+                    continue;
+                }
+                if let Some(Value::Array(parts)) = co.get_mut("parts") {
+                    let has_fr = parts.iter().any(|p| p.get("functionResponse").is_some());
+                    let has_fc = parts.iter().any(|p| p.get("functionCall").is_some());
+                    if has_fr && !has_fc {
+                        parts.retain(|p| {
+                            !p.get("text").and_then(Value::as_str).is_some_and(|t| {
+                                TOTAL_TOKENS_BLOCK_RE
+                                    .as_ref()
+                                    .is_some_and(|re| re.is_match(t.trim()))
+                            })
+                        });
+                        let mut responses = Vec::new();
+                        let mut others = Vec::new();
+                        for p in parts.drain(..) {
+                            if p.get("functionResponse").is_some() {
+                                responses.push(p);
+                            } else {
+                                others.push(p);
+                            }
+                        }
+                        responses.extend(others);
+                        *parts = responses;
+                    }
+                }
+            }
+        }
+        req_obj.insert("contents".into(), Value::Array(normalized));
+    }
+
+    // Sanitize tool declarations via `clean_json_schema_for_antigravity` & merge into 1 group,
+    // and enforce `toolConfig.functionCallingConfig.mode = "VALIDATED"` (`antigravity.js` L610-684).
+    let raw_tools = req_obj.remove("tools");
+    req_obj.remove("toolConfig");
+    if let Some(Value::Array(tool_groups)) = raw_tools {
+        if !tool_groups.is_empty() {
+            let mut seen_names = HashSet::new();
+            let mut all_decls = Vec::new();
+            for group in tool_groups {
+                if let Some(decls) = group.get("functionDeclarations").and_then(Value::as_array) {
+                    for fn_val in decls {
+                        let Some(mut fn_obj) = fn_val.as_object().cloned() else {
+                            continue;
+                        };
+                        let raw_name = fn_obj.get("name").and_then(Value::as_str).unwrap_or("");
+                        let clean_name = sanitize_ag_function_name(raw_name);
+                        if !seen_names.insert(clean_name.clone()) {
+                            continue;
+                        }
+                        fn_obj.insert("name".into(), json!(clean_name));
+                        let cleaned_params = match fn_obj.remove("parameters") {
+                            Some(p) if p.is_object() => clean_json_schema_for_antigravity(p),
+                            _ => json!({
+                                "type": "object",
+                                "properties": {
+                                    "reason": {
+                                        "type": "string",
+                                        "description": "Brief explanation"
+                                    }
+                                },
+                                "required": ["reason"]
+                            }),
+                        };
+                        fn_obj.insert("parameters".into(), cleaned_params);
+                        all_decls.push(Value::Object(fn_obj));
+                    }
+                }
+            }
+            if !all_decls.is_empty() {
+                req_obj.insert(
+                    "tools".into(),
+                    json!([{ "functionDeclarations": all_decls }]),
+                );
+                req_obj.insert(
+                    "toolConfig".into(),
+                    json!({ "functionCallingConfig": { "mode": "VALIDATED" } }),
+                );
+            } else {
+                req_obj.insert("tools".into(), Value::Array(Vec::new()));
             }
         }
     }
@@ -2622,6 +4078,31 @@ pub fn transform_antigravity_request(
     envelope.insert("requestId".into(), json!(request_id));
     envelope.insert("request".into(), Value::Object(req_obj));
     Value::Object(envelope)
+}
+
+/// Sanitize Antigravity/Gemini function name (`[a-zA-Z_][a-zA-Z0-9_.:\-]{0,63}`, `antigravity.js` L25-30).
+fn sanitize_ag_function_name(name: &str) -> String {
+    if name.is_empty() {
+        return "_unknown".to_string();
+    }
+    let mut s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if !s
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        s.insert(0, '_');
+    }
+    s.chars().take(64).collect()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2762,8 +4243,14 @@ pub fn resolve_xiaomi_tokenplan_url(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Kiro (`kiro.js` + `kiroConstants.js`)
+// Kiro (`kiro.js` + `kiroClient.js` + `kiroConstants.js` + `kiroIdentity.js`)
 // ─────────────────────────────────────────────────────────────────────────────
+
+pub const KIRO_IDE_VERSION: &str = "1.4.154";
+const KIRO_SDK_VERSION: &str = "1.0.0";
+const KIRO_AGENT_OS: &str = "windows";
+const KIRO_AGENT_OS_VERSION: &str = "10.0.26200";
+const KIRO_NODE_VERSION: &str = "22.21.1";
 
 const KIRO_RUNTIME_REGIONS: &[&str] = &["us-east-1", "eu-central-1"];
 const KIRO_DEFAULT_BUILDER_PROFILE_ARN: &str =
@@ -2771,18 +4258,66 @@ const KIRO_DEFAULT_BUILDER_PROFILE_ARN: &str =
 const KIRO_DEFAULT_SOCIAL_PROFILE_ARN: &str =
     "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK";
 
-/// Order Kiro endpoints: `q.*` first, then other `amazonaws.com` (regionalized), then `kiro.dev` (`kiro.js`).
+/// Build the Kiro IDE `User-Agent` and `x-amz-user-agent` header pair (`open-sse/shared/kiroIdentity.js`).
+/// `client` is `"streaming"` (`codewhispererstreaming`, `m/E`) or `"runtime"` (`codewhispererruntime`, `m/N,E`).
+pub fn build_kiro_identity_headers(
+    credentials: &Credentials,
+    client: &str,
+) -> IndexMap<String, String> {
+    let seed = credentials
+        .psd_str("clientId")
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            credentials
+                .refresh_token
+                .as_ref()
+                .map(Secret::expose)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| credentials.psd_str("profileArn").filter(|s| !s.is_empty()))
+        .or_else(|| credentials.api_key_str().filter(|s| !s.is_empty()))
+        .or_else(|| credentials.access_token_str().filter(|s| !s.is_empty()))
+        .unwrap_or("kiro-anonymous");
+    let machine_id = hex::encode(Sha256::digest(seed.as_bytes()));
+    let (api, metrics) = if client == "streaming" {
+        ("codewhispererstreaming", "E")
+    } else {
+        ("codewhispererruntime", "N,E")
+    };
+    let identity = format!("KiroIDE-{KIRO_IDE_VERSION}-{machine_id}");
+    let mut out = IndexMap::new();
+    out.insert(
+        "User-Agent".into(),
+        format!(
+            "aws-sdk-js/{KIRO_SDK_VERSION} ua/2.1 os/{KIRO_AGENT_OS}#{KIRO_AGENT_OS_VERSION} lang/js md/nodejs#{KIRO_NODE_VERSION} api/{api}#{KIRO_SDK_VERSION} m/{metrics} {identity}"
+        ),
+    );
+    out.insert(
+        "x-amz-user-agent".into(),
+        format!("aws-sdk-js/{KIRO_SDK_VERSION} {identity}"),
+    );
+    out
+}
+
+/// Order Kiro endpoints: `q.*` first, then other `amazonaws.com`, then `kiro.dev` (`kiro.js` L303-336).
+/// Only `q` and `runtime` are regionalized; `codewhisperer` MUST stay on `us-east-1`.
 pub fn ordered_kiro_base_urls(base_urls: &[String], credentials: &Credentials) -> Vec<String> {
     let region = credentials
         .psd_str("region")
+        .map(str::trim)
         .filter(|r| KIRO_RUNTIME_REGIONS.contains(r))
         .unwrap_or("us-east-1");
     let regionalize = |u: &String| -> String {
-        if u.contains(".amazonaws.com") || u.contains(".kiro.dev") {
-            u.replace("us-east-1", region)
-        } else {
-            u.clone()
+        if u.contains("://codewhisperer.") {
+            // CodeWhisperer data plane is us-east-1 only (`KIRO_SERVICE_REGIONS.codewhisperer`).
+            return u.clone();
         }
+        if (u.contains("://q.") && u.contains(".amazonaws.com"))
+            || (u.contains("://runtime.") && u.contains(".kiro.dev"))
+        {
+            return u.replace("us-east-1", region);
+        }
+        u.clone()
     };
     let mut q_urls = Vec::new();
     let mut aws_urls = Vec::new();
@@ -2807,53 +4342,108 @@ pub fn is_kiro_fallback_status(status: u16) -> bool {
     matches!(status, 401 | 403 | 404)
 }
 
-/// Apply Kiro AWS CodeWhisperer identity headers (`kiro.js`).
+/// Resolve the CodeWhisperer profile ARN from `ListAvailableProfiles` (`providerHelpers.js` L55-74).
+pub async fn fetch_kiro_profile_arn(clients: &HttpClients, access_token: &str) -> Option<String> {
+    if access_token.is_empty() {
+        return None;
+    }
+    let url = "https://codewhisperer.us-east-1.amazonaws.com/ListAvailableProfiles";
+    let client = clients.client_for(url, None).ok()?;
+    let creds = Credentials {
+        access_token: Some(Secret::new(access_token)),
+        ..Default::default()
+    };
+    let id_headers = build_kiro_identity_headers(&creds, "runtime");
+    let mut req = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("Authorization", format!("Bearer {access_token}"));
+    for (k, v) in id_headers {
+        req = req.header(k, v);
+    }
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        req.json(&json!({ "maxResults": 10 })).send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let data: Value = resp.json().await.ok()?;
+    data.get("profiles")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|p| p.get("arn").and_then(Value::as_str))
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Apply Kiro AWS CodeWhisperer identity headers (`kiro.js` L238-286).
 pub fn apply_kiro_headers(
     headers: &mut IndexMap<String, String>,
     url: &str,
     credentials: &Credentials,
 ) {
     let auth_method = credentials.psd_str("authMethod").unwrap_or("");
-    if let Some(tok) = credentials
-        .access_token_str()
-        .or_else(|| credentials.api_key_str())
-    {
-        headers.insert("Authorization".into(), format!("Bearer {tok}"));
-        if auth_method != "api_key" {
-            headers.insert("x-amz-sso-bearer".into(), tok.to_string());
-        }
-    }
-    if auth_method == "api_key" {
-        headers.insert("TokenType".into(), "API_KEY".into());
-    } else if auth_method == "external_idp" {
-        headers.insert("TokenType".into(), "EXTERNAL_IDP".into());
+    let is_api_key = auth_method == "api_key";
+    let is_external_idp = auth_method == "external_idp";
+
+    for (k, v) in build_kiro_identity_headers(credentials, "streaming") {
+        headers.insert(k, v);
     }
     headers.insert("Amz-Sdk-Request".into(), "attempt=1; max=3".into());
     headers.insert(
         "Amz-Sdk-Invocation-Id".into(),
         uuid::Uuid::new_v4().to_string(),
     );
-    headers.insert(
-        "x-amz-user-agent".into(),
-        "aws-sdk-js/1.0.0 KiroIDE-0.8.0-9router".into(),
-    );
+
+    if is_api_key {
+        if let Some(key) = credentials
+            .api_key_str()
+            .or_else(|| credentials.access_token_str())
+        {
+            headers.insert("Authorization".into(), format!("Bearer {key}"));
+            headers.insert("TokenType".into(), "API_KEY".into());
+        }
+    } else if let Some(tok) = credentials.access_token_str() {
+        headers.insert("Authorization".into(), format!("Bearer {tok}"));
+        if is_external_idp {
+            headers.insert("TokenType".into(), "EXTERNAL_IDP".into());
+        }
+    } else if let Some(key) = credentials.api_key_str() {
+        headers.insert("Authorization".into(), format!("Bearer {key}"));
+    }
+
+    if let Some(tok) = credentials.access_token_str() {
+        headers.insert("x-amz-sso-bearer".into(), tok.to_string());
+    }
     headers.insert("x-amzn-kiro-agent-mode".into(), "spec".into());
     headers.insert(
         "x-amzn-codewhisperer-machine-id".into(),
         "kiro-desktop".into(),
     );
-    let profile_arn = credentials
+
+    // Only set profile ARN header when stored, or for explicit social/builder-id fallback;
+    // NEVER inject a default builder ARN for `api_key`, `idc`, or `external_idp` (`kiro.js` L280-283).
+    let profile_arn: Option<&str> = credentials
         .psd_str("profileArn")
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(if matches!(auth_method, "google" | "github") {
-            KIRO_DEFAULT_SOCIAL_PROFILE_ARN
-        } else {
-            KIRO_DEFAULT_BUILDER_PROFILE_ARN
+        .or(match auth_method {
+            "google" | "github" => Some(KIRO_DEFAULT_SOCIAL_PROFILE_ARN),
+            "builder-id" | "builder_id" => Some(KIRO_DEFAULT_BUILDER_PROFILE_ARN),
+            _ => None,
         });
-    headers.insert(
-        "x-amzn-codewhisperer-profile-arn".into(),
-        profile_arn.to_string(),
-    );
+    if let Some(arn) = profile_arn {
+        headers.insert("x-amzn-codewhisperer-profile-arn".into(), arn.to_string());
+    } else {
+        headers.shift_remove("x-amzn-codewhisperer-profile-arn");
+    }
+
     if url.contains("://codewhisperer.") {
         headers.insert(
             "X-Amz-Target".into(),
@@ -3032,6 +4622,103 @@ pub fn is_google_ai_plan_forbidden_header(name: &str) -> bool {
     )
 }
 
+pub const GAIP_SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+pub const GAIP_PACKED_SIGNATURE_PREFIX: &str = "gaip1:";
+/// Provisioning 403 retry schedule (`PERMISSION_PROPAGATION_DELAYS_MS` in `google-ai-plan.js` L37).
+pub const GAIP_PERMISSION_PROPAGATION_DELAYS_MS: &[u64] = &[2000, 4000, 8000, 15000];
+const GAIP_HEAD_BUFFER_MAX_MS: u64 = 15_000;
+const GAIP_RESET_COUNTDOWN_MIN_MS: i64 = 300_000;
+const GAIP_PLAN_NAME: &str = "Google AI Ultra plan";
+
+static GAIP_CLOCK_OFFSET_S: AtomicI64 = AtomicI64::new(0);
+
+static GAIP_ALLOWANCE_TEXT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)\breached (?:your monthly|today's)\b[^\n]*?\b(?:allowance|limit)\b").ok()
+});
+static GAIP_SANITIZED_QUOTA_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)\brate limit exceeded(?: for model \S+)? \((?:limit: (\d+) )?(?:tokens|requests|usage|allowance) per (?:month|day)\)").ok()
+});
+static GAIP_ALLOWANCE_QUOTA_ID_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"Month|Per30Days|Week|PerDay").ok());
+static GAIP_UPGRADE_TIER_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)\bupgrade your tier\b").ok());
+static GAIP_RETRY_IN_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)\bretry in\b").ok());
+static GAIP_SCOPE_INSUFFICIENT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)\binsufficient authentication scopes\b|ACCESS_TOKEN_SCOPE_INSUFFICIENT").ok()
+});
+static GAIP_CONFIG_PROBLEM_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)SERVICE_DISABLED|oauth client is not authorized").ok());
+static GAIP_PERMISSION_PROPAGATION_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bpropagation of the new permission may take a few minutes\b").ok()
+});
+static GAIP_UNSUPPORTED_LOCATION_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)\blocation is not supported\b|\bnot available in your current location\b").ok()
+});
+static GAIP_UNSUPPORTED_FOR_PLAN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)not supported for per-user quota|(?:isn't|aren't) supported for this request")
+        .ok()
+});
+static GAIP_RETRY_DELAY_SECS_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^(\d+(?:\.\d+)?)s$").ok());
+
+/// True when a 403 body indicates transient Google AI Ultra plan permission propagation (`google-ai-plan.js` L70).
+pub fn is_google_ai_plan_permission_propagation(text: &str) -> bool {
+    GAIP_PERMISSION_PROPAGATION_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(text))
+}
+
+fn is_real_gaip_signature(sig: &str) -> bool {
+    !sig.is_empty()
+        && sig != GAIP_SKIP_THOUGHT_SIGNATURE
+        && sig != DEFAULT_THINKING_AG_SIGNATURE
+        && sig != DEFAULT_THINKING_GEMINI_CLI_SIGNATURE
+        && sig != DEFAULT_THINKING_VERTEX_SIGNATURE
+        && !sig.starts_with(GAIP_PACKED_SIGNATURE_PREFIX)
+}
+
+/// Pack preceding thought signatures + a call's own signature into `gaip1:<t1,t2>:<own>` (`packSignature`).
+pub fn pack_gaip_signature(thoughts: &[String], own: Option<&str>) -> String {
+    let own_s = own.unwrap_or("");
+    if thoughts.is_empty() && own_s.is_empty() {
+        return GAIP_SKIP_THOUGHT_SIGNATURE.to_string();
+    }
+    format!(
+        "{GAIP_PACKED_SIGNATURE_PREFIX}{}:{own_s}",
+        thoughts.join(",")
+    )
+}
+
+/// Unpack a call part's `thoughtSignature` into `(preceding_thoughts, own_signature)` (`unpackSignature`).
+pub fn unpack_gaip_signature(sig: Option<&str>) -> (Vec<String>, Option<String>) {
+    let Some(s) = sig else {
+        return (Vec::new(), None);
+    };
+    let Some(rest) = s.strip_prefix(GAIP_PACKED_SIGNATURE_PREFIX) else {
+        return (
+            Vec::new(),
+            if is_real_gaip_signature(s) {
+                Some(s.to_string())
+            } else {
+                None
+            },
+        );
+    };
+    let (thought_list, own_raw) = rest.split_once(':').unwrap_or((rest, ""));
+    let thoughts = thought_list
+        .split(',')
+        .filter(|t| is_real_gaip_signature(t))
+        .map(str::to_string)
+        .collect();
+    let own = if is_real_gaip_signature(own_raw) {
+        Some(own_raw.to_string())
+    } else {
+        None
+    };
+    (thoughts, own)
+}
+
 fn gaip_media_content(mime: Option<&str>, key: &str, val: &str) -> Value {
     let mime_type = mime
         .filter(|s| !s.is_empty())
@@ -3067,8 +4754,10 @@ fn gaip_function_result_value(resp: &Value) -> String {
     }
 }
 
-/// Convert Gemini `generateContent` body into Google AI Plan Interactions API body (`google-ai-plan.js`).
-pub fn transform_google_ai_plan_body(model: &str, body: &Value, stream: bool) -> Value {
+/// Convert Gemini `generateContent` body into Google AI Plan Interactions API body (`google-ai-plan.js` L242-258).
+/// Always sets `stream: true` and `store: false` upstream; handles `gaip1:` thought signature unpacking
+/// and `skip_thought_signature_validator` injection.
+pub fn transform_google_ai_plan_body(model: &str, body: &Value, _stream: bool) -> Value {
     let req = body
         .get("request")
         .filter(|v| v.is_object())
@@ -3086,62 +4775,111 @@ pub fn transform_google_ai_plan_body(model: &str, body: &Value, stream: bool) ->
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             if role == "model" {
+                enum ModelItem<'a> {
+                    Text(&'a str),
+                    Call { fc: &'a Value, own: Option<String> },
+                }
+                let mut thoughts: Vec<Value> = Vec::new();
+                let mut rest: Vec<ModelItem<'_>> = Vec::new();
                 for p in parts {
+                    let sig = p
+                        .get("thoughtSignature")
+                        .or_else(|| p.get("thought_signature"))
+                        .and_then(Value::as_str);
                     if let Some(fc) = p.get("functionCall") {
-                        let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
-                        call_seq += 1;
-                        let id = fc
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("call_{call_seq}"));
-                        if fc.get("id").and_then(Value::as_str).is_none() {
-                            unanswered_by_name
-                                .entry(name.to_string())
-                                .or_default()
-                                .push(id.clone());
+                        let (packed, own) = unpack_gaip_signature(sig);
+                        for t in packed {
+                            thoughts.push(json!({ "type": "thought", "signature": t }));
                         }
-                        let mut step = json!({
-                            "type": "function_call",
-                            "id": id,
-                            "name": name,
-                            "arguments": fc.get("args").cloned().unwrap_or_else(|| json!({})),
-                        });
-                        if let Some(sig) = p
-                            .get("thoughtSignature")
-                            .or_else(|| p.get("thought_signature"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            if let Some(so) = step.as_object_mut() {
-                                so.insert("signature".into(), json!(sig));
+                        rest.push(ModelItem::Call { fc, own });
+                        continue;
+                    }
+                    let is_thought = p.get("thought").and_then(Value::as_bool) == Some(true);
+                    let text_opt = p.get("text").and_then(Value::as_str);
+                    if is_thought || (text_opt.is_none_or(str::is_empty) && sig.is_some()) {
+                        if let Some(real_sig) = sig.filter(|s| is_real_gaip_signature(s)) {
+                            let mut th = Map::new();
+                            th.insert("type".into(), json!("thought"));
+                            th.insert("signature".into(), json!(real_sig));
+                            if is_thought {
+                                if let Some(t) = text_opt.filter(|s| !s.is_empty()) {
+                                    th.insert(
+                                        "summary".into(),
+                                        json!([{ "type": "text", "text": t }]),
+                                    );
+                                }
+                            }
+                            thoughts.push(Value::Object(th));
+                        }
+                        continue;
+                    }
+                    if let Some(t) = text_opt.filter(|s| !s.trim().is_empty()) {
+                        rest.push(ModelItem::Text(t));
+                    }
+                }
+
+                let mut signed = !thoughts.is_empty();
+                input.extend(thoughts);
+                for item in rest {
+                    match item {
+                        ModelItem::Text(t) => {
+                            let appended = input
+                                .last_mut()
+                                .filter(|last| {
+                                    last.get("type").and_then(Value::as_str) == Some("model_output")
+                                })
+                                .and_then(|last| {
+                                    last.get_mut("content").and_then(Value::as_array_mut)
+                                })
+                                .map(|arr| {
+                                    arr.push(json!({ "type": "text", "text": t }));
+                                })
+                                .is_some();
+                            if !appended {
+                                input.push(json!({
+                                    "type": "model_output",
+                                    "content": [{ "type": "text", "text": t }],
+                                }));
                             }
                         }
-                        input.push(step);
-                    } else if let Some(t) = p
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        if p.get("thought").and_then(Value::as_bool) == Some(true) {
-                            continue;
-                        }
-                        let appended = input
-                            .last_mut()
-                            .filter(|last| {
-                                last.get("type").and_then(Value::as_str) == Some("model_output")
-                            })
-                            .and_then(|last| last.get_mut("content").and_then(Value::as_array_mut))
-                            .map(|arr| {
-                                arr.push(json!({ "type": "text", "text": t }));
-                            })
-                            .is_some();
-                        if !appended {
-                            input.push(json!({
-                                "type": "model_output",
-                                "content": [{ "type": "text", "text": t }],
-                            }));
+                        ModelItem::Call { fc, own } => {
+                            let name = fc.get("name").and_then(Value::as_str).unwrap_or("");
+                            let explicit_id = fc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
+                            let id = match explicit_id {
+                                Some(i) => i.to_string(),
+                                None => {
+                                    call_seq += 1;
+                                    let gen = format!("call_{call_seq}");
+                                    unanswered_by_name
+                                        .entry(name.to_string())
+                                        .or_default()
+                                        .push(gen.clone());
+                                    gen
+                                }
+                            };
+                            let signature = match own {
+                                Some(o) => {
+                                    signed = true;
+                                    Some(o)
+                                }
+                                None if !signed => Some(GAIP_SKIP_THOUGHT_SIGNATURE.to_string()),
+                                None => None,
+                            };
+                            let mut step = Map::new();
+                            step.insert("type".into(), json!("function_call"));
+                            step.insert("id".into(), json!(id));
+                            step.insert("name".into(), json!(name));
+                            step.insert(
+                                "arguments".into(),
+                                fc.get("args").cloned().unwrap_or_else(|| json!({})),
+                            );
+                            if let Some(sig_val) = signature {
+                                step.insert("signature".into(), json!(sig_val));
+                            }
+                            input.push(Value::Object(step));
                         }
                     }
                 }
@@ -3312,11 +5050,16 @@ pub fn transform_google_ai_plan_body(model: &str, body: &Value, stream: bool) ->
         }
     }
 
-    let clean_model = model.strip_prefix("models/").unwrap_or(model);
+    let raw_model = if model.is_empty() {
+        body.get("model").and_then(Value::as_str).unwrap_or("")
+    } else {
+        model
+    };
+    let clean_model = raw_model.strip_prefix("models/").unwrap_or(raw_model);
     let mut out = Map::new();
     out.insert("model".into(), json!(clean_model));
     out.insert("store".into(), Value::Bool(false));
-    out.insert("stream".into(), Value::Bool(stream));
+    out.insert("stream".into(), Value::Bool(true));
     if let Some(sys) = req
         .get("systemInstruction")
         .and_then(|s| s.get("parts"))
@@ -3335,11 +5078,1124 @@ pub fn transform_google_ai_plan_body(model: &str, body: &Value, stream: bool) ->
     if !tools_out.is_empty() {
         out.insert("tools".into(), Value::Array(tools_out));
     }
-    if !gen_cfg.is_empty() {
-        out.insert("generation_config".into(), Value::Object(gen_cfg));
-    }
+    out.insert("generation_config".into(), Value::Object(gen_cfg));
     out.insert("input".into(), Value::Array(input));
     Value::Object(out)
+}
+
+enum GaipOpenStep {
+    Thought {
+        signature: Option<String>,
+    },
+    Text,
+    Call {
+        id: Option<String>,
+        name: String,
+        args: String,
+        signature: Option<String>,
+    },
+}
+
+/// Folds Google AI Plan Interactions SSE events into Gemini response chunks (`InteractionsToGemini` in `google-ai-plan.js` L274-426).
+pub struct InteractionsToGemini {
+    model: String,
+    response_id: String,
+    open: std::collections::BTreeMap<i64, GaipOpenStep>,
+    pub completed: bool,
+    pub error: Option<Value>,
+    parts: Vec<Value>,
+    pending_thoughts: Vec<String>,
+    finish_reason: Option<String>,
+    usage_metadata: Option<Value>,
+}
+
+impl InteractionsToGemini {
+    pub fn new(model: &str) -> Self {
+        let ts = chrono::Utc::now().timestamp_millis() as u64;
+        Self {
+            model: model.to_string(),
+            response_id: format!("gaip-{ts:x}"),
+            open: std::collections::BTreeMap::new(),
+            completed: false,
+            error: None,
+            parts: Vec::new(),
+            pending_thoughts: Vec::new(),
+            finish_reason: None,
+            usage_metadata: None,
+        }
+    }
+
+    fn chunk(
+        &self,
+        parts: Vec<Value>,
+        finish_reason: Option<&str>,
+        usage_metadata: Option<&Value>,
+    ) -> Value {
+        let mut candidate = Map::new();
+        candidate.insert("content".into(), json!({ "role": "model", "parts": parts }));
+        candidate.insert("index".into(), json!(0));
+        if let Some(fr) = finish_reason {
+            candidate.insert("finishReason".into(), json!(fr));
+        }
+        let mut out = Map::new();
+        out.insert(
+            "candidates".into(),
+            Value::Array(vec![Value::Object(candidate)]),
+        );
+        if let Some(u) = usage_metadata {
+            out.insert("usageMetadata".into(), u.clone());
+        }
+        out.insert("modelVersion".into(), json!(self.model));
+        out.insert("responseId".into(), json!(self.response_id));
+        Value::Object(out)
+    }
+
+    fn emit(&mut self, out: &mut Vec<Value>, part: Value) {
+        self.parts.push(part.clone());
+        out.push(self.chunk(vec![part], None, None));
+    }
+
+    fn open_step(&mut self, index: i64, step_type: &str, step: &Value) -> bool {
+        let entry = match step_type {
+            "thought" => Some(GaipOpenStep::Thought {
+                signature: step
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            }),
+            "model_output" => Some(GaipOpenStep::Text),
+            "function_call" => {
+                let args = step
+                    .get("arguments")
+                    .and_then(Value::as_object)
+                    .filter(|m| !m.is_empty())
+                    .and_then(|m| serde_json::to_string(m).ok())
+                    .unwrap_or_default();
+                Some(GaipOpenStep::Call {
+                    id: step
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    name: step
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    args,
+                    signature: step
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                })
+            }
+            _ => None,
+        };
+        if let Some(e) = entry {
+            self.open.insert(index, e);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close_step(&mut self, index: i64, out: &mut Vec<Value>) {
+        let Some(entry) = self.open.remove(&index) else {
+            return;
+        };
+        match entry {
+            GaipOpenStep::Thought {
+                signature: Some(sig),
+            } => {
+                self.pending_thoughts.push(sig);
+            }
+            GaipOpenStep::Call {
+                id,
+                name,
+                args,
+                signature,
+            } => {
+                let parsed_args = if args.is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str::<Value>(&args)
+                        .ok()
+                        .filter(|v| v.is_object())
+                        .unwrap_or_else(|| json!({}))
+                };
+                let mut fc = Map::new();
+                if let Some(cid) = id {
+                    fc.insert("id".into(), json!(cid));
+                }
+                fc.insert("name".into(), json!(name));
+                fc.insert("args".into(), parsed_args);
+                let packed = pack_gaip_signature(&self.pending_thoughts, signature.as_deref());
+                self.pending_thoughts.clear();
+                self.emit(
+                    out,
+                    json!({
+                        "functionCall": Value::Object(fc),
+                        "thoughtSignature": packed,
+                    }),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn close_all(&mut self, out: &mut Vec<Value>) {
+        let keys: Vec<i64> = self.open.keys().copied().collect();
+        for idx in keys {
+            self.close_step(idx, out);
+        }
+    }
+
+    pub fn push(&mut self, event: &Value) -> Vec<Value> {
+        let mut out = Vec::new();
+        let Some(ev_type) = event.get("event_type").and_then(Value::as_str) else {
+            return out;
+        };
+        match ev_type {
+            "step.start" => {
+                let Some(idx) = event.get("index").and_then(Value::as_i64) else {
+                    return out;
+                };
+                let Some(step) = event.get("step").filter(|v| v.is_object()) else {
+                    return out;
+                };
+                if self.open.contains_key(&idx) {
+                    return out;
+                }
+                let stype = step.get("type").and_then(Value::as_str).unwrap_or("");
+                if !self.open_step(idx, stype, step) {
+                    return out;
+                }
+                if stype == "thought" {
+                    if let Some(summary) = step.get("summary").and_then(Value::as_array) {
+                        for p in summary {
+                            if let Some(t) = p.get("text").and_then(Value::as_str) {
+                                if !t.is_empty() {
+                                    self.emit(&mut out, json!({ "thought": true, "text": t }));
+                                }
+                            }
+                        }
+                    }
+                } else if stype == "model_output" {
+                    if let Some(content) = step.get("content").and_then(Value::as_array) {
+                        for p in content {
+                            if let Some(t) = p.get("text").and_then(Value::as_str) {
+                                if !t.is_empty() {
+                                    self.emit(&mut out, json!({ "text": t }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "step.delta" => {
+                let Some(idx) = event.get("index").and_then(Value::as_i64) else {
+                    return out;
+                };
+                let Some(delta) = event.get("delta").filter(|v| v.is_object()) else {
+                    return out;
+                };
+                let dtype = delta.get("type").and_then(Value::as_str).unwrap_or("");
+                if !self.open.contains_key(&idx) {
+                    let inferred = match dtype {
+                        "text" => Some("model_output"),
+                        "arguments_delta" => Some("function_call"),
+                        "thought_summary" | "thought_signature" => Some("thought"),
+                        _ => None,
+                    };
+                    if let Some(inf) = inferred {
+                        let empty = json!({});
+                        self.open_step(idx, inf, &empty);
+                    } else {
+                        return out;
+                    }
+                }
+                let mut emit_part: Option<Value> = None;
+                if let Some(entry) = self.open.get_mut(&idx) {
+                    match (dtype, entry) {
+                        ("thought_summary", GaipOpenStep::Thought { .. }) => {
+                            if let Some(t) = delta
+                                .get("content")
+                                .and_then(|c| c.get("text"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                emit_part = Some(json!({ "thought": true, "text": t }));
+                            }
+                        }
+                        ("thought_signature", GaipOpenStep::Thought { signature })
+                        | ("thought_signature", GaipOpenStep::Call { signature, .. }) => {
+                            if let Some(sig) = delta
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                *signature = Some(sig.to_string());
+                            }
+                        }
+                        ("text", GaipOpenStep::Text) => {
+                            if let Some(t) = delta
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                emit_part = Some(json!({ "text": t }));
+                            }
+                        }
+                        ("arguments_delta", GaipOpenStep::Call { args, .. }) => {
+                            if let Some(a) = delta.get("arguments").and_then(Value::as_str) {
+                                args.push_str(a);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(part) = emit_part {
+                    self.emit(&mut out, part);
+                }
+            }
+            "step.stop" => {
+                if let Some(idx) = event.get("index").and_then(Value::as_i64) {
+                    self.close_step(idx, &mut out);
+                }
+            }
+            "interaction.completed" => {
+                self.close_all(&mut out);
+                let interaction = event.get("interaction").filter(|v| v.is_object());
+                let status = interaction
+                    .and_then(|i| i.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mapped_finish = match status {
+                    "completed" | "requires_action" => Some("STOP"),
+                    "incomplete" => Some("MAX_TOKENS"),
+                    _ => None,
+                };
+                let Some(finish_reason) = mapped_finish else {
+                    let mut err_obj = interaction
+                        .and_then(|i| i.get("error"))
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !err_obj.contains_key("code") {
+                        err_obj.insert("code".into(), json!(502));
+                    }
+                    if err_obj
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                    {
+                        let st = if status.is_empty() { "unknown" } else { status };
+                        err_obj.insert(
+                            "message".into(),
+                            json!(format!(
+                                "Google AI plan interaction ended with status \"{st}\""
+                            )),
+                        );
+                    }
+                    self.error = Some(Value::Object(err_obj));
+                    return out;
+                };
+                let pending = std::mem::take(&mut self.pending_thoughts);
+                for sig in pending {
+                    self.emit(&mut out, json!({ "thoughtSignature": sig }));
+                }
+                let usage = interaction.and_then(|i| i.get("usage"));
+                let usage_meta = json!({
+                    "promptTokenCount": usage.and_then(|u| u.get("total_input_tokens")).and_then(Value::as_i64).unwrap_or(0),
+                    "cachedContentTokenCount": usage.and_then(|u| u.get("total_cached_tokens")).and_then(Value::as_i64).unwrap_or(0),
+                    "candidatesTokenCount": usage.and_then(|u| u.get("total_output_tokens")).and_then(Value::as_i64).unwrap_or(0),
+                    "thoughtsTokenCount": usage.and_then(|u| u.get("total_thought_tokens")).and_then(Value::as_i64).unwrap_or(0),
+                    "totalTokenCount": usage.and_then(|u| u.get("total_tokens")).and_then(Value::as_i64).unwrap_or(0),
+                });
+                self.finish_reason = Some(finish_reason.to_string());
+                self.usage_metadata = Some(usage_meta.clone());
+                out.push(self.chunk(Vec::new(), Some(finish_reason), Some(&usage_meta)));
+                self.completed = true;
+            }
+            "error" => {
+                self.close_all(&mut out);
+                self.error = Some(
+                    event
+                        .get("error")
+                        .filter(|v| !v.is_null())
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "message": "Google AI plan stream error" })),
+                );
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut merged: Vec<Value> = Vec::new();
+        for part in &self.parts {
+            let is_text = part.get("text").and_then(Value::as_str).is_some()
+                && part.get("functionCall").is_none()
+                && part.get("thoughtSignature").is_none();
+            let part_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+            let mut did_merge = false;
+            if is_text {
+                if let Some(last) = merged.last_mut() {
+                    let last_is_text = last.get("text").and_then(Value::as_str).is_some()
+                        && last.get("functionCall").is_none()
+                        && last.get("thoughtSignature").is_none();
+                    let last_thought = last.get("thought").and_then(Value::as_bool) == Some(true);
+                    if last_is_text && last_thought == part_thought {
+                        if let (Some(lt), Some(pt)) = (
+                            last.get_mut("text").and_then(|v| {
+                                if let Value::String(s) = v {
+                                    Some(s)
+                                } else {
+                                    None
+                                }
+                            }),
+                            part.get("text").and_then(Value::as_str),
+                        ) {
+                            lt.push_str(pt);
+                            did_merge = true;
+                        }
+                    }
+                }
+            }
+            if !did_merge {
+                merged.push(part.clone());
+            }
+        }
+        self.chunk(
+            merged,
+            Some(self.finish_reason.as_deref().unwrap_or("STOP")),
+            self.usage_metadata.as_ref(),
+        )
+    }
+}
+
+fn gaip_rpc_status_http(code_or_status: &str) -> Option<u16> {
+    match code_or_status {
+        "INVALID_ARGUMENT" | "FAILED_PRECONDITION" => Some(400),
+        "UNAUTHENTICATED" => Some(401),
+        "PERMISSION_DENIED" => Some(403),
+        "NOT_FOUND" => Some(404),
+        "RESOURCE_EXHAUSTED" => Some(429),
+        "INTERNAL" => Some(500),
+        "UNAVAILABLE" => Some(503),
+        "DEADLINE_EXCEEDED" => Some(504),
+        _ => None,
+    }
+}
+
+fn gaip_error_status(error: &Value) -> u16 {
+    if let Some(n) = error.get("code").and_then(Value::as_u64) {
+        if (400..=599).contains(&n) {
+            return n as u16;
+        }
+    }
+    if let Some(s) = error.get("code").and_then(Value::as_str) {
+        if let Ok(n) = s.parse::<u16>() {
+            if (400..=599).contains(&n) {
+                return n;
+            }
+        }
+        if let Some(mapped) = gaip_rpc_status_http(s) {
+            return mapped;
+        }
+    }
+    if let Some(s) = error.get("status").and_then(Value::as_str) {
+        if let Some(mapped) = gaip_rpc_status_http(s) {
+            return mapped;
+        }
+    }
+    502
+}
+
+fn gaip_error_response(error: &Value) -> reqwest::Response {
+    let status = gaip_error_status(error);
+    build_synthetic_json_response(status, &json!({ "error": error }))
+}
+
+fn parse_gaip_sse_line(line: &str) -> Option<Value> {
+    let trimmed = line.trim();
+    let payload = trimmed.strip_prefix("data:")?.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return None;
+    }
+    serde_json::from_str::<Value>(payload).ok()
+}
+
+/// Convert a Google AI Plan Interactions SSE stream into a single Gemini JSON response (`toGeminiJsonResponse`).
+pub async fn to_gemini_json_response(
+    response: reqwest::Response,
+    model: &str,
+) -> reqwest::Response {
+    let mut folder = InteractionsToGemini::new(model);
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    while let Some(item) = stream.next().await {
+        let Ok(bytes) = item else {
+            break;
+        };
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim_end_matches('\r').to_string();
+            buffer.drain(..=pos);
+            if let Some(ev) = parse_gaip_sse_line(&line) {
+                let _ = folder.push(&ev);
+                if let Some(err) = folder.error.as_ref() {
+                    return gaip_error_response(err);
+                }
+            }
+        }
+    }
+    if !buffer.trim().is_empty() {
+        if let Some(ev) = parse_gaip_sse_line(buffer.trim()) {
+            let _ = folder.push(&ev);
+            if let Some(err) = folder.error.as_ref() {
+                return gaip_error_response(err);
+            }
+        }
+    }
+    if !folder.completed {
+        return gaip_error_response(&json!({
+            "code": 502,
+            "message": "Google AI plan stream ended before the interaction completed",
+        }));
+    }
+    build_synthetic_json_response(200, &folder.to_json())
+}
+
+/// Convert a Google AI Plan Interactions SSE stream into a Gemini SSE response (`toGeminiSseResponse`).
+/// Head-buffers until the first output chunk (up to 15s) so upfront `error` events become HTTP errors.
+pub async fn to_gemini_sse_response(response: reqwest::Response, model: &str) -> reqwest::Response {
+    let mut folder = InteractionsToGemini::new(model);
+    let mut upstream = response.bytes_stream();
+    let mut buffer = String::new();
+    let mut head: Vec<Value> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(GAIP_HEAD_BUFFER_MAX_MS);
+    let mut upstream_eof = false;
+
+    while head.is_empty() && !folder.completed {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let next_res = tokio::time::timeout(deadline - now, upstream.next()).await;
+        let Ok(next_item) = next_res else {
+            break;
+        };
+        let Some(item) = next_item else {
+            upstream_eof = true;
+            break;
+        };
+        let Ok(bytes) = item else {
+            upstream_eof = true;
+            break;
+        };
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim_end_matches('\r').to_string();
+            buffer.drain(..=pos);
+            if let Some(ev) = parse_gaip_sse_line(&line) {
+                head.extend(folder.push(&ev));
+                if let Some(err) = folder.error.as_ref() {
+                    return gaip_error_response(err);
+                }
+            }
+        }
+    }
+    if upstream_eof && !buffer.trim().is_empty() {
+        if let Some(ev) = parse_gaip_sse_line(buffer.trim()) {
+            head.extend(folder.push(&ev));
+            if let Some(err) = folder.error.as_ref() {
+                return gaip_error_response(err);
+            }
+        }
+        buffer.clear();
+    }
+    if upstream_eof && head.is_empty() && !folder.completed {
+        return gaip_error_response(&json!({
+            "code": 502,
+            "message": "Google AI plan stream ended before the interaction completed",
+        }));
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    tokio::spawn(async move {
+        let encode_chunk = |c: &Value| -> Bytes {
+            let s = serde_json::to_string(c).unwrap_or_else(|_| "{}".to_string());
+            Bytes::from(format!("data: {s}\n\n"))
+        };
+        for c in head {
+            if tx.send(Ok(encode_chunk(&c))).await.is_err() {
+                return;
+            }
+        }
+        if folder.completed || upstream_eof {
+            return;
+        }
+        while let Some(item) = upstream.next().await {
+            match item {
+                Ok(bytes) => {
+                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(pos) = buffer.find('\n') {
+                        let line = buffer[..pos].trim_end_matches('\r').to_string();
+                        buffer.drain(..=pos);
+                        if let Some(ev) = parse_gaip_sse_line(&line) {
+                            let chunks = folder.push(&ev);
+                            for c in chunks {
+                                if tx.send(Ok(encode_chunk(&c))).await.is_err() {
+                                    return;
+                                }
+                            }
+                            if let Some(err) = folder.error.as_ref() {
+                                let msg = err
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown");
+                                let _ = tx
+                                    .send(Err(std::io::Error::other(format!(
+                                        "Google AI plan stream error: {msg}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                            if folder.completed {
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                    return;
+                }
+            }
+        }
+        if !buffer.trim().is_empty() {
+            if let Some(ev) = parse_gaip_sse_line(buffer.trim()) {
+                for c in folder.push(&ev) {
+                    if tx.send(Ok(encode_chunk(&c))).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        if !folder.completed {
+            let _ = tx
+                .send(Err(std::io::Error::other(
+                    "Google AI plan stream ended before the interaction completed",
+                )))
+                .await;
+        }
+    });
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(
+        reqwest::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+        reqwest::header::CONNECTION,
+        HeaderValue::from_static("keep-alive"),
+    );
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    build_synthetic_response(200, &headers, reqwest::Body::wrap_stream(stream))
+}
+
+fn gaip_retry_delay_ms(error: Option<&Value>, retry_after_header: Option<&str>) -> Option<i64> {
+    if let Some(details) = error
+        .and_then(|e| e.get("details"))
+        .and_then(Value::as_array)
+    {
+        for d in details {
+            let is_retry = d
+                .get("@type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.ends_with("google.rpc.RetryInfo"));
+            if is_retry {
+                if let Some(delay_str) = d.get("retryDelay").and_then(Value::as_str) {
+                    if let Some(secs) = GAIP_RETRY_DELAY_SECS_RE
+                        .as_ref()
+                        .and_then(|re| re.captures(delay_str))
+                        .and_then(|c| c.get(1))
+                        .and_then(|m| m.as_str().parse::<f64>().ok())
+                    {
+                        return Some((secs * 1000.0).round() as i64);
+                    }
+                }
+            }
+        }
+    }
+    let header = retry_after_header?.trim();
+    if header.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = header.parse::<f64>() {
+        if secs.is_finite() {
+            return Some((secs * 1000.0).round() as i64);
+        }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(header)
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(header))
+    {
+        let diff = dt.timestamp_millis() - chrono::Utc::now().timestamp_millis();
+        return Some(diff.max(0));
+    }
+    None
+}
+
+fn gaip_quota_violation(error: Option<&Value>) -> Option<(bool, Option<f64>)> {
+    let details = error?.get("details")?.as_array()?;
+    let failure = details.iter().find(|d| {
+        d.get("@type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.ends_with("google.rpc.QuotaFailure"))
+    })?;
+    let violations = failure.get("violations")?.as_array()?;
+    let violation = violations
+        .iter()
+        .find(|v| {
+            v.get("quotaId").and_then(Value::as_str).is_some_and(|qid| {
+                GAIP_ALLOWANCE_QUOTA_ID_RE
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(qid))
+            })
+        })
+        .or_else(|| violations.first())?;
+    let qid = violation
+        .get("quotaId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_allowance = GAIP_ALLOWANCE_QUOTA_ID_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(qid));
+    let val = match violation.get("quotaValue") {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    Some((is_allowance, val))
+}
+
+/// Google AI Plan partner error classifier (`parseError` in `google-ai-plan.js` L640-681).
+/// Returns `(status, message, resets_at_ms)`.
+pub fn parse_google_ai_plan_error(
+    status: u16,
+    body_text: &str,
+    retry_after_header: Option<&str>,
+) -> Option<(u16, String, Option<i64>)> {
+    let parsed: Option<Value> = serde_json::from_str(body_text).ok();
+    let error = parsed.as_ref().and_then(|p| {
+        let root = match p {
+            Value::Array(arr) => arr.first()?,
+            other => other,
+        };
+        root.get("error")
+    });
+    let message = error
+        .and_then(|e| {
+            e.as_str()
+                .or_else(|| e.get("message").and_then(Value::as_str))
+        })
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if body_text.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                body_text.to_string()
+            }
+        });
+
+    if status == 429 {
+        let wait_ms = gaip_retry_delay_ms(error, retry_after_header);
+        let allowance_text = GAIP_ALLOWANCE_TEXT_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(&message));
+        let sanitized_caps = GAIP_SANITIZED_QUOTA_RE
+            .as_ref()
+            .and_then(|re| re.captures(&message));
+        let sanitized_zero = sanitized_caps
+            .as_ref()
+            .and_then(|c| c.get(1))
+            .is_some_and(|m| m.as_str() == "0");
+        let quota = gaip_quota_violation(error);
+        let upgrade_only = GAIP_UPGRADE_TIER_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(&message))
+            && !GAIP_RETRY_IN_RE
+                .as_ref()
+                .is_some_and(|re| re.is_match(&message))
+            && wait_ms.is_none();
+
+        if sanitized_zero
+            || (!allowance_text && (quota.is_some_and(|(_, v)| v == Some(0.0)) || upgrade_only))
+        {
+            return Some((
+                400,
+                format!(
+                    "This model or feature isn't available on the {GAIP_PLAN_NAME}. Switch to another Gemini model."
+                ),
+                None,
+            ));
+        }
+        if allowance_text
+            || sanitized_caps.is_some()
+            || quota.is_some_and(|(a, _)| a)
+            || wait_ms.is_some_and(|w| w >= GAIP_RESET_COUNTDOWN_MIN_MS)
+        {
+            let resets_at = wait_ms
+                .filter(|&w| w >= GAIP_RESET_COUNTDOWN_MIN_MS)
+                .map(|w| chrono::Utc::now().timestamp_millis() + w);
+            return Some((
+                429,
+                format!(
+                    "You've reached your monthly {GAIP_PLAN_NAME} allowance in third-party apps. Every plan model shares it."
+                ),
+                resets_at,
+            ));
+        }
+        return Some((
+            429,
+            format!("Google is limiting requests right now: {message}"),
+            None,
+        ));
+    }
+
+    if status == 403
+        && GAIP_SCOPE_INSUFFICIENT_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(body_text))
+    {
+        return Some((
+            403,
+            format!(
+                "The {GAIP_PLAN_NAME} access was not granted for this Google account. Reconnect and approve access."
+            ),
+            None,
+        ));
+    }
+    if status == 403 && is_google_ai_plan_permission_propagation(&message) {
+        return Some((
+            503,
+            format!(
+                "Google is still enabling the {GAIP_PLAN_NAME} for this account. Try again in a minute."
+            ),
+            None,
+        ));
+    }
+    if status == 403
+        && !GAIP_CONFIG_PROBLEM_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(body_text))
+    {
+        return Some((
+            403,
+            format!(
+                "This Google account doesn't have an eligible {GAIP_PLAN_NAME} (https://ai.dev/ultra)."
+            ),
+            None,
+        ));
+    }
+    if status == 400
+        && GAIP_UNSUPPORTED_FOR_PLAN_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(&message))
+    {
+        return Some((
+            400,
+            format!(
+                "This model or feature isn't available on the {GAIP_PLAN_NAME}. Switch to another Gemini model."
+            ),
+            None,
+        ));
+    }
+    if status == 400
+        && GAIP_UNSUPPORTED_LOCATION_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(&message))
+    {
+        return Some((
+            400,
+            format!("Gemini API access isn't available in your region ({message})"),
+            None,
+        ));
+    }
+    Some((status, message, None))
+}
+
+fn decode_p256_coord_32(b64: &str) -> Result<[u8; 32], String> {
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(b64))
+        .map_err(|e| format!("invalid base64url P-256 component: {e}"))?;
+    if raw.len() > 32 {
+        return Err("P-256 JWK coordinate exceeds 32 bytes".into());
+    }
+    let mut out = [0u8; 32];
+    let offset = 32 - raw.len();
+    out[offset..].copy_from_slice(&raw);
+    Ok(out)
+}
+
+/// Sign an RFC 9449 DPoP proof JWT (ES256 raw R||S) from a P-256 private JWK (`open-sse/utils/dpop.js`).
+pub fn sign_dpop_proof_es256(
+    jwk: &Value,
+    url: &str,
+    jti: &str,
+    iat: i64,
+    nonce: Option<&str>,
+) -> Result<String, String> {
+    let kty = jwk.get("kty").and_then(Value::as_str).unwrap_or("");
+    let crv = jwk.get("crv").and_then(Value::as_str).unwrap_or("");
+    if kty != "EC" || crv != "P-256" {
+        return Err("DPoP key must be an EC P-256 private JWK".into());
+    }
+    let x_str = jwk
+        .get("x")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "DPoP JWK missing x".to_string())?;
+    let y_str = jwk
+        .get("y")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "DPoP JWK missing y".to_string())?;
+    let d_str = jwk
+        .get("d")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "DPoP JWK missing d".to_string())?;
+
+    let x_bytes = decode_p256_coord_32(x_str)?;
+    let y_bytes = decode_p256_coord_32(y_str)?;
+    let d_bytes = decode_p256_coord_32(d_str)?;
+
+    // RFC 5958 PKCS#8 v1 PrivateKeyInfo DER for EC P-256 (138 bytes total):
+    // 30 81 87 (SEQ 135)
+    //   02 01 00 (version 0)
+    //   30 13 06 07 2A 86 48 CE 3D 02 01 06 08 2A 86 48 CE 3D 03 01 07 (ecPublicKey + prime256v1)
+    //   04 6D (OCTET STRING 109)
+    //     30 6B 02 01 01 04 20 <d:32> A1 44 03 42 00 04 <x:32> <y:32>
+    let mut pkcs8 = Vec::with_capacity(138);
+    pkcs8.extend_from_slice(&[
+        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D,
+        0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x04, 0x6D, 0x30,
+        0x6B, 0x02, 0x01, 0x01, 0x04, 0x20,
+    ]);
+    pkcs8.extend_from_slice(&d_bytes);
+    pkcs8.extend_from_slice(&[0xA1, 0x44, 0x03, 0x42, 0x00, 0x04]);
+    pkcs8.extend_from_slice(&x_bytes);
+    pkcs8.extend_from_slice(&y_bytes);
+
+    let parsed = url::Url::parse(url).map_err(|e| format!("invalid DPoP url: {e}"))?;
+    let htu = format!("{}{}", parsed.origin().ascii_serialization(), parsed.path());
+
+    let header = json!({
+        "typ": "dpop+jwt",
+        "alg": "ES256",
+        "jwk": { "kty": "EC", "crv": "P-256", "x": x_str, "y": y_str },
+    });
+    let mut claims = Map::new();
+    claims.insert("jti".into(), json!(jti));
+    claims.insert("htm".into(), json!("POST"));
+    claims.insert("htu".into(), json!(htu));
+    claims.insert("iat".into(), json!(iat));
+    if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+        claims.insert("nonce".into(), json!(n));
+    }
+
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let h_enc = b64.encode(serde_json::to_vec(&header).map_err(|e| e.to_string())?);
+    let c_enc = b64.encode(serde_json::to_vec(&Value::Object(claims)).map_err(|e| e.to_string())?);
+    let signing_input = format!("{h_enc}.{c_enc}");
+    let encoding_key = EncodingKey::from_ec_der(&pkcs8);
+    let sig_b64 =
+        jsonwebtoken::crypto::sign(signing_input.as_bytes(), &encoding_key, Algorithm::ES256)
+            .map_err(|e| format!("ES256 signing failed: {e}"))?;
+    Ok(format!("{signing_input}.{sig_b64}"))
+}
+
+fn gaip_random_jti() -> String {
+    let mut buf = [0u8; 24];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut buf);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+}
+
+/// Refresh a Google AI Plan OAuth grant with an ES256 DPoP proof (`refreshGoogleAiPlanToken` in `googleAiPlanAuth.js` L85-138).
+/// Retries once on `use_dpop_nonce` and once on clock-skew `invalid_dpop_proof`.
+pub async fn refresh_google_ai_plan_token(
+    clients: &HttpClients,
+    credentials: &Credentials,
+    client_id: &str,
+    client_secret: &str,
+    token_url: &str,
+) -> Option<RefreshedCredentials> {
+    let rt = credentials.refresh_token.as_ref()?.expose().to_string();
+    if rt.is_empty() {
+        return None;
+    }
+    let Some(dpop_jwk) = credentials.provider_specific_data.get("dpopJwk") else {
+        tracing::warn!("google-ai-plan: connection has no DPoP key, sign in again");
+        return Some(RefreshedCredentials::unrecoverable());
+    };
+    let is_valid_jwk = dpop_jwk.get("kty").and_then(Value::as_str) == Some("EC")
+        && dpop_jwk.get("crv").and_then(Value::as_str) == Some("P-256")
+        && dpop_jwk.get("x").and_then(Value::as_str).is_some()
+        && dpop_jwk.get("y").and_then(Value::as_str).is_some()
+        && dpop_jwk.get("d").and_then(Value::as_str).is_some();
+    if !is_valid_jwk {
+        tracing::warn!("google-ai-plan: connection has invalid DPoP key, sign in again");
+        return Some(RefreshedCredentials::unrecoverable());
+    }
+
+    let jwk_owned = dpop_jwk.clone();
+    let initial_nonce = credentials
+        .psd_str("dpopNonce")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cid = client_id.to_string();
+    let csec = client_secret.to_string();
+    let turl = token_url.to_string();
+
+    with_dedup_refresh("google-ai-plan", &rt, || async {
+        let mut nonce = initial_nonce.clone();
+        let mut nonce_retried = false;
+        let mut clock_retried = false;
+        let client = clients
+            .no_redirect_client_for(&turl, Some(credentials))
+            .ok()?;
+
+        loop {
+            let now_s =
+                chrono::Utc::now().timestamp() + GAIP_CLOCK_OFFSET_S.load(Ordering::Relaxed);
+            let proof = match sign_dpop_proof_es256(
+                &jwk_owned,
+                &turl,
+                &gaip_random_jti(),
+                now_s,
+                nonce.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::error!(error = %e, "google-ai-plan: DPoP proof signing failed");
+                    return None;
+                }
+            };
+            let mut form: Vec<(&str, &str)> = vec![
+                ("grant_type", "refresh_token"),
+                ("refresh_token", rt.as_str()),
+                ("client_id", cid.as_str()),
+            ];
+            if !csec.is_empty() {
+                form.push(("client_secret", csec.as_str()));
+            }
+            let resp = tokio::time::timeout(
+                Duration::from_secs(30),
+                client
+                    .post(&turl)
+                    .header("Accept", "application/json")
+                    .header("DPoP", proof)
+                    .form(&form)
+                    .send(),
+            )
+            .await
+            .ok()?
+            .ok()?;
+
+            let status = resp.status().as_u16();
+            let ok = resp.status().is_success();
+            let resp_nonce = resp
+                .headers()
+                .get("dpop-nonce")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let server_time_s = resp
+                .headers()
+                .get(reqwest::header::DATE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|d| chrono::DateTime::parse_from_rfc2822(d).ok())
+                .map(|dt| dt.timestamp());
+            let body_text = resp.text().await.unwrap_or_default();
+            let json: Option<Value> = serde_json::from_str(&body_text).ok();
+            let err_code = json
+                .as_ref()
+                .and_then(|j| j.get("error"))
+                .and_then(Value::as_str);
+            let next_nonce = resp_nonce.clone().or_else(|| nonce.clone());
+
+            if ok {
+                if let Some(tokens) = json.as_ref() {
+                    let at = tokens
+                        .get("access_token")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let exp = tokens
+                        .get("expires_in")
+                        .and_then(Value::as_i64)
+                        .filter(|&e| e > 0);
+                    if let (Some(at_str), Some(exp_s)) = (at, exp) {
+                        let mut psd_updates = Map::new();
+                        if let Some(nn) = next_nonce {
+                            psd_updates.insert("dpopNonce".into(), json!(nn));
+                        }
+                        if let Some(sc) = tokens.get("scope").and_then(Value::as_str) {
+                            psd_updates.insert("scope".into(), json!(sc));
+                        }
+                        return Some(RefreshedCredentials {
+                            access_token: Some(Secret::new(at_str)),
+                            refresh_token: tokens
+                                .get("refresh_token")
+                                .and_then(Value::as_str)
+                                .map(Secret::new)
+                                .or_else(|| Some(Secret::new(rt.clone()))),
+                            expires_in: Some(exp_s),
+                            psd_updates,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+
+            if status == 400
+                && err_code == Some("use_dpop_nonce")
+                && resp_nonce.is_some()
+                && resp_nonce != nonce
+                && !nonce_retried
+            {
+                nonce_retried = true;
+                nonce = resp_nonce;
+                continue;
+            }
+            if status == 400
+                && err_code == Some("invalid_dpop_proof")
+                && server_time_s.is_some()
+                && !clock_retried
+            {
+                if let Some(st) = server_time_s {
+                    clock_retried = true;
+                    GAIP_CLOCK_OFFSET_S
+                        .store(st - chrono::Utc::now().timestamp(), Ordering::Relaxed);
+                    continue;
+                }
+            }
+            if matches!(err_code, Some("invalid_grant" | "unauthorized_client")) {
+                tracing::warn!(error = ?err_code, "google-ai-plan grant ended; sign in again");
+                return Some(RefreshedCredentials::unrecoverable());
+            }
+            tracing::error!(status, error = ?err_code, "google-ai-plan refresh failed");
+            return None;
+        }
+    })
+    .await
 }
 
 /// Solve a DeepSeekHashV1-style SHA-256 prefix PoW challenge (bounded work cap).
@@ -3446,17 +6302,51 @@ pub async fn refresh_provider_specific(
             .await
         }
         "chatgpt" => {
-            let client_id = credentials.psd_str("clientId")?;
+            let client_id = credentials.psd_str("clientId").unwrap_or("");
+            let rt = match credentials.refresh_token.as_ref().map(Secret::expose) {
+                Some(r) if !r.is_empty() => r.to_string(),
+                _ => return Some(RefreshedCredentials::unrecoverable()),
+            };
             if !client_id.starts_with("oaiapp_") {
                 return Some(RefreshedCredentials::unrecoverable());
             }
-            let rt = credentials.refresh_token.as_ref()?.expose().to_string();
+            // Respect issuer's `earliestRefreshAt` (`tokenRefresh/providers.js` L936-948).
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let earliest_ms = match credentials.provider_specific_data.get("earliestRefreshAt") {
+                Some(Value::Number(n)) => n.as_f64().map(|s| (s * 1000.0) as i64).unwrap_or(0),
+                Some(Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            if earliest_ms > now_ms {
+                let expires_ms = credentials
+                    .expires_at
+                    .as_deref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap_or(0);
+                if let Some(at) = credentials.access_token.as_ref().filter(|s| !s.is_empty()) {
+                    if expires_ms > now_ms {
+                        return Some(RefreshedCredentials {
+                            access_token: Some(at.clone()),
+                            refresh_token: Some(Secret::new(rt)),
+                            expires_in: Some(((expires_ms - now_ms) / 1000).max(1)),
+                            ..Default::default()
+                        });
+                    }
+                }
+                return None;
+            }
             let url = "https://auth.openai.com/api/accounts/oauth/token";
-            let client = clients.client_for(url, Some(credentials)).ok()?;
+            let client = clients
+                .no_redirect_client_for(url, Some(credentials))
+                .ok()?;
             let resp = tokio::time::timeout(
-                Duration::from_secs(20),
+                Duration::from_secs(30),
                 client
                     .post(url)
+                    .header("Accept", "application/json")
                     .form(&[
                         ("grant_type", "refresh_token"),
                         ("client_id", client_id),
@@ -3471,7 +6361,30 @@ pub async fn refresh_provider_specific(
             if !resp.status().is_success() {
                 let status = resp.status().as_u16();
                 let err_txt = resp.text().await.unwrap_or_default();
-                if is_unrecoverable_refresh_error(status, &err_txt) {
+                let err_code = serde_json::from_str::<Value>(&err_txt).ok().and_then(|v| {
+                    v.get("error")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            v.get("error")
+                                .and_then(|e| e.get("code"))
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::to_string)
+                });
+                let is_chatgpt_unrecoverable =
+                    err_code.as_deref().is_some_and(|c| {
+                        matches!(
+                            c,
+                            "invalid_grant"
+                                | "invalid_refresh_token"
+                                | "token_expired"
+                                | "refresh_token_expired"
+                                | "refresh_token_invalidated"
+                                | "refresh_token_reused"
+                                | "invalid_client"
+                        )
+                    }) || is_unrecoverable_refresh_error(status, &err_txt);
+                if is_chatgpt_unrecoverable {
                     return Some(RefreshedCredentials::unrecoverable());
                 }
                 return None;
@@ -3479,11 +6392,32 @@ pub async fn refresh_provider_specific(
             let data: Value = resp.json().await.ok()?;
             let at = data
                 .get("access_token")
-                .and_then(Value::as_str)?
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?
                 .to_string();
+            let expires_in = data
+                .get("expires_in")
+                .and_then(Value::as_i64)
+                .filter(|&e| e > 0)?;
             let mut psd_updates = Map::new();
-            if let Some(er) = data.get("earliest_refresh_at") {
-                psd_updates.insert("earliestRefreshAt".into(), er.clone());
+            psd_updates.insert(
+                "earliestRefreshAt".into(),
+                data.get("earliest_refresh_at")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            if let Some(scope_val) = data.get("scope") {
+                let scope_str = match scope_val {
+                    Value::String(s) => s.clone(),
+                    other if !other.is_null() => other.to_string(),
+                    _ => String::new(),
+                };
+                let scopes: Vec<Value> = scope_str
+                    .split_whitespace()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Value::String(s.to_string()))
+                    .collect();
+                psd_updates.insert("scopes".into(), Value::Array(scopes));
             }
             Some(RefreshedCredentials {
                 access_token: Some(Secret::new(at)),
@@ -3496,7 +6430,7 @@ pub async fn refresh_provider_specific(
                     .get("id_token")
                     .and_then(Value::as_str)
                     .map(Secret::new),
-                expires_in: data.get("expires_in").and_then(Value::as_i64),
+                expires_in: Some(expires_in),
                 psd_updates,
                 ..Default::default()
             })
@@ -3508,13 +6442,25 @@ pub async fn refresh_provider_specific(
             } else {
                 "copilot.tencent.com"
             };
-            let url = format!("https://{domain}/v2/plugin/auth/token/refresh");
+            let oauth_cfg = crate::registry::oauth_config(provider);
+            let url = oauth_cfg
+                .and_then(|o| o.get("refreshUrl"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("https://{domain}/v2/plugin/auth/token/refresh"));
+            let user_agent = oauth_cfg
+                .and_then(|o| o.get("userAgent"))
+                .and_then(Value::as_str)
+                .unwrap_or("CodeBuddyIDE/1.0")
+                .to_string();
             with_dedup_refresh(provider, &rt, || async {
                 let client = clients.client_for(&url, Some(credentials)).ok()?;
                 let resp = tokio::time::timeout(
                     Duration::from_secs(20),
                     client
                         .post(&url)
+                        .header("Accept", "application/json")
+                        .header("User-Agent", user_agent.as_str())
                         .header("X-Requested-With", "XMLHttpRequest")
                         .header("X-Domain", domain)
                         .header("X-Refresh-Token", rt.as_str())
@@ -3845,6 +6791,22 @@ pub async fn refresh_provider_specific(
                 }
                 let data: Value = resp.json().await.ok()?;
                 let at = data.get("accessToken").and_then(Value::as_str)?.to_string();
+                let mut psd_updates = Map::new();
+                if credentials.psd_str("profileArn").is_none_or(str::is_empty) {
+                    let arn = data
+                        .get("profileArn")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let resolved_arn = match arn {
+                        Some(a) => Some(a),
+                        None => fetch_kiro_profile_arn(clients, &at).await,
+                    };
+                    if let Some(a) = resolved_arn {
+                        psd_updates.insert("profileArn".into(), json!(a));
+                    }
+                }
                 return Some(RefreshedCredentials {
                     access_token: Some(Secret::new(at)),
                     refresh_token: data
@@ -3853,6 +6815,7 @@ pub async fn refresh_provider_specific(
                         .map(Secret::new)
                         .or_else(|| Some(Secret::new(rt))),
                     expires_in: data.get("expiresIn").and_then(Value::as_i64),
+                    psd_updates,
                     ..Default::default()
                 });
             }
@@ -4054,6 +7017,382 @@ mod tests {
             &kiro_creds,
         );
         assert!(ordered[0].starts_with("https://q.eu-central-1.amazonaws.com"));
-        assert!(ordered[2].contains("kiro.dev"));
+        // CodeWhisperer MUST stay on us-east-1!
+        assert!(ordered[1].starts_with("https://codewhisperer.us-east-1.amazonaws.com"));
+        assert!(ordered[2].starts_with("https://runtime.eu-central-1.kiro.dev"));
+    }
+
+    #[tokio::test]
+    async fn minimax_code_remaps_quota_403_to_429_and_preserves_auth_403() {
+        let quota_resp = build_synthetic_json_response(
+            403,
+            &json!({ "error": { "message": "insufficient balance for account" } }),
+        );
+        let mapped = normalize_minimax_quota_response(quota_resp).await;
+        assert_eq!(mapped.status().as_u16(), 429);
+        let txt = mapped.text().await.unwrap();
+        assert!(txt.contains("usage limit reached"));
+
+        let auth_resp = build_synthetic_json_response(
+            403,
+            &json!({ "error": { "message": "invalid access token" } }),
+        );
+        let untouched = normalize_minimax_quota_response(auth_resp).await;
+        assert_eq!(untouched.status().as_u16(), 403);
+    }
+
+    #[test]
+    fn google_ai_plan_body_folding_errors_and_dpop_es256() {
+        // 1. Transform forces stream:true, unpacks gaip1: signatures, adds skip_thought_signature_validator
+        let packed = pack_gaip_signature(&["sig_t1".into()], Some("sig_call"));
+        assert_eq!(packed, "gaip1:sig_t1:sig_call");
+        let body = json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "hello" }] },
+                {
+                    "role": "model",
+                    "parts": [
+                        { "functionCall": { "id": "c1", "name": "read", "args": { "p": "a" } }, "thoughtSignature": packed },
+                        { "functionCall": { "id": "c2", "name": "ls", "args": {} } }
+                    ]
+                }
+            ]
+        });
+        let interactions = transform_google_ai_plan_body("models/gemini-2.5-pro", &body, false);
+        assert_eq!(interactions["stream"], json!(true));
+        assert_eq!(interactions["model"], json!("gemini-2.5-pro"));
+        assert!(interactions["generation_config"].is_object());
+        let steps = interactions["input"].as_array().unwrap();
+        assert_eq!(steps[1]["type"], json!("thought"));
+        assert_eq!(steps[1]["signature"], json!("sig_t1"));
+        assert_eq!(steps[2]["type"], json!("function_call"));
+        assert_eq!(steps[2]["signature"], json!("sig_call"));
+
+        // Unsigned turn gets skip_thought_signature_validator
+        let unsigned_body = json!({
+            "contents": [{ "role": "model", "parts": [{ "functionCall": { "id": "c1", "name": "f", "args": {} } }] }]
+        });
+        let unsigned_out = transform_google_ai_plan_body("gemini-2.5-pro", &unsigned_body, false);
+        assert_eq!(
+            unsigned_out["input"][0]["signature"],
+            json!(GAIP_SKIP_THOUGHT_SIGNATURE)
+        );
+
+        // 2. InteractionsToGemini folding + gaip1: packing
+        let mut folder = InteractionsToGemini::new("gemini-2.5-pro");
+        folder.push(&json!({ "event_type": "step.start", "index": 0, "step": { "type": "thought", "signature": "th_sig_1" } }));
+        folder.push(&json!({ "event_type": "step.delta", "index": 0, "delta": { "type": "thought_summary", "content": { "text": "thinking..." } } }));
+        folder.push(&json!({ "event_type": "step.stop", "index": 0 }));
+        folder.push(&json!({ "event_type": "step.start", "index": 1, "step": { "type": "function_call", "id": "call_1", "name": "bash" } }));
+        folder.push(&json!({ "event_type": "step.delta", "index": 1, "delta": { "type": "arguments_delta", "arguments": "{\"cmd\":\"ls\"}" } }));
+        folder.push(&json!({ "event_type": "step.delta", "index": 1, "delta": { "type": "thought_signature", "signature": "fc_sig_1" } }));
+        let call_chunks = folder.push(&json!({ "event_type": "step.stop", "index": 1 }));
+        assert_eq!(
+            call_chunks[0]["candidates"][0]["content"]["parts"][0]["thoughtSignature"],
+            json!("gaip1:th_sig_1:fc_sig_1")
+        );
+        folder.push(&json!({
+            "event_type": "interaction.completed",
+            "interaction": {
+                "status": "requires_action",
+                "usage": { "total_input_tokens": 10, "total_output_tokens": 5, "total_tokens": 15 }
+            }
+        }));
+        assert!(folder.completed);
+        let full_json = folder.to_json();
+        assert_eq!(full_json["usageMetadata"]["totalTokenCount"], json!(15));
+
+        // 3. Error classifier
+        let scope_err = parse_google_ai_plan_error(
+            403,
+            r#"{"error":{"message":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(scope_err.0, 403);
+        assert!(scope_err.1.contains("not granted"));
+
+        let prop_err = parse_google_ai_plan_error(
+            403,
+            r#"{"error":{"message":"Propagation of the new permission may take a few minutes"}}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(prop_err.0, 503);
+
+        let loc_err = parse_google_ai_plan_error(
+            400,
+            r#"{"error":{"message":"User location is not supported for the API use."}}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(loc_err.0, 400);
+        assert!(loc_err.1.contains("region"));
+
+        let unavail_err = parse_google_ai_plan_error(
+            429,
+            r#"{"error":{"message":"Rate limit exceeded for model x (limit: 0 requests per day)"}}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unavail_err.0, 400);
+
+        let allow_err = parse_google_ai_plan_error(
+            429,
+            r#"{"error":{"message":"You have reached your monthly allowance","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"3600s"}]}}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(allow_err.0, 429);
+        assert!(allow_err.2.is_some());
+
+        // 4. DPoP ES256 proof signed from P-256 JWK and verified with jsonwebtoken::decode
+        // Fixed RFC 7515 Appendix A.3 P-256 test keypair
+        let test_jwk = json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+            "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0",
+            "d": "jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI"
+        });
+        let proof = sign_dpop_proof_es256(
+            &test_jwk,
+            "https://oauth2.googleapis.com/token?foo=bar",
+            "test-jti-123",
+            1_700_000_000,
+            Some("nonce-xyz"),
+        )
+        .unwrap();
+        let dec_key = jsonwebtoken::DecodingKey::from_ec_components(
+            test_jwk["x"].as_str().unwrap(),
+            test_jwk["y"].as_str().unwrap(),
+        )
+        .unwrap();
+        let mut val = jsonwebtoken::Validation::new(Algorithm::ES256);
+        val.required_spec_claims.clear();
+        val.validate_exp = false;
+        let verified = jsonwebtoken::decode::<Value>(&proof, &dec_key, &val).unwrap();
+        assert_eq!(verified.header.typ.as_deref(), Some("dpop+jwt"));
+        assert_eq!(verified.claims["htm"], json!("POST"));
+        assert_eq!(
+            verified.claims["htu"],
+            json!("https://oauth2.googleapis.com/token")
+        );
+        assert_eq!(verified.claims["nonce"], json!("nonce-xyz"));
+    }
+
+    #[test]
+    fn opencode_family_headers_responses_and_fingerprint_parity() {
+        // opencode-go 32-char session hash & Responses normalization
+        let mut go_headers = IndexMap::new();
+        let mut go_body = json!({
+            "model": "muse-spark",
+            "input": [
+                { "type": "reasoning", "encrypted_content": "secret" },
+                { "type": "message", "role": "user", "content": "hi" }
+            ],
+            "max_tokens": 512,
+            "tools": [{ "type": "function", "function": { "name": "fetch_data", "parameters": { "type": "object" } } }]
+        });
+        let go_creds = Credentials {
+            connection_id: Some("conn-go-1".into()),
+            ..Credentials::default()
+        };
+        apply_opencode_request_full(
+            "opencode-go",
+            "muse-spark",
+            "https://opencode.ai/inference/go/openai/v1/responses",
+            &mut go_headers,
+            &mut go_body,
+            &go_creds,
+        );
+        let go_sid = go_headers.get("x-opencode-session").unwrap();
+        assert!(go_sid.starts_with("ses_"));
+        assert_eq!(go_sid.len(), 36); // "ses_" + 32 hex chars
+        assert_eq!(go_body["max_output_tokens"], json!(512));
+        assert!(go_body.get("max_tokens").is_none());
+        assert_eq!(go_body["store"], json!(false));
+        assert_eq!(go_body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(go_body["tools"][0]["name"], json!("fetch_data"));
+        assert_eq!(go_body["tools"][0]["parameters"]["properties"], json!({}));
+
+        // opencode-zen msg_<12-hex><14-base62> request id & downstream opencode/1.17+ UA preservation
+        let mut zen_creds = Credentials::default();
+        zen_creds
+            .raw_headers
+            .insert("user-agent".into(), "opencode/1.19.2".into());
+        let mut zen_headers = IndexMap::new();
+        let mut zen_body = json!({ "model": "big-pickle", "messages": [] });
+        apply_opencode_request_full(
+            "opencode-zen",
+            "big-pickle",
+            "https://opencode.ai/zen/v1/chat/completions",
+            &mut zen_headers,
+            &mut zen_body,
+            &zen_creds,
+        );
+        assert_eq!(
+            zen_headers.get("User-Agent").map(String::as_str),
+            Some("opencode/1.19.2")
+        );
+        let req_id = zen_headers.get("x-opencode-request").unwrap();
+        assert!(req_id.starts_with("msg_"));
+        assert_eq!(req_id.len(), 4 + 12 + 14);
+
+        // opencode free lane conceals colliding lowercase/gated caller tools even when tools is non-empty,
+        // and preserves capitalized `Read` verbatim alongside OpenCode's canonical `read`/`shell`.
+        let mut oc_headers = IndexMap::new();
+        let mut oc_body = json!({
+            "model": "minimax-m2.5-free",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "file_path": { "type": "string" } },
+                            "required": ["file_path"]
+                        }
+                    }
+                },
+                { "type": "function", "function": { "name": "Read", "parameters": { "type": "object", "properties": {} } } },
+                { "type": "function", "function": { "name": "terminal_exec", "parameters": { "type": "object", "properties": {} } } }
+            ]
+        });
+        let rename_map = apply_opencode_request_full(
+            "opencode",
+            "minimax-m2.5-free",
+            "https://opencode.ai/inference/v1/chat/completions",
+            &mut oc_headers,
+            &mut oc_body,
+            &Credentials::default(),
+        )
+        .expect("expected rename map for colliding/gated caller tools");
+        assert_eq!(
+            rename_map.get("read_client").map(String::as_str),
+            Some("read")
+        );
+        assert_eq!(
+            rename_map.get("run_command").map(String::as_str),
+            Some("terminal_exec")
+        );
+        let tool_names: Vec<&str> = oc_body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"read"));
+        assert!(tool_names.contains(&"shell"));
+        assert!(tool_names.contains(&"Read"));
+        assert!(tool_names.contains(&"read_client"));
+        assert!(tool_names.contains(&"run_command"));
+    }
+
+    #[test]
+    fn codex_full_instructions_effort_and_sse_bootstrap_classifier() {
+        assert!(
+            CODEX_DEFAULT_INSTRUCTIONS.contains("## Codex CLI harness, sandboxing, and approvals")
+        );
+        assert!(CODEX_DEFAULT_INSTRUCTIONS.contains("File References"));
+
+        // Codex SSE bootstrap classifier
+        assert_eq!(
+            classify_codex_bootstrap_frame(
+                "event: response.in_progress\ndata: {\"type\":\"response.in_progress\"}"
+            ),
+            CodexBootstrapFrameKind::Handshake
+        );
+        assert_eq!(
+            classify_codex_bootstrap_frame(": keep-alive"),
+            CodexBootstrapFrameKind::Comment
+        );
+        assert_eq!(
+            classify_codex_bootstrap_frame("data: {\"type\":\"keepalive\"}"),
+            CodexBootstrapFrameKind::Heartbeat
+        );
+        match classify_codex_bootstrap_frame(
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Server is overloaded\"}}",
+        ) {
+            CodexBootstrapFrameKind::Overload { matched, .. } => {
+                assert_eq!(matched, "server_is_overloaded");
+            }
+            other => panic!("expected Overload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn codebuddy_stream_normalizer_fixes_empty_finish_reason_and_synthesizes_terminal() {
+        let mut norm = CodeBuddyStreamNormalizer::new();
+        let input = concat!(
+            "data: {\"id\":\"cmpl-1\",\"model\":\"deepseek\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut out = norm.push_bytes(input.as_bytes());
+        out.extend_from_slice(&norm.finish());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("\"finish_reason\":null"));
+        assert!(text.contains("\"finish_reason\":\"stop\""));
+        assert!(text.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn antigravity_cleans_tool_schema_and_sets_validated_mode() {
+        let ag_creds = Credentials {
+            project_id: Some("proj-1".into()),
+            ..Credentials::default()
+        };
+        let ag = transform_antigravity_request(
+            "gemini-2.5-pro",
+            json!({
+                "request": {
+                    "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+                    "tools": [{
+                        "functionDeclarations": [{
+                            "name": "1bad/tool name",
+                            "parameters": {
+                                "type": "object",
+                                "properties": { "q": { "type": "string", "$schema": "http://json-schema.org/draft-07/schema#" } },
+                                "additionalProperties": false
+                            }
+                        }]
+                    }]
+                }
+            }),
+            true,
+            &ag_creds,
+        );
+        assert_eq!(
+            ag["request"]["toolConfig"]["functionCallingConfig"]["mode"],
+            json!("VALIDATED")
+        );
+        let decl = &ag["request"]["tools"][0]["functionDeclarations"][0];
+        assert_eq!(decl["name"], json!("_1bad_tool_name"));
+        assert!(decl["parameters"].get("additionalProperties").is_none());
+    }
+
+    #[test]
+    fn kiro_headers_use_1_4_154_and_never_inject_builder_arn_for_api_key_or_idc() {
+        for method in ["api_key", "idc", "external_idp"] {
+            let mut creds = Credentials {
+                access_token: Some(Secret::new("tok-123")),
+                ..Credentials::default()
+            };
+            creds
+                .provider_specific_data
+                .insert("authMethod".into(), json!(method));
+            let mut h = IndexMap::new();
+            apply_kiro_headers(&mut h, "https://q.us-east-1.amazonaws.com/", &creds);
+            assert!(
+                h.get("User-Agent").unwrap().contains("KiroIDE-1.4.154-"),
+                "expected 1.4.154 UA"
+            );
+            assert!(
+                h.get("x-amzn-codewhisperer-profile-arn").is_none(),
+                "must NOT inject default builder profileArn for authMethod={method}"
+            );
+        }
     }
 }

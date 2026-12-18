@@ -12,6 +12,7 @@ use crate::translator::schema::{openai_block, DEFAULT_IMAGE_MIME};
 use indexmap::{IndexMap, IndexSet};
 use rand::Rng;
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,10 +24,17 @@ pub const DEFAULT_THINKING_VERTEX_SIGNATURE: &str = "CloBjz1rX5+yg1ILh/Ag+suum5k
 
 pub const DEFAULT_THINKING_GEMINI_CLI_SIGNATURE: &str = "CiQBjz1rX/AlslZWMe5RgBt4Tv9j4+YNZTTez+JH2/+5oAlICygKXgGPPWtf7/Sux9eLYap/bmYAdPqFThLXj+l7o0DLu/hdgU98MA9ZrlRDNHXx+T0tuY8AcnjPZbiDyOq2bE11Fjhsk6p5axqayaapC/Pt9GczcgIQf1z15WTxCeKWAPYKYQGPPWtfDYj0nlNFNoTlU39RC91Z16xFKJ2MLEmkm+NvimsoOJ6be3g2BssNPtJ/9BKDXRA5cVs17tBeeW72lH8TMB5999udtxHM2SiUsnWsrHlfVuGSCpNQQ+5REw8HNvEKkgEBjz1rXzBNWrqZGbjun55K+vgYPBhJO2qZ67uRWXUA5/qcU12U/mbi5XoA3swoxYE8LEXfZvFFC9WG/W28QNCA0Qd4Trk/WkWiAwZmB8a84Fs14rkv3wqyxwFavPkJorqurAfd2XzGiFy0sB0ITCOPYi1HzDGV5WfXk6b9k+jT66/RuzGa8EcSOWo/QtC3Bkhgowo4AY89a1/f/tw8A02zjIoK7JVDAbf8W4UfmbApJJhwXIiGtu1M0JItObx7g2reYqT+HHL2Q/R4VDc=";
 
-// ── Thought-signature in-memory cache (`open-sse/services/thoughtSignatureStore.js`) ──
+// ── Thought-signature RAM + SQLite KV store (`open-sse/services/thoughtSignatureStore.js`) ──
+
+/// SQLite `kv.scope` matching `SCOPE` in `open-sse/services/thoughtSignatureStore.js`.
+pub const GEMINI_THOUGHT_SIGNATURES_SCOPE: &str = "gemini_thought_signatures";
 
 const MAX_SIGNATURES: usize = 2000;
+const MAX_PERSISTED_SIGNATURES: usize = 10_000;
 const MEMORY_TTL_MS: u64 = 60 * 60 * 1000; // 1 hour
+/// Persisted SQLite TTL (7 days), matching `PERSISTED_TTL_MS` in `thoughtSignatureStore.js`.
+pub const PERSISTED_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const PRUNE_EVERY_N_WRITES: u64 = 100;
 
 #[derive(Debug, Clone)]
 struct SignatureEntry {
@@ -37,6 +45,10 @@ struct SignatureEntry {
 
 static MEMORY_SIGNATURES: LazyLock<Mutex<IndexMap<String, SignatureEntry>>> =
     LazyLock::new(|| Mutex::new(IndexMap::new()));
+
+static PERSIST_DB: LazyLock<Mutex<Option<crate::db::Db>>> = LazyLock::new(|| Mutex::new(None));
+static THOUGHT_SIGNATURES_HYDRATED: AtomicBool = AtomicBool::new(false);
+static PRUNE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -74,7 +86,233 @@ fn prune_memory_expired(store: &mut IndexMap<String, SignatureEntry>, now: u64) 
     }
 }
 
+fn build_signature_keys(tool_call_id: &str, session_id: Option<&str>) -> Vec<String> {
+    let mut keys = Vec::with_capacity(2);
+    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+        keys.push(format!("{sid}:{tool_call_id}"));
+    }
+    keys.push(tool_call_id.to_string());
+    keys
+}
+
+fn parse_persisted_entry(val: &Value) -> Option<(String, Option<String>, u64, Option<u64>)> {
+    let sig = val
+        .get("signature")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let family = val
+        .get("family")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let created_at = val.get("createdAt").and_then(Value::as_u64).unwrap_or(0);
+    let expires_at = val.get("expiresAt").and_then(Value::as_u64);
+    Some((sig, family, created_at, expires_at))
+}
+
+fn insert_memory_keys(
+    keys: &[String],
+    signature: &str,
+    family: Option<String>,
+    now: u64,
+    ttl_ms: u64,
+) {
+    let mut store = MEMORY_SIGNATURES.lock().unwrap_or_else(|e| e.into_inner());
+    prune_memory_expired(&mut store, now);
+    let entry = SignatureEntry {
+        signature: signature.to_string(),
+        family,
+        expires_at_ms: now.saturating_add(ttl_ms),
+    };
+    for k in keys {
+        store.insert(k.clone(), entry.clone());
+    }
+}
+
+/// Prune expired and overflow entries in SQLite KV scope `gemini_thought_signatures`
+/// (reference: `maybePrunePersisted` in `thoughtSignatureStore.js:46-80`).
+pub async fn prune_persisted_gemini_thought_signatures(
+    db: &crate::db::Db,
+    max_entries: usize,
+    now: u64,
+) {
+    let Ok(all) = db.kv_get_all(GEMINI_THOUGHT_SIGNATURES_SCOPE).await else {
+        return;
+    };
+    let mut expired_keys: Vec<String> = Vec::new();
+    let mut valid: Vec<(String, u64)> = Vec::new();
+
+    for (k, v) in all {
+        match parse_persisted_entry(&v) {
+            Some((_, _, created_at, expires_at)) if expires_at.is_none_or(|exp| exp > now) => {
+                valid.push((k, created_at));
+            }
+            _ => expired_keys.push(k),
+        }
+    }
+
+    for k in expired_keys {
+        let _ = db.kv_remove(GEMINI_THOUGHT_SIGNATURES_SCOPE, &k).await;
+    }
+
+    if valid.len() > max_entries {
+        valid.sort_by(|a, b| b.1.cmp(&a.1));
+        for (k, _) in valid.into_iter().skip(max_entries) {
+            let _ = db.kv_remove(GEMINI_THOUGHT_SIGNATURES_SCOPE, &k).await;
+        }
+    }
+}
+
+async fn maybe_prune_persisted(db: &crate::db::Db) {
+    let count = PRUNE_COUNTER
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
+    if count % PRUNE_EVERY_N_WRITES != 0 {
+        return;
+    }
+    prune_persisted_gemini_thought_signatures(db, MAX_PERSISTED_SIGNATURES, now_ms()).await;
+}
+
+async fn write_signature_keys_to_db(
+    db: &crate::db::Db,
+    keys: &[String],
+    signature: &str,
+    family: Option<&str>,
+    now: u64,
+) {
+    let payload = json!({
+        "signature": signature,
+        "family": family,
+        "createdAt": now,
+        "expiresAt": now.saturating_add(PERSISTED_TTL_MS),
+    });
+    for k in keys {
+        let _ = db
+            .kv_set(GEMINI_THOUGHT_SIGNATURES_SCOPE, k, payload.clone())
+            .await;
+    }
+    maybe_prune_persisted(db).await;
+}
+
+/// Hydrate non-expired persisted thought signatures from SQLite into `MEMORY_SIGNATURES`.
+async fn hydrate_gemini_thought_signatures_from_db(db: &crate::db::Db, now: u64) -> usize {
+    let Ok(all) = db.kv_get_all(GEMINI_THOUGHT_SIGNATURES_SCOPE).await else {
+        return 0;
+    };
+    let mut expired_keys: Vec<String> = Vec::new();
+    let mut valid: Vec<(String, String, Option<String>, u64, u64)> = Vec::new();
+
+    for (k, v) in all {
+        match parse_persisted_entry(&v) {
+            Some((sig, family, created_at, expires_at))
+                if expires_at.is_none_or(|exp| exp > now) =>
+            {
+                let mem_exp = match expires_at {
+                    Some(exp) => exp.min(now.saturating_add(MEMORY_TTL_MS)),
+                    None => now.saturating_add(MEMORY_TTL_MS),
+                };
+                valid.push((k, sig, family, created_at, mem_exp));
+            }
+            _ => expired_keys.push(k),
+        }
+    }
+
+    for k in expired_keys {
+        let _ = db.kv_remove(GEMINI_THOUGHT_SIGNATURES_SCOPE, &k).await;
+    }
+
+    // Keep newest entries when SQLite holds more than MAX_SIGNATURES.
+    valid.sort_by(|a, b| a.3.cmp(&b.3));
+    let start = valid.len().saturating_sub(MAX_SIGNATURES);
+    let to_load = valid.into_iter().skip(start);
+    let mut loaded = 0usize;
+    {
+        let mut store = MEMORY_SIGNATURES.lock().unwrap_or_else(|e| e.into_inner());
+        prune_memory_expired(&mut store, now);
+        for (k, sig, family, _, mem_exp) in to_load {
+            store.insert(
+                k,
+                SignatureEntry {
+                    signature: sig,
+                    family,
+                    expires_at_ms: mem_exp,
+                },
+            );
+            loaded += 1;
+        }
+        while store.len() > MAX_SIGNATURES {
+            store.shift_remove_index(0);
+        }
+    }
+    loaded
+}
+
+/// Lazily hydrate `MEMORY_SIGNATURES` once from SQLite and register `db` for write-through
+/// persistence on future synchronous `store_gemini_thought_signature` calls.
+pub async fn hydrate_gemini_thought_signatures(db: &crate::db::Db) {
+    {
+        let mut slot = PERSIST_DB.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(db.clone());
+    }
+    if THOUGHT_SIGNATURES_HYDRATED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let loaded = hydrate_gemini_thought_signatures_from_db(db, now_ms()).await;
+    if loaded > 0 {
+        tracing::debug!(
+            loaded,
+            "hydrated persisted Gemini thought signatures from SQLite"
+        );
+    }
+}
+
+/// Store a thought signature in RAM and persist it directly to SQLite KV (`gemini_thought_signatures`).
+pub async fn persist_gemini_thought_signature(
+    db: &crate::db::Db,
+    tool_call_id: &str,
+    signature: &str,
+    session_id: Option<&str>,
+    model: Option<&str>,
+) {
+    if tool_call_id.is_empty() || signature.is_empty() {
+        return;
+    }
+    let now = now_ms();
+    let family = signature_family(model);
+    let keys = build_signature_keys(tool_call_id, session_id);
+    insert_memory_keys(&keys, signature, family.clone(), now, MEMORY_TTL_MS);
+    write_signature_keys_to_db(db, &keys, signature, family.as_deref(), now).await;
+}
+
+/// Update RAM immediately and spawn a non-blocking background SQLite write for a thought signature.
+pub fn persist_gemini_thought_signature_async(
+    db: crate::db::Db,
+    tool_call_id: String,
+    signature: String,
+    session_id: Option<String>,
+    model: Option<String>,
+) {
+    if tool_call_id.is_empty() || signature.is_empty() {
+        return;
+    }
+    let now = now_ms();
+    let family = signature_family(model.as_deref());
+    let keys = build_signature_keys(&tool_call_id, session_id.as_deref());
+    insert_memory_keys(&keys, &signature, family.clone(), now, MEMORY_TTL_MS);
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            write_signature_keys_to_db(&db, &keys, &signature, family.as_deref(), now).await;
+        });
+    }
+}
+
 /// `storeGeminiThoughtSignature(toolCallId, signature, sessionId, model)`.
+/// Updates the RAM cache synchronously and triggers async SQLite write-through when a DB is bound.
 pub fn store_gemini_thought_signature(
     tool_call_id: &str,
     signature: &str,
@@ -86,18 +324,59 @@ pub fn store_gemini_thought_signature(
     }
     let now = now_ms();
     let family = signature_family(model);
-    let mut store = MEMORY_SIGNATURES.lock().unwrap_or_else(|e| e.into_inner());
-    prune_memory_expired(&mut store, now);
+    let keys = build_signature_keys(tool_call_id, session_id);
+    insert_memory_keys(&keys, signature, family.clone(), now, MEMORY_TTL_MS);
 
-    let entry = SignatureEntry {
-        signature: signature.to_string(),
-        family,
-        expires_at_ms: now.saturating_add(MEMORY_TTL_MS),
-    };
-    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
-        store.insert(format!("{sid}:{tool_call_id}"), entry.clone());
+    let db_opt = PERSIST_DB.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(db) = db_opt {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let sig = signature.to_string();
+            handle.spawn(async move {
+                write_signature_keys_to_db(&db, &keys, &sig, family.as_deref(), now).await;
+            });
+        }
     }
-    store.insert(tool_call_id.to_string(), entry);
+}
+
+/// Async retrieval: RAM first, then SQLite KV fallback with 7-day expiry enforcement
+/// (`getGeminiThoughtSignature` in `thoughtSignatureStore.js:123-175`).
+pub async fn get_gemini_thought_signature(
+    db: &crate::db::Db,
+    tool_call_id: &str,
+    session_id: Option<&str>,
+    model: Option<&str>,
+) -> Option<String> {
+    if tool_call_id.is_empty() {
+        return None;
+    }
+    if let Some(hit) = get_gemini_thought_signature_sync(tool_call_id, session_id, model) {
+        return Some(hit);
+    }
+
+    let family = signature_family(model);
+    let now = now_ms();
+    for key in build_signature_keys(tool_call_id, session_id) {
+        let Ok(Some(row)) = db.kv_get(GEMINI_THOUGHT_SIGNATURES_SCOPE, &key).await else {
+            continue;
+        };
+        let Some((sig, entry_family, _, expires_at)) = parse_persisted_entry(&row) else {
+            continue;
+        };
+        if expires_at.is_some_and(|exp| exp <= now) {
+            let _ = db.kv_remove(GEMINI_THOUGHT_SIGNATURES_SCOPE, &key).await;
+            continue;
+        }
+        if !is_family_compatible(entry_family.as_deref(), family.as_deref()) {
+            continue;
+        }
+        let mem_ttl = match expires_at {
+            Some(exp) => exp.saturating_sub(now).min(MEMORY_TTL_MS),
+            None => MEMORY_TTL_MS,
+        };
+        insert_memory_keys(std::slice::from_ref(&key), &sig, entry_family, now, mem_ttl);
+        return Some(sig);
+    }
+    None
 }
 
 /// `getGeminiThoughtSignatureSync(toolCallId, sessionId, model)`.
@@ -1080,6 +1359,93 @@ mod tests {
         assert_eq!(
             get_gemini_thought_signature_sync(gemini_call, None, Some("claude-sonnet-4-6")),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn thought_signature_sqlite_persistence_hydration_and_seven_day_ttl() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let valid_id = "sqlite_persist_call_valid_1";
+        let expired_id = "sqlite_persist_call_expired_1";
+        let sess = "sess_sqlite_1";
+
+        // 1. Persist valid signature to RAM + SQLite
+        persist_gemini_thought_signature(
+            &db,
+            valid_id,
+            "PERSISTED_GEMINI_SIG_ABC",
+            Some(sess),
+            Some("gemini-2.5-pro"),
+        )
+        .await;
+
+        // 2. Insert an already-expired (> 7 days old) entry directly into SQLite KV
+        let now = now_ms();
+        let expired_at = now.saturating_sub(PERSISTED_TTL_MS + 1000);
+        db.kv_set(
+            GEMINI_THOUGHT_SIGNATURES_SCOPE,
+            expired_id,
+            json!({
+                "signature": "EXPIRED_SIG_OLD",
+                "family": "gemini",
+                "createdAt": expired_at.saturating_sub(1000),
+                "expiresAt": expired_at,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 3. Evict only our test keys from RAM to simulate a cold restart without disturbing sibling tests
+        {
+            let mut store = MEMORY_SIGNATURES.lock().unwrap();
+            store.shift_remove(&format!("{sess}:{valid_id}"));
+            store.shift_remove(valid_id);
+            store.shift_remove(expired_id);
+        }
+        assert_eq!(
+            get_gemini_thought_signature_sync(valid_id, Some(sess), Some("gemini-2.5-pro")),
+            None
+        );
+
+        // 4. Hydrate from SQLite: valid entry reloads into RAM, expired entry is purged from SQLite
+        let loaded = hydrate_gemini_thought_signatures_from_db(&db, now_ms()).await;
+        assert!(
+            loaded >= 2,
+            "expected session+bare keys loaded, got {loaded}"
+        );
+        assert_eq!(
+            get_gemini_thought_signature_sync(valid_id, Some(sess), Some("gemini-2.5-pro")),
+            Some("PERSISTED_GEMINI_SIG_ABC".to_string())
+        );
+        // Cross-family lookup still rejected after hydration
+        assert_eq!(
+            get_gemini_thought_signature_sync(valid_id, Some(sess), Some("claude-sonnet-4-6")),
+            None
+        );
+        // Expired entry must NOT load and must be deleted from SQLite KV
+        assert_eq!(
+            get_gemini_thought_signature_sync(expired_id, None, Some("gemini-2.5-pro")),
+            None
+        );
+        assert_eq!(
+            db.kv_get(GEMINI_THOUGHT_SIGNATURES_SCOPE, expired_id)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // 5. Cold RAM fallback via async `get_gemini_thought_signature` repopulates RAM
+        {
+            let mut store = MEMORY_SIGNATURES.lock().unwrap();
+            store.shift_remove(&format!("{sess}:{valid_id}"));
+            store.shift_remove(valid_id);
+        }
+        let fetched =
+            get_gemini_thought_signature(&db, valid_id, Some(sess), Some("gemini-2.5-pro")).await;
+        assert_eq!(fetched.as_deref(), Some("PERSISTED_GEMINI_SIG_ABC"));
+        assert_eq!(
+            get_gemini_thought_signature_sync(valid_id, Some(sess), Some("gemini-2.5-pro")),
+            Some("PERSISTED_GEMINI_SIG_ABC".to_string())
         );
     }
 }

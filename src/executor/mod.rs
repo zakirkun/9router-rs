@@ -4,7 +4,10 @@ pub mod bedrock;
 pub mod default;
 pub mod http;
 pub mod providers;
+pub mod qoder_zed;
 pub mod refresh_lock;
+pub mod rpc_providers;
+pub mod web_http;
 
 pub use default::{
     check_and_refresh_token, ensure_google_project_id, is_antigravity_prompt_rejection,
@@ -114,19 +117,50 @@ pub async fn parse_upstream_error_for_provider(
     response: reqwest::Response,
 ) -> ParsedUpstreamError {
     let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let body_text = response.text().await.unwrap_or_default();
-    parse_upstream_error_text(provider, status, &body_text)
+    parse_upstream_error_text_with_retry_after(provider, status, &body_text, retry_after.as_deref())
 }
 
 /// Pure text parser for upstream error payloads, usable both on full HTTP responses and
 /// already-buffered error bodies (e.g. Antigravity 429 retry paths).
 pub fn parse_upstream_error_text(
     provider: Option<&str>,
+    status: u16,
+    body_text: &str,
+) -> ParsedUpstreamError {
+    parse_upstream_error_text_with_retry_after(provider, status, body_text, None)
+}
+
+fn parse_upstream_error_text_with_retry_after(
+    provider: Option<&str>,
     mut status: u16,
     body_text: &str,
+    retry_after_header: Option<&str>,
 ) -> ParsedUpstreamError {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let mut resets_at_ms = None;
+
+    // Google AI Plan partner error classifier (`google-ai-plan.js` L640-681)
+    if provider == Some("google-ai-plan") {
+        if let Some((gaip_status, gaip_msg, gaip_reset)) =
+            crate::executor::providers::parse_google_ai_plan_error(
+                status,
+                body_text,
+                retry_after_header,
+            )
+        {
+            return ParsedUpstreamError {
+                status_code: gaip_status,
+                message: gaip_msg,
+                resets_at_ms: gaip_reset,
+            };
+        }
+    }
 
     // CodeBuddy 6004 / Chinese frequency limit (with reset timestamp parsing)
     if provider.is_none() || matches!(provider, Some("codebuddy-cn" | "codebuddy-intl")) {

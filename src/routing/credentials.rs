@@ -180,6 +180,14 @@ impl CredentialSelector {
                             return false;
                         }
                     }
+                    if provider_id == "antigravity"
+                        && crate::routing::quota_guard::antigravity_model_exhausted_until_ms(
+                            &c.id, m, now_ms,
+                        )
+                        .is_some()
+                    {
+                        return false;
+                    }
                     if provider_id == "codex" {
                         let psd = c.provider_specific_data();
                         if let Some(arr) = psd.get("enabledModels").and_then(Value::as_array) {
@@ -198,19 +206,43 @@ impl CredentialSelector {
                 .iter()
                 .filter(|c| is_model_lock_active(c, model, now_ms))
                 .collect();
-            let earliest = locked
+            let db_earliest = locked
                 .iter()
                 .filter_map(|c| earliest_model_lock_until_ms(c, now_ms))
                 .min();
+            let ag_earliest = if provider_id == "antigravity" {
+                model.and_then(|m| {
+                    connections
+                        .iter()
+                        .filter_map(|c| {
+                            crate::routing::quota_guard::antigravity_model_exhausted_until_ms(
+                                &c.id, m, now_ms,
+                            )
+                        })
+                        .min()
+                })
+            } else {
+                None
+            };
+            let earliest = match (db_earliest, ag_earliest) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             if let Some(earliest_ms) = earliest {
                 let first = locked.first();
                 let last_error = first
                     .and_then(|c| c.str_field("lastError"))
-                    .map(str::to_string);
+                    .map(str::to_string)
+                    .or_else(|| {
+                        ag_earliest.map(|_| "Antigravity model quota exhausted".to_string())
+                    });
                 let last_error_code = first
                     .and_then(|c| c.get("errorCode"))
                     .and_then(Value::as_u64)
-                    .and_then(|n| u16::try_from(n).ok());
+                    .and_then(|n| u16::try_from(n).ok())
+                    .or_else(|| ag_earliest.map(|_| 429));
                 return Ok(CredentialLookup::AllRateLimited {
                     retry_after_ms: earliest_ms,
                     retry_after_human: format_retry_after(earliest_ms, now_ms),
@@ -262,6 +294,60 @@ impl CredentialSelector {
         let mut creds = connection_to_credentials(chosen, available_count);
         hydrate_connection_proxy(db, &mut creds.provider_specific_data).await;
         Ok(CredentialLookup::Found(Box::new(creds)))
+    }
+
+    /// `getProviderCredentials` plus out-of-band live usage recovery for locked Claude/Codex
+    /// accounts (`src/sse/services/auth.js:39-58`).
+    pub async fn get_provider_credentials_with_recovery(
+        &self,
+        db: &Db,
+        clients: &crate::executor::HttpClients,
+        provider: &str,
+        exclude: &HashSet<String>,
+        model: Option<&str>,
+    ) -> Result<CredentialLookup, DbError> {
+        let provider_id = registry::resolve_provider_alias(provider);
+        let first = self
+            .get_provider_credentials(db, provider, exclude, model)
+            .await?;
+
+        if matches!(provider_id.as_str(), "claude" | "codex") {
+            match &first {
+                CredentialLookup::AllRateLimited { .. } => {
+                    // Run out-of-band usage probe OUTSIDE `selection_mutex`.
+                    let recovered = crate::routing::quota_guard::recover_rate_limit_locks(
+                        db,
+                        clients,
+                        &provider_id,
+                        model,
+                    )
+                    .await;
+                    if recovered {
+                        return self
+                            .get_provider_credentials(db, provider, exclude, model)
+                            .await;
+                    }
+                }
+                CredentialLookup::Found(_) => {
+                    let db_c = db.clone();
+                    let clients_c = clients.clone();
+                    let pid_c = provider_id;
+                    let model_c = model.map(str::to_string);
+                    tokio::spawn(async move {
+                        let _ = crate::routing::quota_guard::recover_rate_limit_locks(
+                            &db_c,
+                            &clients_c,
+                            &pid_c,
+                            model_c.as_deref(),
+                        )
+                        .await;
+                    });
+                }
+                CredentialLookup::None => {}
+            }
+        }
+
+        Ok(first)
     }
 }
 
@@ -713,5 +799,82 @@ mod tests {
             picked,
             vec![c1.id.clone(), c1.id.clone(), c2.id.clone(), c2.id.clone()]
         );
+    }
+
+    #[tokio::test]
+    async fn antigravity_quota_cache_skips_exhausted_connection_preflight() {
+        let db = Db::open_in_memory().unwrap();
+        let sel = CredentialSelector::new();
+        let c1 = db
+            .create_provider_connection(obj(json!({
+                "provider": "antigravity",
+                "authType": "oauth",
+                "name": "ag1",
+                "accessToken": "tok-ag1",
+                "priority": 1
+            })))
+            .await
+            .unwrap();
+        let c2 = db
+            .create_provider_connection(obj(json!({
+                "provider": "antigravity",
+                "authType": "oauth",
+                "name": "ag2",
+                "accessToken": "tok-ag2",
+                "priority": 2
+            })))
+            .await
+            .unwrap();
+
+        let future = chrono::Utc::now() + chrono::Duration::minutes(10);
+        let future_iso = future.to_rfc3339();
+        let future_ms = future.timestamp_millis();
+        let mut quotas = HashMap::new();
+        quotas.insert(
+            "gemini-4-hydrogen".to_string(),
+            crate::routing::quota_guard::AntigravityQuotaEntry {
+                used: 1000,
+                total: 1000,
+                remaining_percentage: 0.0,
+                reset_at: Some(future_iso),
+                reset_at_ms: Some(future_ms),
+                display_name: Some("gemini-4-hydrogen".to_string()),
+            },
+        );
+        crate::routing::quota_guard::seed_antigravity_quota_cache(&c1.id, quotas.clone());
+
+        // c1 is exhausted in RAM cache -> selector skips directly to c2
+        let CredentialLookup::Found(found) = sel
+            .get_provider_credentials(
+                &db,
+                "antigravity",
+                &HashSet::new(),
+                Some("gemini-4-hydrogen"),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected c2 to be picked when c1 is quota-exhausted");
+        };
+        assert_eq!(found.connection_id.as_deref(), Some(c2.id.as_str()));
+
+        // Exhaust c2 too -> AllRateLimited with 429
+        crate::routing::quota_guard::seed_antigravity_quota_cache(&c2.id, quotas);
+        let all = sel
+            .get_provider_credentials(
+                &db,
+                "antigravity",
+                &HashSet::new(),
+                Some("gemini-4-hydrogen"),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            all,
+            CredentialLookup::AllRateLimited {
+                last_error_code: Some(429),
+                ..
+            }
+        ));
     }
 }

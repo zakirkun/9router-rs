@@ -827,4 +827,21 @@ async fn public_status_board_is_unauthenticated_and_strictly_redacted() {
         .expect("primary-route combo missing from public status");
     assert_eq!(combo["isCombo"], json!(true));
     assert_eq!(combo["status"], json!("operational"));
+
+    // 4. `/status` SPA route is publicly reachable remotely without auth
+    let mut status_page_req = Request::get("/status").body(Body::empty()).unwrap();
+    status_page_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 49154))));
+    let status_page_resp = h.router.clone().oneshot(status_page_req).await.unwrap();
+    assert_eq!(status_page_resp.status(), StatusCode::OK);
+    let ct = status_page_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ct.starts_with("text/html"),
+        "expected HTML SPA shell for /status, got `{ct}`"
+    );
 }

@@ -234,12 +234,21 @@ pub fn translate_response(
         if chunk.is_object() {
             tool_call::ensure_stream_tool_call_ids(&mut chunk, &mut state.stream_tool_call_ids);
         }
-        let decloaked = claude_fmt::decloak_stream_chunk(chunk, state.tool_name_map.as_ref());
+        let mut decloaked = claude_fmt::decloak_stream_chunk(chunk, state.tool_name_map.as_ref());
+        if let Some(map) = state.tool_name_map.as_ref() {
+            crate::translator::concerns::web_tools::restore_tool_names_map(&mut decloaked, map);
+        }
         return vec![decloaked];
     }
 
     if let Some(direct) = response_translator(target, source) {
-        return direct(chunk, state);
+        let mut direct_results = direct(chunk, state);
+        if let Some(map) = state.tool_name_map.as_ref() {
+            for item in &mut direct_results {
+                crate::translator::concerns::web_tools::restore_tool_names_map(item, map);
+            }
+        }
+        return direct_results;
     }
 
     let mut results: Vec<Option<Value>> = vec![chunk];
@@ -250,17 +259,92 @@ pub fn translate_response(
         }
     }
 
-    if source != Format::OpenAi {
+    let mut final_results: Vec<Value> = if source != Format::OpenAi {
         if let Some(from_openai) = response_translator(Format::OpenAi, source) {
-            let mut final_results = Vec::new();
+            let mut out = Vec::new();
             for r in results {
-                final_results.extend(from_openai(r, state));
+                out.extend(from_openai(r, state));
             }
-            return final_results;
+            out
+        } else {
+            results
+                .into_iter()
+                .map(|v| v.unwrap_or(Value::Null))
+                .collect()
+        }
+    } else {
+        results
+            .into_iter()
+            .map(|v| v.unwrap_or(Value::Null))
+            .collect()
+    };
+
+    if let Some(map) = state.tool_name_map.as_ref() {
+        for item in &mut final_results {
+            crate::translator::concerns::web_tools::restore_tool_names_map(item, map);
         }
     }
-    results
-        .into_iter()
-        .map(|v| v.unwrap_or(Value::Null))
-        .collect()
+    final_results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use indexmap::IndexMap;
+    use serde_json::json;
+
+    #[test]
+    fn translate_response_restores_tool_names_across_passthrough_and_translated_modes() {
+        let mut map = IndexMap::new();
+        map.insert("read_client".to_string(), "Read".to_string());
+        map.insert("run_command".to_string(), "terminal_exec".to_string());
+
+        // Same-format passthrough (OpenAi -> OpenAi)
+        let mut state = StreamState::new(Format::OpenAi);
+        state.tool_name_map = Some(map.clone());
+        let chunk = json!({
+            "id": "chatcmpl-1",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "read_client", "arguments": "{}" }
+                    }]
+                }
+            }]
+        });
+        let out = translate_response(Format::OpenAi, Format::OpenAi, Some(chunk), &mut state);
+        assert_eq!(
+            out[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+            json!("Read")
+        );
+
+        // Cross-format (OpenAi -> Claude)
+        let mut state2 = StreamState::new(Format::OpenAi);
+        state2.tool_name_map = Some(map);
+        let chunk2 = json!({
+            "id": "chatcmpl-2",
+            "model": "test",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_2",
+                        "type": "function",
+                        "function": { "name": "run_command", "arguments": "{\"cmd\":\"ls\"}" }
+                    }]
+                }
+            }]
+        });
+        let out2 = translate_response(Format::OpenAi, Format::Claude, Some(chunk2), &mut state2);
+        let serialized = serde_json::to_string(&out2).unwrap();
+        assert!(
+            serialized.contains("terminal_exec") && !serialized.contains("run_command"),
+            "expected restored tool name in translated Claude events: {serialized}"
+        );
+    }
 }

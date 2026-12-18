@@ -727,6 +727,7 @@ pub struct EventStreamToSseDecoder {
     buf: Vec<u8>,
     wire_format: Format,
     saw_terminal_event: bool,
+    failed: bool,
 }
 
 impl EventStreamToSseDecoder {
@@ -735,24 +736,63 @@ impl EventStreamToSseDecoder {
             buf: Vec::new(),
             wire_format,
             saw_terminal_event: false,
+            failed: false,
         }
+    }
+
+    fn fail(&mut self, msg: impl Into<String>) -> Result<Vec<u8>, String> {
+        self.failed = true;
+        Err(msg.into())
     }
 
     /// Push arbitrary network bytes and emit any completed SSE payloads.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<u8>, String> {
+        if self.failed {
+            return Err("Bedrock EventStream decoder already failed".to_string());
+        }
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         while self.buf.len() >= 12 {
-            let total_len =
-                u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
-            if !(16..=EVENTSTREAM_MAX_MESSAGE_BYTES).contains(&total_len) {
-                return Err(format!("Invalid EventStream totalLength: {total_len}"));
+            let Some(prelude) = self.buf.get(..8) else {
+                break;
+            };
+            let Some(crc_slice) = self.buf.get(8..12) else {
+                break;
+            };
+            let Some(total_bytes) = prelude.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok())
+            else {
+                return self.fail("Bedrock EventStream frame bounds are invalid");
+            };
+            let Some(headers_bytes) = prelude.get(4..8).and_then(|s| <[u8; 4]>::try_from(s).ok())
+            else {
+                return self.fail("Bedrock EventStream frame bounds are invalid");
+            };
+            let Ok(prelude_crc_bytes): Result<[u8; 4], _> = crc_slice.try_into() else {
+                return self.fail("Bedrock EventStream prelude CRC mismatch");
+            };
+
+            // Verify prelude CRC immediately before buffering `total_len` bytes (`bedrock.js` L245-250).
+            let prelude_crc = u32::from_be_bytes(prelude_crc_bytes);
+            if prelude_crc != crc32(prelude) {
+                return self.fail("Bedrock EventStream prelude CRC mismatch");
+            }
+
+            let total_len = u32::from_be_bytes(total_bytes) as usize;
+            let headers_len = u32::from_be_bytes(headers_bytes) as usize;
+            if !(16..=EVENTSTREAM_MAX_MESSAGE_BYTES).contains(&total_len)
+                || headers_len > EVENTSTREAM_MAX_HEADERS_BYTES
+                || headers_len > total_len.saturating_sub(16)
+            {
+                return self.fail("Bedrock EventStream frame bounds are invalid");
             }
             if self.buf.len() < total_len {
                 break;
             }
             let frame_bytes: Vec<u8> = self.buf.drain(..total_len).collect();
-            let frame = parse_event_frame(&frame_bytes)?;
+            let frame = match parse_event_frame(&frame_bytes) {
+                Ok(f) => f,
+                Err(e) => return self.fail(e),
+            };
             let msg_type = frame
                 .headers
                 .get(":message-type")
@@ -771,7 +811,7 @@ impl EventStreamToSseDecoder {
                     .or_else(|| frame.headers.get(":exception-type").map(String::as_str))
                     .or_else(|| frame.headers.get(":error-code").map(String::as_str))
                     .unwrap_or("Bedrock stream error");
-                return Err(err_msg.to_string());
+                return self.fail(err_msg.to_string());
             }
 
             if self.wire_format == Format::Kiro {
@@ -800,60 +840,68 @@ impl EventStreamToSseDecoder {
 
             // Bedrock InvokeModelWithResponseStream only defines `chunk` events; skip unknown types
             // rather than crashing or silently misinterpreting metadata frames (`bedrock.js` L296).
-            if let Some(ev_type) = frame.headers.get(":event-type").map(String::as_str) {
-                if ev_type != "chunk" {
-                    tracing::warn!(
-                        event_type = ev_type,
-                        "BEDROCK skipped unrecognised EventStream event type"
-                    );
-                    continue;
-                }
+            let ev_type = frame.headers.get(":event-type").map(String::as_str);
+            if ev_type != Some("chunk") {
+                tracing::warn!(
+                    event_type = ?ev_type,
+                    "BEDROCK skipped unrecognised EventStream event type"
+                );
+                continue;
             }
 
-            if let Some(b64) = frame
+            // A CRC-valid chunk with no payload bytes means the protocol changed or frame is
+            // corrupt. Fail explicitly rather than silently dropping content (`bedrock.js` L306-312).
+            let Some(b64) = frame
                 .payload
                 .as_ref()
                 .and_then(|p| p.get("bytes").and_then(Value::as_str))
-            {
-                let decoded = base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .map_err(|e| format!("Invalid base64 chunk in Bedrock EventStream: {e}"))?;
-                let inner_str = String::from_utf8_lossy(&decoded);
-                let trimmed = inner_str.trim();
-                if trimmed.is_empty() {
-                    continue;
+                .filter(|s| !s.is_empty())
+            else {
+                return self.fail("Bedrock chunk frame carried no payload bytes");
+            };
+
+            let decoded = match base64::engine::general_purpose::STANDARD.decode(b64) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return self.fail(format!("Invalid base64 chunk in Bedrock EventStream: {e}"));
                 }
-                if self.wire_format == Format::Claude {
-                    let ev_type = serde_json::from_str::<Value>(trimmed)
-                        .ok()
-                        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string));
-                    if let Some(t) = ev_type {
-                        if t == "message_stop" {
-                            self.saw_terminal_event = true;
-                        }
-                        out.extend_from_slice(
-                            format!("event: {t}\ndata: {trimmed}\n\n").as_bytes(),
-                        );
-                    } else {
-                        out.extend_from_slice(format!("data: {trimmed}\n\n").as_bytes());
-                    }
-                } else {
-                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                        if v.get("choices")
-                            .and_then(Value::as_array)
-                            .is_some_and(|cs| {
-                                cs.iter().any(|c| {
-                                    c.get("finish_reason")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|r| !r.is_empty())
-                                })
-                            })
-                        {
-                            self.saw_terminal_event = true;
-                        }
-                    }
-                    out.extend_from_slice(format!("data: {trimmed}\n\n").as_bytes());
+            };
+            let inner_str = match String::from_utf8(decoded) {
+                Ok(s) => s,
+                Err(e) => return self.fail(format!("Bedrock chunk was not valid UTF-8 ({e})")),
+            };
+            let trimmed = inner_str.trim();
+            let inner: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => return self.fail(format!("Bedrock chunk was not valid JSON ({e})")),
+            };
+
+            if self.wire_format == Format::Claude {
+                let Some(inner_type) = inner
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return self.fail("Bedrock chunk decoded to an event with no type");
+                };
+                if inner_type == "message_stop" {
+                    self.saw_terminal_event = true;
                 }
+                out.extend_from_slice(
+                    format!("event: {inner_type}\ndata: {trimmed}\n\n").as_bytes(),
+                );
+            } else {
+                let Some(choices) = inner.get("choices").and_then(Value::as_array) else {
+                    return self.fail("Bedrock chunk decoded without a `choices` array");
+                };
+                if choices.iter().any(|c| {
+                    c.get("finish_reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| !r.is_empty())
+                }) {
+                    self.saw_terminal_event = true;
+                }
+                out.extend_from_slice(format!("data: {trimmed}\n\n").as_bytes());
             }
         }
         Ok(out)
@@ -862,6 +910,9 @@ impl EventStreamToSseDecoder {
     /// Emit terminal marker (or an in-band SSE error event if Bedrock closed before
     /// its terminal event, matching `bedrock.js` L383-395).
     pub fn finish(&mut self) -> Result<Vec<u8>, String> {
+        if self.failed {
+            return Ok(Vec::new());
+        }
         if !self.buf.is_empty() {
             return Err(format!(
                 "Truncated AWS EventStream frame ({} trailing bytes)",
@@ -1006,5 +1057,74 @@ mod tests {
         assert!(r["Authorization"].contains("Signature=<redacted>"));
         assert!(!r["Authorization"].contains("deadbeef1234"));
         assert_eq!(r[AWS_SECURITY_TOKEN_HEADER], "<redacted>");
+    }
+
+    #[test]
+    fn malformed_eventstream_frames_return_explicit_errors_instead_of_skipping() {
+        let mut h = IndexMap::new();
+        h.insert(":event-type".into(), "chunk".into());
+        h.insert(":message-type".into(), "event".into());
+
+        // 1. Corrupt prelude CRC fails immediately on first 12 bytes even if declared length is huge
+        let mut bad_prelude = vec![0u8; 12];
+        bad_prelude[0..4].copy_from_slice(&(1024u32).to_be_bytes());
+        bad_prelude[4..8].copy_from_slice(&(0u32).to_be_bytes());
+        bad_prelude[8..12].copy_from_slice(&0xdead_beefu32.to_be_bytes());
+        let mut dec = EventStreamToSseDecoder::new(Format::Claude);
+        let err = dec.push(&bad_prelude).unwrap_err();
+        assert!(err.contains("prelude CRC mismatch"), "got: {err}");
+
+        // 2. Valid prelude CRC with invalid headersLength > totalLength - 16 fails immediately
+        let mut bad_bounds = vec![0u8; 12];
+        bad_bounds[0..4].copy_from_slice(&(20u32).to_be_bytes());
+        bad_bounds[4..8].copy_from_slice(&(10u32).to_be_bytes());
+        let crc = crc32(&bad_bounds[0..8]);
+        bad_bounds[8..12].copy_from_slice(&crc.to_be_bytes());
+        let mut dec_bounds = EventStreamToSseDecoder::new(Format::Claude);
+        let err_bounds = dec_bounds.push(&bad_bounds).unwrap_err();
+        assert!(
+            err_bounds.contains("bounds are invalid"),
+            "got: {err_bounds}"
+        );
+
+        // 3. Corrupt message CRC fails explicitly
+        let ok_b64 =
+            base64::engine::general_purpose::STANDARD.encode(br#"{"type":"message_stop"}"#);
+        let mut bad_msg_crc = encode_event_frame(&h, Some(&json!({ "bytes": ok_b64 })));
+        let last = bad_msg_crc.len() - 1;
+        bad_msg_crc[last] ^= 0x01;
+        let mut dec_mcrc = EventStreamToSseDecoder::new(Format::Claude);
+        let err_mcrc = dec_mcrc.push(&bad_msg_crc).unwrap_err();
+        assert!(err_mcrc.contains("message CRC mismatch"), "got: {err_mcrc}");
+
+        // 4. Chunk frame carrying no `bytes` field fails explicitly (not silently skipped)
+        let missing_bytes = encode_event_frame(&h, Some(&json!({})));
+        let mut dec_nobytes = EventStreamToSseDecoder::new(Format::Claude);
+        let err_nobytes = dec_nobytes.push(&missing_bytes).unwrap_err();
+        assert!(
+            err_nobytes.contains("no payload bytes"),
+            "got: {err_nobytes}"
+        );
+
+        // 5. Chunk frame with non-JSON decoded payload fails explicitly
+        let non_json = base64::engine::general_purpose::STANDARD.encode(b"not-json-at-all");
+        let bad_json_frame = encode_event_frame(&h, Some(&json!({ "bytes": non_json })));
+        let mut dec_json = EventStreamToSseDecoder::new(Format::Claude);
+        let err_json = dec_json.push(&bad_json_frame).unwrap_err();
+        assert!(err_json.contains("not valid JSON"), "got: {err_json}");
+
+        // 6. Claude wire chunk missing `type` fails explicitly
+        let no_type = base64::engine::general_purpose::STANDARD.encode(br#"{"foo":"bar"}"#);
+        let no_type_frame = encode_event_frame(&h, Some(&json!({ "bytes": no_type })));
+        let mut dec_notype = EventStreamToSseDecoder::new(Format::Claude);
+        let err_notype = dec_notype.push(&no_type_frame).unwrap_err();
+        assert!(err_notype.contains("no type"), "got: {err_notype}");
+
+        // 7. OpenAI wire chunk missing `choices` array fails explicitly
+        let no_choices = base64::engine::general_purpose::STANDARD.encode(br#"{"id":"1"}"#);
+        let no_choices_frame = encode_event_frame(&h, Some(&json!({ "bytes": no_choices })));
+        let mut dec_oai = EventStreamToSseDecoder::new(Format::OpenAi);
+        let err_oai = dec_oai.push(&no_choices_frame).unwrap_err();
+        assert!(err_oai.contains("choices"), "got: {err_oai}");
     }
 }

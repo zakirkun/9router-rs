@@ -82,6 +82,9 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/images/generations",
             post(media::handle_images_generations),
         )
+        .route("/v1/images/edits", post(media::handle_images_edits))
+        .route("/v1/v1/images/edits", post(media::handle_images_edits))
+        .route("/api/v1/images/edits", post(media::handle_images_edits))
         .route("/v1/audio/speech", post(media::handle_audio_speech))
         .route("/v1/v1/audio/speech", post(media::handle_audio_speech))
         .route("/api/v1/audio/speech", post(media::handle_audio_speech))
@@ -100,6 +103,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/web/fetch", post(media::handle_web_fetch))
         .route("/v1/v1/web/fetch", post(media::handle_web_fetch))
         .route("/api/v1/web/fetch", post(media::handle_web_fetch))
+        .route("/v1/fetch", post(media::handle_web_fetch))
+        .route("/v1/v1/fetch", post(media::handle_web_fetch))
+        .route("/api/v1/fetch", post(media::handle_web_fetch))
         .route("/v1/search", post(media::handle_web_search))
         .route("/v1/v1/search", post(media::handle_web_search))
         .route("/api/v1/search", post(media::handle_web_search))

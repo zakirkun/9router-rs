@@ -6,28 +6,270 @@
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
-use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing::field::{Field, Visit};
+use tracing_subscriber::{
+    fmt, layer::Context, layer::SubscriberExt, registry::LookupSpan, util::SubscriberInitExt,
+    EnvFilter, Layer,
+};
 
 const MAX_LIVE_REQUEST_LOGS: usize = 200;
 const MAX_CONSOLE_LOGS: usize = 500;
 const ERROR_HIGHLIGHT_DURATION: Duration = Duration::from_secs(10);
 
-/// Initialize tracing with human-readable or JSON output.
+struct ConsoleLogBuffer {
+    logs: Mutex<VecDeque<String>>,
+    tx: broadcast::Sender<ConsoleLogEvent>,
+}
+
+impl ConsoleLogBuffer {
+    fn new() -> Self {
+        let (tx, _) = broadcast::channel(512);
+        Self {
+            logs: Mutex::new(VecDeque::with_capacity(MAX_CONSOLE_LOGS)),
+            tx,
+        }
+    }
+
+    fn push_line(&self, line: impl Into<String>) {
+        let cleaned = strip_ansi(&line.into());
+        if cleaned.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.logs.lock() {
+            if guard.len() >= MAX_CONSOLE_LOGS {
+                guard.pop_front();
+            }
+            guard.push_back(cleaned.clone());
+        }
+        let _ = self.tx.send(ConsoleLogEvent::Line(cleaned));
+    }
+
+    fn logs(&self) -> Vec<String> {
+        self.logs
+            .lock()
+            .ok()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.logs.lock() {
+            guard.clear();
+        }
+        let _ = self.tx.send(ConsoleLogEvent::Clear);
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<ConsoleLogEvent> {
+        self.tx.subscribe()
+    }
+}
+
+static GLOBAL_CONSOLE_BUFFER: LazyLock<Arc<ConsoleLogBuffer>> =
+    LazyLock::new(|| Arc::new(ConsoleLogBuffer::new()));
+
+/// Append a plain line directly to the global live console log buffer.
+pub fn push_global_console_line(line: impl Into<String>) {
+    GLOBAL_CONSOLE_BUFFER.push_line(line);
+}
+
+#[derive(Default)]
+struct ConsoleFieldVisitor {
+    message: Option<String>,
+    fields: Vec<(String, String)>,
+}
+
+impl Visit for ConsoleFieldVisitor {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        } else {
+            self.fields
+                .push((field.name().to_string(), value.to_string()));
+        }
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.fields
+            .push((field.name().to_string(), value.to_string()));
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.fields
+            .push((field.name().to_string(), value.to_string()));
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.fields
+            .push((field.name().to_string(), value.to_string()));
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.fields
+            .push((field.name().to_string(), value.to_string()));
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.fields
+            .push((field.name().to_string(), value.to_string()));
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        let rendered = format!("{value:?}");
+        if field.name() == "message" {
+            self.message = Some(rendered);
+        } else {
+            self.fields.push((field.name().to_string(), rendered));
+        }
+    }
+}
+
+/// `tracing_subscriber::Layer` forwarding every emitted tracing event into the shared
+/// live console log ring buffer & SSE broadcaster (`consoleLogBuffer.js`).
+#[derive(Debug, Clone, Default)]
+pub struct ConsoleCaptureLayer;
+
+/// Construct a [`ConsoleCaptureLayer`] feeding the shared live console log buffer.
+pub fn console_capture_layer() -> ConsoleCaptureLayer {
+    ConsoleCaptureLayer
+}
+
+impl<S> Layer<S> for ConsoleCaptureLayer
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        let mut visitor = ConsoleFieldVisitor::default();
+        event.record(&mut visitor);
+
+        let meta = event.metadata();
+        let ts = chrono::Utc::now().format("%H:%M:%S%.3f");
+        let level = meta.level();
+        let target = meta.target();
+
+        let mut line = String::with_capacity(128);
+        let _ = write!(&mut line, "{ts} [{level}] {target}");
+        if let Some(msg) = visitor.message.as_deref().filter(|s| !s.is_empty()) {
+            let _ = write!(&mut line, ": {msg}");
+        }
+        for (k, v) in visitor.fields {
+            let _ = write!(&mut line, " {k}={v}");
+        }
+        GLOBAL_CONSOLE_BUFFER.push_line(line);
+    }
+}
+
+/// `tracing_subscriber::Layer` mirroring every emitted tracing event to a log file
+/// (used when `-l`/`--log` is passed to mirror logs into `<data_dir>/server.log`).
+pub struct FileLogLayer {
+    file: Mutex<std::fs::File>,
+    json_fmt: bool,
+}
+
+impl FileLogLayer {
+    /// Open (or create/append) a log file for mirroring tracing events.
+    pub fn open(path: &Path, json_fmt: bool) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        Ok(Self {
+            file: Mutex::new(file),
+            json_fmt,
+        })
+    }
+}
+
+impl<S> Layer<S> for FileLogLayer
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        use std::io::Write as _;
+
+        let mut visitor = ConsoleFieldVisitor::default();
+        event.record(&mut visitor);
+
+        let meta = event.metadata();
+        let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let level = meta.level().as_str();
+        let target = meta.target();
+
+        let line = if self.json_fmt {
+            let mut fields = Map::new();
+            if let Some(msg) = visitor.message {
+                fields.insert("message".into(), json!(strip_ansi(&msg)));
+            }
+            for (k, v) in visitor.fields {
+                fields.insert(k, json!(strip_ansi(&v)));
+            }
+            json!({
+                "timestamp": ts,
+                "level": level,
+                "target": target,
+                "fields": fields,
+            })
+            .to_string()
+        } else {
+            let mut buf = String::with_capacity(128);
+            let _ = write!(&mut buf, "{ts} [{level}] {target}");
+            if let Some(msg) = visitor.message.as_deref().filter(|s| !s.is_empty()) {
+                let _ = write!(&mut buf, ": {}", strip_ansi(msg));
+            }
+            for (k, v) in visitor.fields {
+                let _ = write!(&mut buf, " {k}={}", strip_ansi(&v));
+            }
+            buf
+        };
+
+        if let Ok(mut guard) = self.file.lock() {
+            let _ = writeln!(guard, "{line}");
+            let _ = guard.flush();
+        }
+    }
+}
+
+/// Initialize tracing with human-readable or JSON output AND live console log capture.
 /// Safe to call multiple times (ignores subsequent calls).
 pub fn init_tracing(level: &str, json_fmt: bool) {
+    init_tracing_with_log_file(level, json_fmt, None);
+}
+
+/// Initialize tracing with optional file mirroring (`-l`/`--log` -> `<data_dir>/server.log`).
+/// Safe to call multiple times (ignores subsequent calls).
+pub fn init_tracing_with_log_file(level: &str, json_fmt: bool, log_file: Option<&Path>) {
     let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
+    let file_layer = log_file.and_then(|p| match FileLogLayer::open(p, json_fmt) {
+        Ok(layer) => Some(layer),
+        Err(err) => {
+            eprintln!(
+                "Warning: failed to open server log file {}: {err}",
+                p.display()
+            );
+            None
+        }
+    });
     if json_fmt {
         let _ = tracing_subscriber::registry()
             .with(filter)
+            .with(ConsoleCaptureLayer)
+            .with(file_layer)
             .with(fmt::layer().json().with_target(true))
             .try_init();
     } else {
         let _ = tracing_subscriber::registry()
             .with(filter)
+            .with(ConsoleCaptureLayer)
+            .with(file_layer)
             .with(fmt::layer().with_target(true))
             .try_init();
     }
@@ -106,10 +348,9 @@ fn strip_ansi(input: &str) -> String {
 pub struct LiveEventHub {
     active: Mutex<HashMap<String, ActiveRequestInfo>>,
     recent_logs: Mutex<VecDeque<LiveRequestLog>>,
-    console_logs: Mutex<VecDeque<String>>,
+    console: Arc<ConsoleLogBuffer>,
     last_error_provider: Mutex<Option<(String, Instant)>>,
     usage_tx: broadcast::Sender<LiveUsageEvent>,
-    console_tx: broadcast::Sender<ConsoleLogEvent>,
 }
 
 impl Default for LiveEventHub {
@@ -121,14 +362,12 @@ impl Default for LiveEventHub {
 impl LiveEventHub {
     pub fn new() -> Self {
         let (usage_tx, _) = broadcast::channel(256);
-        let (console_tx, _) = broadcast::channel(256);
         Self {
             active: Mutex::new(HashMap::new()),
             recent_logs: Mutex::new(VecDeque::with_capacity(MAX_LIVE_REQUEST_LOGS)),
-            console_logs: Mutex::new(VecDeque::with_capacity(MAX_CONSOLE_LOGS)),
+            console: Arc::clone(&GLOBAL_CONSOLE_BUFFER),
             last_error_provider: Mutex::new(None),
             usage_tx,
-            console_tx,
         }
     }
 
@@ -137,7 +376,7 @@ impl LiveEventHub {
     }
 
     pub fn subscribe_console(&self) -> broadcast::Receiver<ConsoleLogEvent> {
-        self.console_tx.subscribe()
+        self.console.subscribe()
     }
 
     /// Register a newly started request and return a RAII guard that auto-removes it on drop.
@@ -322,14 +561,7 @@ impl LiveEventHub {
 
     /// Append a plain console log line (matching `consoleLogBuffer.js`).
     pub fn push_console_line(&self, line: impl Into<String>) {
-        let cleaned = strip_ansi(&line.into());
-        if let Ok(mut guard) = self.console_logs.lock() {
-            if guard.len() >= MAX_CONSOLE_LOGS {
-                guard.pop_front();
-            }
-            guard.push_back(cleaned.clone());
-        }
-        let _ = self.console_tx.send(ConsoleLogEvent::Line(cleaned));
+        self.console.push_line(line);
     }
 
     /// Append a formatted translator / debug console log line and stream to subscribers.
@@ -349,18 +581,11 @@ impl LiveEventHub {
     }
 
     pub fn console_logs(&self) -> Vec<String> {
-        self.console_logs
-            .lock()
-            .ok()
-            .map(|g| g.iter().cloned().collect())
-            .unwrap_or_default()
+        self.console.logs()
     }
 
     pub fn clear_console_logs(&self) {
-        if let Ok(mut guard) = self.console_logs.lock() {
-            guard.clear();
-        }
-        let _ = self.console_tx.send(ConsoleLogEvent::Clear);
+        self.console.clear();
     }
 }
 
@@ -405,4 +630,64 @@ pub fn write_translator_stage_log(data_dir: &Path, filename: &str, payload: &Val
             let _ = tokio::fs::write(&path, content).await;
         }
     });
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // unit tests
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracing_console_capture_layer_feeds_live_event_hub() {
+        let hub = LiveEventHub::new();
+        hub.clear_console_logs();
+        let mut rx = hub.subscribe_console();
+
+        let subscriber = tracing_subscriber::registry().with(console_capture_layer());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                provider = "openai",
+                status = 200u16,
+                "live console capture test"
+            );
+        });
+
+        let logs = hub.console_logs();
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("live console capture test") && l.contains("provider=openai")),
+            "expected tracing event in LiveEventHub console_logs, got: {logs:?}"
+        );
+
+        let evt = rx
+            .try_recv()
+            .expect("expected broadcast ConsoleLogEvent::Line");
+        match evt {
+            ConsoleLogEvent::Line(line) => {
+                assert!(line.contains("live console capture test"));
+                assert!(line.contains("status=200"));
+            }
+            ConsoleLogEvent::Clear => panic!("expected Line event, got Clear"),
+        }
+
+        hub.clear_console_logs();
+        assert!(hub.console_logs().is_empty());
+        assert!(matches!(rx.try_recv(), Ok(ConsoleLogEvent::Clear)));
+    }
+
+    #[test]
+    fn file_log_layer_mirrors_events_to_server_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("server.log");
+        let layer = FileLogLayer::open(&log_path, false).unwrap();
+
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(port = 20128u16, "gateway listening for file log test");
+        });
+
+        let contents = std::fs::read_to_string(&log_path).unwrap();
+        assert!(contents.contains("gateway listening for file log test"));
+        assert!(contents.contains("port=20128"));
+    }
 }

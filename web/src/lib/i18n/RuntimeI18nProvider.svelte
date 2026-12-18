@@ -9,12 +9,22 @@
   let lastPath = page.url.pathname;
 
   onMount(() => {
-    initRuntimeI18n().catch(() => {});
+    let active = true;
+    initRuntimeI18n()
+      .then(() => {
+        if (active) {
+          document.documentElement.lang = getPreferredLocale();
+        }
+      })
+      .catch(() => {});
     document.documentElement.lang = getPreferredLocale();
     const unsubscribe = onLocaleChange(() => {
-      document.documentElement.lang = getPreferredLocale();
+      if (active) {
+        document.documentElement.lang = getPreferredLocale();
+      }
     });
     return () => {
+      active = false;
       unsubscribe();
     };
   });

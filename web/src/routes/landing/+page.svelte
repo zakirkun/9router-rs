@@ -1,10 +1,10 @@
 <script>
-  import { goto } from "$app/navigation";
   import Navigation from "./components/Navigation.svelte";
   import HeroSection from "./components/HeroSection.svelte";
   import FlowAnimation from "./components/FlowAnimation.svelte";
   import HowItWorks from "./components/HowItWorks.svelte";
   import Features from "./components/Features.svelte";
+  import LiveModelStatus from "./components/LiveModelStatus.svelte";
   import GetStarted from "./components/GetStarted.svelte";
   import Footer from "./components/Footer.svelte";
 </script>
@@ -43,6 +43,7 @@
         </div>
       </div>
 
+      <LiveModelStatus />
       <GetStarted />
       <HowItWorks />
       <Features />
@@ -58,7 +59,7 @@
           <div class="flex flex-col sm:flex-row items-center justify-center gap-4">
             <button
               type="button"
-              onclick={() => goto("/dashboard")}
+              onclick={() => window.location.assign("/dashboard")}
               class="w-full sm:w-auto h-14 px-10 rounded-lg bg-[#e56a4a] hover:bg-[#c24a2f] text-white text-lg font-bold transition-all shadow-[var(--shadow-soft)]"
             >
               Start Free

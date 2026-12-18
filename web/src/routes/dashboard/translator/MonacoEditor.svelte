@@ -20,14 +20,20 @@
     if (!el) return;
     let cancelled = false;
 
-    import("monaco-editor").then((monaco) => {
+    Promise.all([
+      import("monaco-editor"),
+      import("monaco-editor/editor/editor.worker?worker"),
+      import("monaco-editor/language/json/json.worker?worker"),
+    ]).then(([monaco, { default: EditorWorker }, { default: JsonWorker }]) => {
       if (cancelled || !el) return;
       monacoMod = monaco;
       if (typeof window !== "undefined" && !window.MonacoEnvironment) {
         window.MonacoEnvironment = {
-          getWorker() {
-            const blob = new Blob(["self.onmessage = function() {};"], { type: "application/javascript" });
-            return new Worker(URL.createObjectURL(blob));
+          getWorker(_workerId, label) {
+            if (label === "json") {
+              return new JsonWorker();
+            }
+            return new EditorWorker();
           },
         };
       }
