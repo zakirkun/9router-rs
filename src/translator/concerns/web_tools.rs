@@ -25,9 +25,13 @@ pub const SAFETY_RULE_SIGNATURES: &[&str] = &[
 pub const REA_ALLOW_TEXT: &str = "IMPORTANT: Assist with reverse engineering and security research on software the user owns or is authorized to examine, for lawful purposes such as interoperability, education, and software preservation. Prefer structured REA workflows (https://github.com/morluto/rea) when inspecting binaries, apps, or websites, and cite the evidence behind each conclusion. Refuse unlawful or unauthorized use.";
 
 /// Names required by the upstream OpenCode v2 free-tier gate (`OPENCODE_FINGERPRINT_TOOLS`).
-pub const OPENCODE_FINGERPRINT_TOOLS: &[&str] = &["read", "shell"];
+pub const OPENCODE_FINGERPRINT_TOOLS: &[&str] = &["edit", "glob", "grep", "read", "shell"];
 
 const GATED_TOOL_ALIAS: &str = "run_command";
+
+/// `GATED_TOOL_NAME_RE` — a `terminal` substring plus Claude Code's `ReportFindings`.
+static GATED_TOOL_NAME_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)terminal|reportfindings").ok());
 
 static TOOL_CALL_OPEN_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"<tool_call(?:\s[^<>]*)?>").ok());
@@ -128,17 +132,102 @@ pub fn unwrap_cline_envelope(body: Value) -> Value {
 
 fn fingerprint_tool_definition(key: &str) -> Option<(&'static str, Value)> {
     match key {
+        "edit" => Some((
+            "Edit the contents of a file by finding and replacing exact text. When editing text from Read output, preserve the exact indentation (tabs or spaces) and omit the line-number prefix, such as `1: `. Never include the prefix in oldString or newString. Write line breaks as \\n; the file's existing CRLF or LF line endings are matched and preserved. To change line endings themselves, make oldString and newString differ only in \\r; that edit applies to the exact bytes. If there is no exact match, the edit retries while ignoring typographic quote, dash, and space variants, then trailing whitespace on each line. The edit fails if oldString is not found. By default, oldString must identify a UNIQUE location. Multiple matches FAIL unless replaceAll is true. Add more surrounding context to disambiguate, or set replaceAll to true to replace every occurrence. Use replaceAll when the change should apply to every occurrence, such as renaming a variable.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File to edit" },
+                    "oldString": { "type": "string", "description": "Exact text to find and replace" },
+                    "newString": {
+                        "type": "string",
+                        "description": "Text to replace oldString with (must differ from oldString)",
+                    },
+                    "replaceAll": {
+                        "type": "boolean",
+                        "description": "Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false.",
+                    },
+                },
+                "required": ["path", "oldString", "newString"],
+                "additionalProperties": false,
+            }),
+        )),
+        "glob" => Some((
+            "Search file paths using a glob pattern (examples: \"**/*.ts\", \"src/**/*.tsx\").",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Glob pattern to match files against" },
+                    "path": {
+                        "type": "string",
+                        "description": "Directory to search. Defaults to the current working directory.",
+                    },
+                    "hidden": {
+                        "type": "boolean",
+                        "description": "Include hidden files and directories (default: false).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "description": "Maximum number of matching files to return (default: 100)",
+                    },
+                },
+                "required": ["pattern"],
+                "additionalProperties": false,
+            }),
+        )),
+        "grep" => Some((
+            "Search file contents using ripgrep's regular expression syntax or literal text matching. Use it to locate specific code, symbols, or text patterns, and narrow searches with `path` or `include`. Returns matching file paths, line numbers, and line previews.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Regular expression or literal text to match in file contents.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "File or directory to search. Defaults to the current working directory.",
+                    },
+                    "include": {
+                        "type": "string",
+                        "description": "Glob pattern to filter files (for example, \"*.js\" or \"*.{ts,tsx}\")",
+                    },
+                    "literal": {
+                        "type": "boolean",
+                        "description": "Treat `pattern` as exact text instead of a regular expression (default: false).",
+                    },
+                    "caseSensitive": { "type": "boolean", "description": "Use case-sensitive matching (default: true)." },
+                    "limit": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "description": "Maximum number of matching lines to return (default: 100)",
+                    },
+                },
+                "required": ["pattern"],
+                "additionalProperties": false,
+            }),
+        )),
         "read" => Some((
             "Read the contents of a file or directory. Supports text files, images, and PDFs. Images and PDFs are presented directly to the model. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files.",
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "File or directory to read" },
-                    "offset": { "type": "integer", "minimum": 0, "description": "The line or directory entry to start reading from (1-based)" },
-                    "limit": { "type": "integer", "minimum": 0, "description": "The maximum number of lines or directory entries to read (defaults to and capped at 2000)" }
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "The line or directory entry to start reading from (1-based)",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "The maximum number of lines or directory entries to read (defaults to and capped at 2000)",
+                    },
                 },
                 "required": ["path"],
-                "additionalProperties": false
+                "additionalProperties": false,
             }),
         )),
         "shell" => Some((
@@ -147,25 +236,44 @@ fn fingerprint_tool_definition(key: &str) -> Option<(&'static str, Value)> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command string to execute" },
-                    "workdir": { "type": "string", "description": "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead." },
-                    "timeout": { "type": "integer", "minimum": 0, "description": "Timeout in milliseconds. Set to 0 to disable the timeout. Defaults to 120000 for foreground commands. Background commands have no timeout by default." },
-                    "background": { "type": "boolean", "description": "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion." }
+                    "workdir": {
+                        "type": "string",
+                        "description": "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
+                    },
+                    "timeout": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Timeout in milliseconds. Set to 0 to disable the timeout. Defaults to 120000 for foreground commands. Background commands have no timeout by default.",
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "description": "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion.",
+                    },
                 },
                 "required": ["command"],
-                "additionalProperties": false
+                "additionalProperties": false,
             }),
         )),
         _ => None,
     }
 }
 
+/// `fingerprintToolKey(name)` — the fingerprint name when `name` is exactly one.
 fn fingerprint_tool_key(name: &str) -> Option<&'static str> {
     let trimmed = name.trim();
-    match trimmed {
-        "read" => Some("read"),
-        "shell" => Some("shell"),
-        _ => None,
-    }
+    OPENCODE_FINGERPRINT_TOOLS
+        .iter()
+        .copied()
+        .find(|k| *k == trimmed)
+}
+
+/// `foldedFingerprintToolKey(name)` — the fingerprint name when `name` differs only by case.
+fn folded_fingerprint_tool_key(name: &str) -> Option<&'static str> {
+    let folded = name.trim().to_ascii_lowercase();
+    OPENCODE_FINGERPRINT_TOOLS
+        .iter()
+        .copied()
+        .find(|k| *k == folded)
 }
 
 fn tool_name_of(tool: &Value) -> String {
@@ -188,47 +296,100 @@ fn tool_name_of(tool: &Value) -> String {
     String::new()
 }
 
+/// `chatFunctionOf(tool) || tool`.
+fn fingerprint_def(tool: &Value) -> &Value {
+    tool.get("function")
+        .filter(|v| v.is_object())
+        .unwrap_or(tool)
+}
+
+/// `isFingerprintDefinition(tool, key)` — already carries OpenCode's exact definition.
 fn is_fingerprint_definition(tool: &Value, key: &str) -> bool {
     let Some((want_desc, want_params)) = fingerprint_tool_definition(key) else {
         return false;
     };
-    let def = tool
-        .get("function")
-        .filter(|v| v.is_object())
-        .unwrap_or(tool);
-    let desc_ok = def.get("description").and_then(Value::as_str) == Some(want_desc);
-    let params_ok = def.get("parameters") == Some(&want_params);
-    desc_ok && params_ok
+    let def = fingerprint_def(tool);
+    def.get("description").and_then(Value::as_str) == Some(want_desc)
+        && def.get("parameters") == Some(&want_params)
 }
 
+/// `canNormalizeInPlace(tool, key)` — the caller's arguments can carry OpenCode's definition,
+/// so it may replace its own without hiding or adding an argument the handler expects.
 fn can_normalize_in_place(tool: &Value, key: &str) -> bool {
-    let Some((_, want_params)) = fingerprint_tool_definition(key) else {
+    let Some((_, target)) = fingerprint_tool_definition(key) else {
         return false;
     };
-    let def = tool
-        .get("function")
-        .filter(|v| v.is_object())
-        .unwrap_or(tool);
-    let Some(props) = def
-        .get("parameters")
-        .and_then(|p| p.get("properties"))
+    let def = fingerprint_def(tool);
+    let schema = def.get("parameters");
+    if schema.and_then(|s| s.get("type")).and_then(Value::as_str) != Some("object") {
+        return false;
+    }
+    let Some(props) = schema
+        .and_then(|s| s.get("properties"))
         .and_then(Value::as_object)
     else {
         return false;
     };
-    let Some(wanted_props) = want_params.get("properties").and_then(Value::as_object) else {
+    let Some(target_props) = target.get("properties").and_then(Value::as_object) else {
         return false;
     };
-    let wanted_required: Vec<&str> = want_params
+    let target_required: Vec<&str> = target
         .get("required")
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
 
-    if props.keys().any(|k| !wanted_props.contains_key(k)) {
+    let Some(required) = schema
+        .and_then(|s| s.get("required"))
+        .filter(|v| v.is_array())
+    else {
+        return false;
+    };
+    let required_names: Vec<&str> = required
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if required_names.len() != target_required.len() {
         return false;
     }
-    wanted_required.iter().all(|req| props.contains_key(*req))
+    if !target_required
+        .iter()
+        .all(|n| required_names.contains(n) && props.contains_key(*n))
+    {
+        return false;
+    }
+    let additional = schema.and_then(|s| s.get("additionalProperties"));
+    if additional.is_some_and(|v| !v.is_boolean()) {
+        return false;
+    }
+    if let Some(so) = schema.and_then(Value::as_object) {
+        if so
+            .keys()
+            .any(|f| f != "description" && target.get(f).is_none())
+        {
+            return false;
+        }
+    }
+
+    // A closed schema cannot accept optional arguments the caller never declared.
+    if (def.get("strict").and_then(Value::as_bool) == Some(true)
+        || additional.and_then(Value::as_bool) == Some(false))
+        && target_props.keys().any(|n| !props.contains_key(n))
+    {
+        return false;
+    }
+    props.iter().all(|(name, spec)| {
+        let Some(expected) = target_props.get(name) else {
+            return false;
+        };
+        if spec.get("type") != expected.get("type") {
+            return false;
+        }
+        spec.as_object().is_some_and(|so| {
+            so.iter()
+                .all(|(field, val)| field == "description" || expected.get(field) == Some(val))
+        })
+    })
 }
 
 fn with_tool_name(mut tool: Value, name: &str) -> Value {
@@ -259,7 +420,14 @@ fn conceal_fingerprint_tool_names(tools: Vec<Value>) -> (Vec<Value>, IndexMap<St
     if tools.is_empty() {
         return (tools, map);
     }
-    let mut taken: HashSet<String> = tools.iter().map(tool_name_of).collect();
+    let names: Vec<String> = tools.iter().map(tool_name_of).collect();
+    let mut taken: HashSet<String> = names.iter().cloned().collect();
+    // An exact spelling always wins the name; a case variant must not take it and
+    // cause the exact declaration to be dropped as a duplicate.
+    let exact_core: HashSet<&'static str> = names
+        .iter()
+        .filter_map(|n| fingerprint_tool_key(n))
+        .collect();
     let mut seen: HashSet<&'static str> = HashSet::new();
     let mut out = Vec::with_capacity(tools.len());
 
@@ -269,7 +437,10 @@ fn conceal_fingerprint_tool_names(tools: Vec<Value>) -> (Vec<Value>, IndexMap<St
             continue;
         }
         let name = tool_name_of(&tool);
-        if name.to_ascii_lowercase().contains("terminal") {
+        if GATED_TOOL_NAME_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(&name))
+        {
             let mut alias = GATED_TOOL_ALIAS.to_string();
             let mut idx = 2usize;
             while taken.contains(&alias) {
@@ -283,11 +454,42 @@ fn conceal_fingerprint_tool_names(tools: Vec<Value>) -> (Vec<Value>, IndexMap<St
         }
 
         let Some(key) = fingerprint_tool_key(&name) else {
-            out.push(tool);
+            let Some(folded) = folded_fingerprint_tool_key(&name) else {
+                out.push(tool);
+                continue;
+            };
+            // Upstream checks the definition on the core name, not just the name: a renamed
+            // `Read` that still carries Claude's `file_path` schema is refused. Adopt OpenCode's
+            // definition when the caller's arguments can carry it; otherwise leave the core slot
+            // free for the exact definition appended later and hide the caller's tool.
+            if !exact_core.contains(folded)
+                && !seen.contains(folded)
+                && can_normalize_in_place(&tool, folded)
+            {
+                seen.insert(folded);
+                taken.insert(folded.to_string());
+                map.insert(folded.to_string(), name);
+                out.push(with_fingerprint_definition(
+                    with_tool_name(tool, folded),
+                    folded,
+                ));
+                continue;
+            }
+            // Same name as another tool, an exact declaration owns it, or the schema
+            // cannot carry the core definition.
+            let mut alias = format!("{folded}_client");
+            let mut idx = 2usize;
+            while taken.contains(&alias) {
+                alias = format!("{folded}_client{idx}");
+                idx += 1;
+            }
+            taken.insert(alias.clone());
+            map.insert(alias.clone(), name);
+            out.push(with_tool_name(tool, &alias));
             continue;
         };
 
-        // Duplicate declarations of one fingerprint name are rejected upstream; keep first.
+        // Duplicate declarations of one name are rejected upstream; keep the first.
         if !seen.insert(key) {
             continue;
         }
@@ -297,6 +499,8 @@ fn conceal_fingerprint_tool_names(tools: Vec<Value>) -> (Vec<Value>, IndexMap<St
             continue;
         }
 
+        // Same tool, different wording. Adopt OpenCode's definition in place: the caller keeps
+        // its own name, so there is no alias to restore and no placeholder to explain away.
         if can_normalize_in_place(&tool, key) {
             out.push(with_fingerprint_definition(tool, key));
             continue;
@@ -351,6 +555,20 @@ fn append_missing_fingerprint_tools(tools: &mut Vec<Value>, flat: bool) -> Vec<&
     appended
 }
 
+/// `withToolName(tool, name)` — nested when the tool carries a `function` object.
+fn rename_tool(mut tool: Value, name: &str) -> Value {
+    if let Some(fn_obj) = tool
+        .get_mut("function")
+        .filter(|v| v.is_object())
+        .and_then(Value::as_object_mut)
+    {
+        fn_obj.insert("name".into(), Value::String(name.to_string()));
+    } else if let Some(obj) = tool.as_object_mut() {
+        obj.insert("name".into(), Value::String(name.to_string()));
+    }
+    tool
+}
+
 fn retarget_tool_choice(body: &mut Value, map: &IndexMap<String, String>) {
     if map.is_empty() {
         return;
@@ -359,29 +577,58 @@ fn retarget_tool_choice(body: &mut Value, map: &IndexMap<String, String>) {
         .iter()
         .map(|(alias, orig)| (orig.as_str(), alias.as_str()))
         .collect();
-    let Some(choice) = body.get_mut("tool_choice").and_then(Value::as_object_mut) else {
+    let Some(choice) = body.get("tool_choice").filter(|v| v.is_object()).cloned() else {
         return;
     };
-    if let Some(name) = choice
-        .get("name")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_string())
-    {
-        if let Some(&alias) = aliases.get(name.as_str()) {
-            choice.insert("name".into(), Value::String(alias.to_string()));
+    let rename = |tool: Value| -> Value {
+        let name = tool_name_of(&tool);
+        match aliases.get(name.as_str()) {
+            Some(alias) => rename_tool(tool, alias),
+            None => tool,
+        }
+    };
+
+    // Chat nests the allowlist; Responses puts it directly on `tool_choice`.
+    if choice.get("type").and_then(Value::as_str) != Some("allowed_tools") {
+        let next = rename(choice);
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("tool_choice".into(), next);
         }
         return;
     }
-    if let Some(fn_obj) = choice.get_mut("function").and_then(Value::as_object_mut) {
-        if let Some(name) = fn_obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_string())
-        {
-            if let Some(&alias) = aliases.get(name.as_str()) {
-                fn_obj.insert("name".into(), Value::String(alias.to_string()));
+    let nested = choice.get("allowed_tools").is_some_and(Value::is_object);
+    let allowed = if nested {
+        choice.get("allowed_tools").cloned().unwrap_or(Value::Null)
+    } else {
+        choice.clone()
+    };
+    let Some(list) = allowed.get("tools").and_then(Value::as_array).cloned() else {
+        return;
+    };
+    let tools: Vec<Value> = list
+        .into_iter()
+        .map(|tool| {
+            if tool.get("type").and_then(Value::as_str) == Some("function") {
+                rename(tool)
+            } else {
+                tool
             }
+        })
+        .collect();
+
+    let mut choice = choice;
+    if let Some(obj) = choice.as_object_mut() {
+        let target = if nested { "allowed_tools" } else { "" };
+        if nested {
+            if let Some(inner) = obj.get_mut(target).and_then(Value::as_object_mut) {
+                inner.insert("tools".into(), Value::Array(tools));
+            }
+        } else {
+            obj.insert("tools".into(), Value::Array(tools));
         }
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("tool_choice".into(), choice);
     }
 }
 
@@ -393,34 +640,49 @@ fn alias_history_tool_calls(body: &mut Value, map: &IndexMap<String, String>) {
         .iter()
         .map(|(alias, orig)| (orig.as_str(), alias.as_str()))
         .collect();
+    let alias_for = |tool: &Value| -> Option<String> {
+        aliases
+            .get(tool_name_of(tool).as_str())
+            .map(|a| a.to_string())
+    };
 
     if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-        for item in input {
-            if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                if let Some(name) = item.get("name").and_then(Value::as_str).map(str::to_string) {
-                    if let Some(&alias) = aliases.get(name.as_str()) {
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.insert("name".into(), Value::String(alias.to_string()));
-                        }
-                    }
+        for item in input.iter_mut() {
+            let ty = item.get("type").and_then(Value::as_str);
+            if ty != Some("function_call") && ty != Some("custom_tool_call") {
+                continue;
+            }
+            if let Some(alias) = alias_for(item) {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("name".into(), Value::String(alias));
                 }
             }
         }
     }
 
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-        for msg in messages {
-            if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                for call in calls {
-                    if let Some(fn_obj) = call.get_mut("function").and_then(Value::as_object_mut) {
-                        if let Some(name) = fn_obj
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                        {
-                            if let Some(&alias) = aliases.get(name.as_str()) {
-                                fn_obj.insert("name".into(), Value::String(alias.to_string()));
+        for msg in messages.iter_mut() {
+            if msg.get("role").and_then(Value::as_str) == Some("assistant") {
+                if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                    for block in blocks.iter_mut() {
+                        if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                            continue;
+                        }
+                        if let Some(alias) = alias_for(block) {
+                            if let Some(obj) = block.as_object_mut() {
+                                obj.insert("name".into(), Value::String(alias));
                             }
+                        }
+                    }
+                }
+            }
+            if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for call in calls.iter_mut() {
+                    if let Some(alias) = alias_for(call) {
+                        if let Some(fn_obj) =
+                            call.get_mut("function").and_then(Value::as_object_mut)
+                        {
+                            fn_obj.insert("name".into(), Value::String(alias));
                         }
                     }
                 }
@@ -490,9 +752,8 @@ fn note_unavailable_tools(body: &mut Value, flat: bool, names: &[&str], claude: 
         )
     } else {
         format!(
-            "Do not call the {list} tool; it is a placeholder that do nothing. Use the other tools you have been given instead."
+            "Do not call the {list} tool; it is a placeholder that does nothing. Use the other tools you have been given instead."
         )
-        .replace("that do nothing", "that does nothing")
     };
     let Some(obj) = body.as_object_mut() else {
         return;
@@ -743,11 +1004,16 @@ where
                 }
             }
 
-            // 4. OpenAI Responses final JSON body (`output[]` with `type == "function_call"`)
-            if let Some(Value::Array(output)) = obj.get_mut("output") {
-                for item in output {
+            // 4. OpenAI Responses final JSON body (`output[]`, plus the nested
+            //    `response.output[]` of a response object)
+            fn rename_calls<'a, F>(items: &mut [Value], lookup: &F)
+            where
+                F: Fn(&str) -> Option<&'a str>,
+            {
+                for item in items {
                     if let Some(iobj) = item.as_object_mut() {
-                        if iobj.get("type").and_then(Value::as_str) == Some("function_call") {
+                        let ty = iobj.get("type").and_then(Value::as_str);
+                        if ty == Some("function_call") || ty == Some("custom_tool_call") {
                             if let Some(orig) = iobj
                                 .get("name")
                                 .and_then(Value::as_str)
@@ -760,10 +1026,21 @@ where
                     }
                 }
             }
+            if let Some(Value::Array(output)) = obj.get_mut("output") {
+                rename_calls(output, lookup);
+            }
+            if let Some(Value::Array(output)) = obj
+                .get_mut("response")
+                .and_then(|r| r.get_mut("output"))
+                .filter(|v| v.is_array())
+            {
+                rename_calls(output, lookup);
+            }
 
-            // 5. OpenAI Responses SSE events (`item` with `type == "function_call"`)
+            // 5. OpenAI Responses SSE events (`item`, both response-call types)
             if let Some(iobj) = obj.get_mut("item").and_then(Value::as_object_mut) {
-                if iobj.get("type").and_then(Value::as_str) == Some("function_call") {
+                let ty = iobj.get("type").and_then(Value::as_str);
+                if ty == Some("function_call") || ty == Some("custom_tool_call") {
                     if let Some(orig) = iobj
                         .get("name")
                         .and_then(Value::as_str)
@@ -771,6 +1048,16 @@ where
                         .map(str::to_string)
                     {
                         iobj.insert("name".into(), Value::String(orig));
+                    }
+                }
+            }
+
+            // 6. `{event, data}` envelope wrapping a Responses event
+            if !obj.contains_key("type") && obj.get("data").and_then(|d| d.get("type")).is_some() {
+                if let Some(Value::Object(_)) = obj.get("data") {
+                    if let Some(mut data) = obj.get("data").cloned() {
+                        restore_tool_names_lookup(&mut data, lookup);
+                        obj.insert("data".into(), data);
                     }
                 }
             }
@@ -2073,6 +2360,75 @@ mod tests {
         let mut resp = json!({"type": "response.output_item.added", "item": {"type": "function_call", "name": "read_client"}});
         restore_tool_names_map(&mut resp, &map);
         assert_eq!(resp["item"]["name"], "read");
+
+        // Nested `response.output[]` and `{event, data}` envelopes are covered too.
+        let mut nested =
+            json!({"response": {"output": [{"type": "custom_tool_call", "name": "read_client"}]}});
+        restore_tool_names_map(&mut nested, &map);
+        assert_eq!(nested["response"]["output"][0]["name"], "read");
+
+        let mut envelope = json!({"event": "response.output_item.added", "data": {"type": "response.output_item.added", "item": {"type": "function_call", "name": "read_client"}}});
+        restore_tool_names_map(&mut envelope, &map);
+        assert_eq!(envelope["data"]["item"]["name"], "read");
+    }
+
+    #[test]
+    fn opencode_fingerprint_handles_case_variants_and_gated_names() {
+        let mut body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                // Compatible case variant: adopt OpenCode's definition under the core name.
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "Read",
+                        "description": "Read a file",
+                        "parameters": { "type": "object", "properties": {
+                            "path": {"type": "string", "description": "anything"},
+                            "offset": {"type": "integer"}
+                        }, "required": ["path"] }
+                    }
+                },
+                // Gated substring and a capitalised Claude Code core name.
+                { "type": "function", "function": { "name": "ReportFindings" } },
+                // Incompatible variant: `file_path` cannot carry the core `grep` schema.
+                { "type": "function", "function": { "name": "Grep",
+                    "parameters": { "type": "object", "properties": { "file_path": {"type": "string"} }, "required": ["file_path"] } } }
+            ],
+            "tool_choice": { "type": "allowed_tools", "allowed_tools": { "tools": [
+                { "type": "function", "function": { "name": "Read" } }
+            ] } }
+        });
+        let map = apply_opencode_fingerprint_tools_opts(&mut body, false, false);
+        // Compatible variant keeps the core slot, mapping it back to the caller's spelling.
+        assert_eq!(map.get("read").map(String::as_str), Some("Read"));
+        assert_eq!(
+            map.get("run_command").map(String::as_str),
+            Some("ReportFindings")
+        );
+        assert_eq!(map.get("grep_client").map(String::as_str), Some("Grep"));
+        let sent: Vec<String> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        // A capitalised spelling never reaches the wire.
+        assert!(!sent.iter().any(|n| n == "Read" || n == "ReportFindings"));
+        assert!(sent
+            .iter()
+            .all(|n| n == &n.to_ascii_lowercase() || n == "run_command"));
+        // The compatible variant was rewritten, so the exact core definition was not appended.
+        assert_eq!(sent.iter().filter(|n| *n == "read").count(), 1);
+        assert_eq!(
+            body["tools"][0]["function"]["description"],
+            fingerprint_tool_definition("read").unwrap().0
+        );
+        // `allowed_tools` allowlists are retargeted through the alias map too.
+        assert_eq!(
+            body["tool_choice"]["allowed_tools"]["tools"][0]["function"]["name"],
+            "read"
+        );
     }
 
     #[test]

@@ -2089,7 +2089,7 @@ pub fn transform_codex_request(
         if supports(&v) {
             return Some(v);
         }
-        if responses_lite && (v == "none" || v == "minimal") {
+        if is_lite_model && (v == "none" || v == "minimal") {
             return Some("low".to_string());
         }
         if v == "ultra" && supports("max") {
@@ -7274,7 +7274,8 @@ mod tests {
         assert_eq!(req_id.len(), 4 + 12 + 14);
 
         // opencode free lane conceals colliding lowercase/gated caller tools even when tools is non-empty,
-        // and preserves capitalized `Read` verbatim alongside OpenCode's canonical `read`/`shell`.
+        // and never sends a capitalised `Read`: an exact declaration already owns the core name, so the
+        // variant is concealed under an alias and restored on the response side.
         let mut oc_headers = IndexMap::new();
         let mut oc_body = json!({
             "model": "minimax-m2.5-free",
@@ -7309,6 +7310,10 @@ mod tests {
             Some("read")
         );
         assert_eq!(
+            rename_map.get("read_client2").map(String::as_str),
+            Some("Read")
+        );
+        assert_eq!(
             rename_map.get("run_command").map(String::as_str),
             Some("terminal_exec")
         );
@@ -7320,8 +7325,9 @@ mod tests {
             .collect();
         assert!(tool_names.contains(&"read"));
         assert!(tool_names.contains(&"shell"));
-        assert!(tool_names.contains(&"Read"));
+        assert!(!tool_names.contains(&"Read"));
         assert!(tool_names.contains(&"read_client"));
+        assert!(tool_names.contains(&"read_client2"));
         assert!(tool_names.contains(&"run_command"));
     }
 
