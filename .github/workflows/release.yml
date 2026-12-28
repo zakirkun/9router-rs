@@ -161,17 +161,17 @@ jobs:
             cross_toolchain: true
             smoke_test: false
 
-          # macOS Apple Silicon (M1/M2/M3/M4)
+          # macOS Apple Silicon (M1/M2/M3/M4) — cross-compiled on Intel runner
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
             archive: tar.gz
             cross_toolchain: false
-            smoke_test: true
+            smoke_test: false
             upload_raw_bin: true
 
-          # macOS Intel (x86_64) — cross-compiled cleanly on macOS Xcode SDK
+          # macOS Intel (x86_64)
           - target: x86_64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
             archive: tar.gz
             cross_toolchain: false
             smoke_test: false
@@ -305,7 +305,7 @@ jobs:
   macos-universal:
     name: Build (universal-apple-darwin)
     needs: [prepare, build]
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
