@@ -2436,6 +2436,12 @@ fn append_codex_review_models(models: Vec<Value>) -> Vec<Value> {
         let Some(obj) = model.as_object() else {
             continue;
         };
+        // Hidden and disabled rows are dropped outright (`model.visibility === "hide"`).
+        if obj.get("visibility").and_then(Value::as_str) == Some("hide")
+            || crate::translator::concerns::truthy(obj.get("disabled"))
+        {
+            continue;
+        }
         let Some(id) = obj
             .get("id")
             .or_else(|| obj.get("slug"))
@@ -2459,7 +2465,10 @@ fn append_codex_review_models(models: Vec<Value>) -> Vec<Value> {
         normalized.insert("name".into(), json!(name));
 
         let mtype = obj.get("type").and_then(Value::as_str).unwrap_or("llm");
-        let is_chat = mtype != "image" && !id.to_ascii_lowercase().contains("embed");
+        let is_chat = !matches!(
+            mtype,
+            "image" | "embedding" | "stt" | "tts" | "video" | "systemone"
+        ) && !id.to_ascii_lowercase().contains("embed");
         if !is_chat || id.ends_with("-review") {
             out.push(Value::Object(normalized));
         } else {
@@ -2475,7 +2484,61 @@ fn append_codex_review_models(models: Vec<Value>) -> Vec<Value> {
     out
 }
 
-fn direct_provider_models_url(provider: &str) -> Option<&'static str> {
+fn direct_provider_models_url(provider: &str, creds: &Credentials) -> Option<String> {
+    // `xiaomi-tokenplan`, `kimi` and `llm7` resolve their catalog URL from the account.
+    match provider {
+        "xiaomi-tokenplan" => {
+            return Some(format!(
+                "{}/models",
+                resolve_xiaomi_tokenplan_base_url(&creds.provider_specific_data)
+            ))
+        }
+        "llm7" => {
+            if let Some(base) = creds
+                .psd_str("baseUrl")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(format!("{}/models", base.trim_end_matches('/')));
+            }
+        }
+        "kimi" => {
+            return Some(
+                if crate::executor::providers::is_kimi_platform_api_key(creds) {
+                    KIMI_PLATFORM_MODELS_URL.to_string()
+                } else {
+                    "https://api.kimi.com/coding/v1/models".to_string()
+                },
+            )
+        }
+        _ => {}
+    }
+    if let Some(url) = direct_models_url_static(provider) {
+        return Some(url.to_string());
+    }
+    // Anything else that advertises a models endpoint: `modelsFetcher` first (public
+    // catalogs), then the registry `validateUrl` for the endpoints that double as one.
+    if let Some(url) = registry::transport(provider)
+        .and_then(|t| t.extra.get("modelsFetcher"))
+        .and_then(|f| f.get("url"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(url.to_string());
+    }
+    crate::catalog_providers::REGISTRY_MODEL_ENDPOINTS
+        .contains(&provider)
+        .then(|| {
+            registry::transport(provider)
+                .and_then(|t| t.extra.get("validateUrl"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .flatten()
+}
+
+/// `PROVIDER_MODELS_CONFIG` entries whose URL is a plain constant.
+fn direct_models_url_static(provider: &str) -> Option<&'static str> {
     match provider {
         "muse" => Some("https://api.meta.ai/v1/models"),
         "claude" => Some("https://api.anthropic.com/v1/models?limit=1000"),
@@ -2516,142 +2579,25 @@ fn direct_provider_models_url(provider: &str) -> Option<&'static str> {
         "atria" => Some("https://api.atria-asi.ai/v1/models"),
         "agnes" => Some("https://apihub.agnes-ai.com/v1/models"),
         "bai" => Some("https://api.b.ai/v1/models"),
+        "blackbox" => Some("https://api.blackbox.ai/v1/models"),
+        "alitp-intl" => {
+            Some("https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/models")
+        }
+        "glm" => Some("https://api.z.ai/api/paas/v4/models"),
+        "glm-cn" => Some("https://open.bigmodel.cn/api/coding/paas/v4/models"),
         _ => None,
     }
 }
 
-fn respond_models(
-    provider: &str,
-    conn_id: &str,
-    models: Vec<Value>,
-    warning: Option<String>,
+/// Live model chain behind `GET /api/providers/{id}/models`: custom resolvers plus the
+/// direct `PROVIDER_MODELS_CONFIG` endpoints. Extracted from the handler so the per-provider
+/// catalog scheduler reuses it without an HTTP round-trip.
+async fn live_models_for_connection(
+    state: &AppState,
+    conn: &Connection,
+    mut creds: Credentials,
 ) -> Response {
-    let enriched = with_model_capabilities(provider, models);
-    let mut body = Map::new();
-    body.insert("provider".into(), json!(provider));
-    body.insert("connectionId".into(), json!(conn_id));
-    body.insert("models".into(), Value::Array(enriched));
-    if let Some(w) = warning.filter(|s| !s.is_empty()) {
-        body.insert("warning".into(), json!(w));
-    }
-    json_response(200, &Value::Object(body), &[])
-}
-
-/// `GET /api/providers/{id}/models` — live upstream model listing with all 15+ custom
-/// resolvers and reference capability schema (`src/app/api/providers/[id]/models/route.js`).
-pub async fn provider_models_live(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
-    let conn = match state.db.get_provider_connection_by_id(&id).await {
-        Ok(Some(c)) => c,
-        Ok(None) => return json_response(404, &json!({ "error": "Connection not found" }), &[]),
-        Err(e) => return json_response(500, &json!({ "error": e.to_string() }), &[]),
-    };
-    let mut creds = Credentials::from_connection(&conn);
-    hydrate_creds_proxy(&state.db, &mut creds, false).await;
     let provider = conn.provider.clone();
-
-    // 1. OpenAI-compatible custom node
-    if registry::is_openai_compatible(&provider) {
-        let Some(base) = creds
-            .psd_str("baseUrl")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return json_response(
-                400,
-                &json!({ "error": "No base URL configured for OpenAI compatible provider" }),
-                &[],
-            );
-        };
-        let url = format!("{}/models", base.trim_end_matches('/'));
-        let mut hdrs = IndexMap::new();
-        hdrs.insert("Content-Type".into(), "application/json".into());
-        if let Some(key) = creds.api_key_str().or_else(|| creds.access_token_str()) {
-            hdrs.insert("Authorization".into(), format!("Bearer {key}"));
-        }
-        let target = apply_relay_url(&url, &mut hdrs, &creds);
-        let Ok(client) = state.http.client_for(&target, Some(&creds)) else {
-            return json_response(500, &json!({ "error": "Failed to fetch models" }), &[]);
-        };
-        let resp = match tokio::time::timeout(
-            Duration::from_secs(12),
-            client
-                .get(&target)
-                .headers(build_reqwest_headers(&hdrs))
-                .send(),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            _ => return json_response(500, &json!({ "error": "Failed to fetch models" }), &[]),
-        };
-        if !resp.status().is_success() {
-            let st = resp.status().as_u16();
-            return json_response(
-                st,
-                &json!({ "error": format!("Failed to fetch models: {st}") }),
-                &[],
-            );
-        }
-        let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-        return respond_models(&provider, &conn.id, parse_openai_style_models(&data), None);
-    }
-
-    // 2. Anthropic-compatible custom node
-    if registry::is_anthropic_compatible(&provider) {
-        let Some(base_raw) = creds
-            .psd_str("baseUrl")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return json_response(
-                400,
-                &json!({ "error": "No base URL configured for Anthropic compatible provider" }),
-                &[],
-            );
-        };
-        let base = base_raw
-            .trim_end_matches('/')
-            .strip_suffix("/messages")
-            .unwrap_or(base_raw.trim_end_matches('/'));
-        let url = format!("{base}/models");
-        let mut hdrs = IndexMap::new();
-        hdrs.insert("Content-Type".into(), "application/json".into());
-        hdrs.insert("anthropic-version".into(), "2023-06-01".into());
-        if let Some(key) = creds.api_key_str().or_else(|| creds.access_token_str()) {
-            hdrs.insert("x-api-key".into(), key.to_string());
-            hdrs.insert("Authorization".into(), format!("Bearer {key}"));
-        }
-        let target = apply_relay_url(&url, &mut hdrs, &creds);
-        let Ok(client) = state.http.client_for(&target, Some(&creds)) else {
-            return json_response(500, &json!({ "error": "Failed to fetch models" }), &[]);
-        };
-        let resp = match tokio::time::timeout(
-            Duration::from_secs(12),
-            client
-                .get(&target)
-                .headers(build_reqwest_headers(&hdrs))
-                .send(),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            _ => return json_response(500, &json!({ "error": "Failed to fetch models" }), &[]),
-        };
-        if !resp.status().is_success() {
-            let st = resp.status().as_u16();
-            return json_response(
-                st,
-                &json!({ "error": format!("Failed to fetch models: {st}") }),
-                &[],
-            );
-        }
-        let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-        return respond_models(&provider, &conn.id, parse_openai_style_models(&data), None);
-    }
-
     // 3. Custom live catalog resolvers
     match provider.as_str() {
         "codex" => {
@@ -2823,7 +2769,7 @@ pub async fn provider_models_live(
             );
         }
         "github" => {
-            if let Some(models) = resolve_copilot_models(&state, &conn.id, &mut creds, true).await {
+            if let Some(models) = resolve_copilot_models(state, &conn.id, &mut creds, true).await {
                 return respond_models(&provider, &conn.id, models, None);
             }
             return respond_models(
@@ -2942,7 +2888,7 @@ pub async fn provider_models_live(
             );
         }
         "kiro" => {
-            if let Some(models) = resolve_kiro_models(&state, &conn.id, &mut creds, false).await {
+            if let Some(models) = resolve_kiro_models(state, &conn.id, &mut creds, false).await {
                 if !models.is_empty() {
                     return respond_models(&provider, &conn.id, models, None);
                 }
@@ -2955,22 +2901,10 @@ pub async fn provider_models_live(
             );
         }
         "qoder" | "qoder-cn" => {
+            // The `{provider}/{id}` prefix is applied by `respond_models`.
             if let Some(models) = resolve_qoder_models(&state.http, &provider, &creds, true).await {
-                let prefixed: Vec<Value> = models
-                    .into_iter()
-                    .map(|mut m| {
-                        if let Some(obj) = m.as_object_mut() {
-                            if let Some(raw_id) =
-                                obj.get("id").and_then(Value::as_str).map(str::to_string)
-                            {
-                                obj.insert("id".into(), json!(format!("{provider}/{raw_id}")));
-                            }
-                        }
-                        m
-                    })
-                    .collect();
-                if !prefixed.is_empty() {
-                    return respond_models(&provider, &conn.id, prefixed, None);
+                if !models.is_empty() {
+                    return respond_models(&provider, &conn.id, models, None);
                 }
             }
             return respond_models(
@@ -2981,7 +2915,7 @@ pub async fn provider_models_live(
             );
         }
         "grok-cli" => {
-            let (models, warning) = resolve_grok_cli_models(&state, &conn.id, &mut creds).await;
+            let (models, warning) = resolve_grok_cli_models(state, &conn.id, &mut creds).await;
             if !models.is_empty() {
                 return respond_models(&provider, &conn.id, models, None);
             }
@@ -3029,7 +2963,7 @@ pub async fn provider_models_live(
     }
 
     // 4. Direct configured providers (`PROVIDER_MODELS_CONFIG`)
-    let Some(base_url) = direct_provider_models_url(&provider) else {
+    let Some(base_url) = direct_provider_models_url(&provider, &creds) else {
         // Fallback to static registry models when provider has no live endpoint
         let static_list = static_provider_models(&provider);
         if !static_list.is_empty() {
@@ -3047,14 +2981,18 @@ pub async fn provider_models_live(
         .or_else(|| creds.copilot_token.as_ref().map(Secret::expose))
         .or_else(|| creds.access_token_str())
         .or_else(|| creds.api_key_str());
-    let Some(token) = token else {
-        return json_response(401, &json!({ "error": "No valid token found" }), &[]);
+    // `modelsFetcher` catalogs are public: no credential needed to list them.
+    let public = PUBLIC_MODELS_PROVIDERS.contains(&provider.as_str());
+    let token = match token {
+        Some(t) => t,
+        None if public => "",
+        None => return json_response(401, &json!({ "error": "No valid token found" }), &[]),
     };
 
-    let url = if provider == "gemini" {
+    let url = if provider == "gemini" && !token.is_empty() {
         format!("{base_url}?key={token}")
     } else {
-        base_url.to_string()
+        base_url.clone()
     };
 
     let mut hdrs = IndexMap::new();
@@ -3079,14 +3017,41 @@ pub async fn provider_models_live(
             hdrs.insert("X-Client-Version".into(), ANTIGRAVITY_IDE_VERSION.into());
             hdrs.insert("Authorization".into(), format!("Bearer {token}"));
         }
+        // Kimi's coding endpoint takes the raw key; the platform key uses OAuth headers.
+        "kimi" if !crate::executor::providers::is_kimi_platform_api_key(&creds) => {
+            hdrs.insert("x-api-key".into(), token.to_string());
+        }
         "gemini" => {}
+        "minimax-code" | "minimax-code-global" | "opencode-go" | "opencode-zen" | "kilocode" => {}
         _ => {
             hdrs.insert("Authorization".into(), format!("Bearer {token}"));
         }
     }
 
-    let target = apply_relay_url(&url, &mut hdrs, &creds);
-    let Ok(client) = state.http.client_for(&target, Some(&creds)) else {
+    finish_direct_models(state, &provider, &conn.id, &url, &creds, &hdrs).await
+}
+
+/// Credential-free catalogs (`modelsFetcher` entries have `public: true`).
+const PUBLIC_MODELS_PROVIDERS: &[&str] = &[
+    "minimax-code",
+    "minimax-code-global",
+    "opencode-go",
+    "opencode-zen",
+    "kilocode",
+];
+
+/// Fetch a direct models endpoint and shape the list per provider.
+async fn finish_direct_models(
+    state: &AppState,
+    provider: &str,
+    conn_id: &str,
+    url: &str,
+    creds: &Credentials,
+    hdrs: &IndexMap<String, String>,
+) -> Response {
+    let mut hdrs = hdrs.clone();
+    let target = apply_relay_url(url, &mut hdrs, creds);
+    let Ok(client) = state.http.client_for(&target, Some(creds)) else {
         return json_response(500, &json!({ "error": "Failed to fetch models" }), &[]);
     };
     let req = if provider == "antigravity" {
@@ -3111,7 +3076,7 @@ pub async fn provider_models_live(
         );
     }
     let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-    let models = match provider.as_str() {
+    let models = match provider {
         "claude" => data
             .get("data")
             .and_then(Value::as_array)
@@ -3174,10 +3139,247 @@ pub async fn provider_models_live(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default(),
+        // `minimax-code` keeps only agent-grade rows (`FILTERS["minimax-code"]`).
+        "minimax-code" | "minimax-code-global" => {
+            filter_suggested_models("minimax-code", &parse_openai_style_models(&data))
+                .unwrap_or_default()
+        }
         _ => parse_openai_style_models(&data),
     };
 
-    respond_models(&provider, &conn.id, models, None)
+    respond_models(provider, conn_id, models, None)
+}
+
+/// `discoverConnectionModels(conn)`: `(models, warning)`, or `None` on error.
+pub(crate) async fn discover_live_models(
+    state: &AppState,
+    conn: &Connection,
+    creds: Credentials,
+) -> Option<(Vec<Value>, Option<String>)> {
+    let resp = live_models_for_connection(state, conn, creds).await;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
+        .await
+        .ok()?;
+    let body: Value = serde_json::from_slice(&bytes).ok()?;
+    let models = body
+        .get("models")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let warning = body
+        .get("warning")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some((models, warning))
+}
+
+/// `GET/POST /api/providers/{id}/models` served from the saved per-provider catalog
+/// (reference `getProviderCatalog`): 6h cache, refreshed on demand when `force`.
+pub(crate) async fn catalog_models_response(
+    state: &AppState,
+    provider: &str,
+    conn_id: &str,
+    force: bool,
+) -> Response {
+    let Some(entry) = crate::catalog_providers::get_provider_catalog(state, provider, force).await
+    else {
+        return respond_models(provider, conn_id, Vec::new(), None);
+    };
+    // `routable` ids the provider accepts but did not list are still selectable.
+    let had_models = !entry.models.is_empty();
+    let mut models = entry.models;
+    if let Some(routable) = &entry.routable {
+        let visible: std::collections::HashSet<String> = models
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        for id in routable {
+            if !visible.contains(id) {
+                models.push(json!({ "id": id }));
+            }
+        }
+    }
+    let warning =
+        (!had_models).then(|| "Could not sync models. Showing the last saved list.".to_string());
+    respond_models(provider, conn_id, models, warning)
+}
+
+/// `{provider, connectionId, models, warning?}` with capabilities filled in.
+/// `nous`/`qoder`/`qoder-cn` list ids the router routes with a provider prefix.
+fn respond_models(
+    provider: &str,
+    conn_id: &str,
+    models: Vec<Value>,
+    warning: Option<String>,
+) -> Response {
+    let prefix = matches!(provider, "nous" | "qoder" | "qoder-cn");
+    let enriched = with_model_capabilities(provider, models)
+        .into_iter()
+        .map(|mut model| {
+            if prefix {
+                let id = model.get("id").and_then(Value::as_str).map(str::to_string);
+                if let (Some(obj), Some(id)) = (model.as_object_mut(), id) {
+                    obj.insert("id".into(), json!(format!("{provider}/{id}")));
+                }
+            }
+            model
+        })
+        .collect();
+    let mut body = Map::new();
+    body.insert("provider".into(), json!(provider));
+    body.insert("connectionId".into(), json!(conn_id));
+    body.insert("models".into(), Value::Array(enriched));
+    if let Some(w) = warning.filter(|s| !s.is_empty()) {
+        body.insert("warning".into(), json!(w));
+    }
+    json_response(200, &Value::Object(body), &[])
+}
+
+/// `GET /api/providers/{id}/models` — live upstream model listing with all 15+ custom
+/// resolvers and reference capability schema (`src/app/api/providers/[id]/models/route.js`).
+pub async fn provider_models_live(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    list_models(state, id, false).await
+}
+
+/// `POST /api/providers/{id}/models` — `forceRefresh` variant (bypasses the 6h cache).
+pub async fn provider_models_refresh(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    list_models(state, id, true).await
+}
+
+async fn list_models(state: AppState, id: String, force: bool) -> Response {
+    let conn = match state.db.get_provider_connection_by_id(&id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return json_response(404, &json!({ "error": "Connection not found" }), &[]),
+        Err(e) => return json_response(500, &json!({ "error": e.to_string() }), &[]),
+    };
+    // Inactive accounts have no catalog, and only live-catalog providers can re-sync on demand.
+    if !conn.is_active || (force && !crate::catalog_providers::supports_live_catalog(&conn)) {
+        return json_response(
+            400,
+            &json!({ "error": "No active catalog for this account" }),
+            &[],
+        );
+    }
+    let mut creds = Credentials::from_connection(&conn);
+    hydrate_creds_proxy(&state.db, &mut creds, false).await;
+    let provider = conn.provider.clone();
+
+    // 1. OpenAI-compatible custom node
+    if registry::is_openai_compatible(&provider) {
+        let Some(base) = creds
+            .psd_str("baseUrl")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return json_response(
+                400,
+                &json!({ "error": "No base URL configured for OpenAI compatible provider" }),
+                &[],
+            );
+        };
+        let url = format!("{}/models", base.trim_end_matches('/'));
+        let mut hdrs = IndexMap::new();
+        hdrs.insert("Content-Type".into(), "application/json".into());
+        if let Some(key) = creds.api_key_str().or_else(|| creds.access_token_str()) {
+            hdrs.insert("Authorization".into(), format!("Bearer {key}"));
+        }
+        let target = apply_relay_url(&url, &mut hdrs, &creds);
+        let Ok(client) = state.http.client_for(&target, Some(&creds)) else {
+            return json_response(500, &json!({ "error": "Failed to fetch models" }), &[]);
+        };
+        let resp = match tokio::time::timeout(
+            Duration::from_secs(12),
+            client
+                .get(&target)
+                .headers(build_reqwest_headers(&hdrs))
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            _ => return json_response(500, &json!({ "error": "Failed to fetch models" }), &[]),
+        };
+        if !resp.status().is_success() {
+            let st = resp.status().as_u16();
+            return json_response(
+                st,
+                &json!({ "error": format!("Failed to fetch models: {st}") }),
+                &[],
+            );
+        }
+        let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        return respond_models(&provider, &conn.id, parse_openai_style_models(&data), None);
+    }
+
+    // 2. Anthropic-compatible custom node
+    if registry::is_anthropic_compatible(&provider) {
+        let Some(base_raw) = creds
+            .psd_str("baseUrl")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return json_response(
+                400,
+                &json!({ "error": "No base URL configured for Anthropic compatible provider" }),
+                &[],
+            );
+        };
+        let base = base_raw
+            .trim_end_matches('/')
+            .strip_suffix("/messages")
+            .unwrap_or(base_raw.trim_end_matches('/'));
+        let url = format!("{base}/models");
+        let mut hdrs = IndexMap::new();
+        hdrs.insert("Content-Type".into(), "application/json".into());
+        hdrs.insert("anthropic-version".into(), "2023-06-01".into());
+        if let Some(key) = creds.api_key_str().or_else(|| creds.access_token_str()) {
+            hdrs.insert("x-api-key".into(), key.to_string());
+            hdrs.insert("Authorization".into(), format!("Bearer {key}"));
+        }
+        let target = apply_relay_url(&url, &mut hdrs, &creds);
+        let Ok(client) = state.http.client_for(&target, Some(&creds)) else {
+            return json_response(500, &json!({ "error": "Failed to fetch models" }), &[]);
+        };
+        let resp = match tokio::time::timeout(
+            Duration::from_secs(12),
+            client
+                .get(&target)
+                .headers(build_reqwest_headers(&hdrs))
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            _ => return json_response(500, &json!({ "error": "Failed to fetch models" }), &[]),
+        };
+        if !resp.status().is_success() {
+            let st = resp.status().as_u16();
+            return json_response(
+                st,
+                &json!({ "error": format!("Failed to fetch models: {st}") }),
+                &[],
+            );
+        }
+        let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        return respond_models(&provider, &conn.id, parse_openai_style_models(&data), None);
+    }
+
+    // 3. Per-provider live catalog, served from the 6h cache
+    //    (reference `modelCatalog/sync.js` `getProviderCatalog`).
+    if crate::catalog_providers::supports_live_catalog(&conn) {
+        return catalog_models_response(&state, &provider, &conn.id, force).await;
+    }
+
+    live_models_for_connection(&state, &conn, creds).await
 }
 
 /// `POST /api/providers/{id}/test-models` — sequential warmup + parallel multi-model ping,

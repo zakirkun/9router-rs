@@ -11,6 +11,7 @@ use axum::response::Response;
 use indexmap::{IndexMap, IndexSet};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 
 const LLM_KIND: &str = "llm";
 
@@ -94,6 +95,40 @@ pub async fn build_models_list(state: &AppState, kind_filter: &[&str]) -> Vec<Va
     let custom_models = state.db.get_custom_models().await.unwrap_or_default();
     let model_aliases = state.db.get_model_aliases().await.unwrap_or_default();
     let disabled_by_alias = state.db.get_disabled_models().await.unwrap_or_default();
+
+    // Saved per-provider live catalogs (`readProviderCatalogs(activeCatalogProviders(...))`).
+    // `routable` ids the provider accepts but did not list are appended so they stay selectable.
+    let catalog_providers: std::collections::HashSet<String> = connections
+        .iter()
+        .filter(|c| crate::catalog_providers::supports_live_catalog(c))
+        .map(|c| c.provider.clone())
+        .collect();
+    let mut saved_models: HashMap<String, Vec<Value>> =
+        match state.db.read_provider_catalogs(&catalog_providers).await {
+            Ok(mut catalogs) => {
+                for entry in catalogs.values_mut() {
+                    if let Some(routable) = entry.routable.take() {
+                        let visible: std::collections::HashSet<String> = entry
+                            .models
+                            .iter()
+                            .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                            .collect();
+                        for id in routable {
+                            if !visible.contains(&id) {
+                                entry.models.push(json!({ "id": id }));
+                            }
+                        }
+                    }
+                }
+                crate::catalog_providers::catalog_models_by_provider(&catalogs)
+                    .into_iter()
+                    .filter_map(|(provider, value)| {
+                        value.as_array().cloned().map(|models| (provider, models))
+                    })
+                    .collect()
+            }
+            Err(_) => HashMap::new(),
+        };
 
     let is_disabled = |alias: &str, model_id: &str| -> bool {
         disabled_by_alias
@@ -231,11 +266,47 @@ pub async fn build_models_list(state: &AppState, kind_filter: &[&str]) -> Vec<Va
                 })
                 .unwrap_or_default();
 
-            let raw_ids: Vec<String> = if !enabled_models.is_empty() {
-                enabled_models
+            let mut raw_ids: Vec<String> = if !enabled_models.is_empty() {
+                enabled_models.clone()
             } else {
                 provider_models.iter().map(|m| m.id.clone()).collect()
             };
+
+            // Saved live catalog wins over the static seed unless the user pinned
+            // `enabledModels` (reference: `saved?.length ? { models: saved } : ...`).
+            let live_models: Vec<Value> = if enabled_models.is_empty() {
+                saved_models.remove(provider_id).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut live_kind_by_id: IndexMap<String, String> = IndexMap::new();
+            let mut live_by_id: IndexMap<String, Value> = IndexMap::new();
+            if !live_models.is_empty() {
+                raw_ids = live_models
+                    .iter()
+                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                for m in live_models {
+                    let Some(id) = m.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    // Live catalogs often omit `type`: keep a known non-LLM static
+                    // classification instead of treating every live id as chat.
+                    let kind = static_kind_by_id
+                        .get(id)
+                        .copied()
+                        .filter(|k| *k != LLM_KIND)
+                        .unwrap_or_else(|| {
+                            map_model_type_to_kind(
+                                m.get("kind")
+                                    .or_else(|| m.get("type"))
+                                    .and_then(Value::as_str),
+                            )
+                        });
+                    live_kind_by_id.insert(id.to_string(), kind.to_string());
+                    live_by_id.insert(id.to_string(), m.clone());
+                }
+            }
 
             let aliases_slice = [
                 output_alias.as_str(),
@@ -299,6 +370,7 @@ pub async fn build_models_list(state: &AppState, kind_filter: &[&str]) -> Vec<Va
                 let kind = custom_kind_by_id
                     .get(&model_id)
                     .map(String::as_str)
+                    .or_else(|| live_kind_by_id.get(model_id.as_str()).map(String::as_str))
                     .or_else(|| static_kind_by_id.get(model_id.as_str()).copied())
                     .unwrap_or_else(|| infer_kind_from_unknown_model_id(&model_id));
                 let allow_as_llm = kind == "imageToText" && kind_filter.contains(&LLM_KIND);
@@ -316,8 +388,23 @@ pub async fn build_models_list(state: &AppState, kind_filter: &[&str]) -> Vec<Va
                 obj.insert("object".into(), json!("model"));
                 obj.insert("owned_by".into(), json!(output_alias));
                 if kind == LLM_KIND || allow_as_llm {
-                    let caps =
+                    let mut caps =
                         registry::capabilities::get_capabilities_for_model(provider_id, &model_id);
+                    // A live row may report its own limits: they win over the pattern table.
+                    if let Some(live) = live_by_id.get(&model_id) {
+                        if let Some(v) = live.get("contextLength").and_then(Value::as_i64) {
+                            caps.context_length = Some(v);
+                        }
+                        if let Some(v) = live.get("maxOutputTokens").and_then(Value::as_i64) {
+                            caps.max_output_tokens = Some(v);
+                        }
+                        if let Some(v) = live.get("isVL").and_then(Value::as_bool) {
+                            caps.vision = v;
+                        }
+                        if let Some(v) = live.get("isReasoning").and_then(Value::as_bool) {
+                            caps.reasoning = v;
+                        }
+                    }
                     obj.insert("capabilities".into(), caps_to_json(&caps));
                     if let Some(ctx) = caps.context_length {
                         obj.insert("context_length".into(), json!(ctx));

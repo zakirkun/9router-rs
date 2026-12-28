@@ -503,7 +503,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/providers/{id}/models",
-            get(api::providers_ext::provider_models_live),
+            get(api::providers_ext::provider_models_live)
+                .post(api::providers_ext::provider_models_refresh),
         )
         .route(
             "/api/providers/{id}/test-models",

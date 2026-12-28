@@ -51,8 +51,11 @@ pub fn to_provider_connection_response(conn: &Connection) -> Value {
     val
 }
 
-/// `GET /api/providers`.
-pub async fn list_providers(State(state): State<AppState>) -> Response {
+/// `GET /api/providers` — `?include=models` also returns the saved live catalogs.
+pub async fn list_providers(
+    State(state): State<AppState>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> Response {
     let connections = match state
         .db
         .get_provider_connections(ConnectionFilter::default())
@@ -100,6 +103,32 @@ pub async fn list_providers(State(state): State<AppState>) -> Response {
             v
         })
         .collect();
+
+    // `?include=models` also returns the saved live catalog per active provider
+    // (reference: `readProviderCatalogs(activeCatalogProviders(connections))`).
+    let include_models = raw_query
+        .as_deref()
+        .unwrap_or_default()
+        .split('&')
+        .any(|part| matches!(part.split_once('='), Some(("include", "models"))));
+    if include_models {
+        let providers: std::collections::HashSet<String> = connections
+            .iter()
+            .filter(|c| crate::catalog_providers::supports_live_catalog(c))
+            .map(|c| c.provider.clone())
+            .collect();
+        let live = state
+            .db
+            .read_provider_catalogs(&providers)
+            .await
+            .unwrap_or_default();
+        let live_models = crate::catalog_providers::catalog_models_by_provider(&live);
+        return json_response(
+            200,
+            &json!({ "connections": safe, "liveModels": live_models }),
+            &[],
+        );
+    }
 
     json_response(200, &json!({ "connections": safe }), &[])
 }

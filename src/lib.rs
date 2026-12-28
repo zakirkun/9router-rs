@@ -8,6 +8,7 @@
 
 pub mod auth;
 pub mod catalog;
+pub mod catalog_providers;
 pub mod cli;
 pub mod config;
 pub mod db;

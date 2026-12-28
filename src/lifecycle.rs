@@ -1738,6 +1738,9 @@ pub async fn start_background_lifecycle(state: AppState) {
     // 2. Schedule daily models.dev catalog sync (60s startup delay -> 24h interval / 30m retry)
     crate::catalog::start_model_catalog_sync(state.clone());
 
+    // 2b. Per-provider live catalog sync (6h cache, reference `startProviderModelSync`)
+    crate::catalog_providers::start_provider_catalog_sync(state.clone());
+
     // 3. Deferred heavy startup (3s delay matching STARTUP_DEFER_MS = 3000)
     let stop = Arc::clone(&LIFECYCLE_STOP_NOTIFY);
     let handle = tokio::spawn(async move {
@@ -1765,7 +1768,6 @@ pub async fn start_background_lifecycle(state: AppState) {
 
         // 3c. Auto-start MITM proxy & restore saved DNS entries if enabled
         crate::server::api::cli_tools::mitm::auto_start_mitm_if_enabled(&state).await;
-
         // 3d. Start quota auto-ping scheduler if any account or schedule opted in
         if has_quota_auto_ping_enabled(&settings) {
             start_quota_auto_ping(state.clone());

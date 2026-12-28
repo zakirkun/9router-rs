@@ -365,25 +365,56 @@ impl Db {
         patch: Map<String, Value>,
     ) -> Result<Option<Connection>, DbError> {
         let id = id.to_string();
-        self.call(move |c| {
-            let tx = c.transaction()?;
-            let Some(existing) = get_by_id(&tx, &id)? else {
-                return Ok(None);
-            };
-            let normalized = reset_health_state_on_activation(&existing, &patch);
-            let mut merged = apply_patch(&existing, &normalized);
-            if merged.id.is_empty() {
-                merged.id = existing.id.clone();
-            }
-            merged.updated_at = now_iso();
-            upsert(&tx, &merged)?;
-            if patch.contains_key("priority") {
-                reorder_in_tx(&tx, &existing.provider)?;
-            }
-            tx.commit()?;
-            Ok(Some(merged))
-        })
-        .await
+        let cleanup_id = id.clone();
+        let (out, changed_provider) = self
+            .call(move |c| {
+                let tx = c.transaction()?;
+                let Some(existing) = get_by_id(&tx, &id)? else {
+                    return Ok((None, None));
+                };
+                let normalized = reset_health_state_on_activation(&existing, &patch);
+                let mut merged = apply_patch(&existing, &normalized);
+                if merged.id.is_empty() {
+                    merged.id = existing.id.clone();
+                }
+                merged.updated_at = now_iso();
+                upsert(&tx, &merged)?;
+                if patch.contains_key("priority") {
+                    reorder_in_tx(&tx, &existing.provider)?;
+                }
+                tx.commit()?;
+                // `catalogSourceChanged` drops the stale catalog; a reactivated account resyncs.
+                let source_changed =
+                    crate::catalog_providers::catalog_source_changed(&existing, &merged);
+                let provider = source_changed.then(|| existing.provider.clone());
+                Ok((Some(merged), provider))
+            })
+            .await?;
+        if let Some(provider) = changed_provider {
+            self.clear_unused_catalog(provider.as_str(), cleanup_id.as_str())
+                .await?;
+        }
+        Ok(out)
+    }
+
+    /// `clearUnusedCatalog(db, provider, excludeId)` — drop the catalog once no account is left.
+    async fn clear_unused_catalog(&self, provider: &str, exclude_id: &str) -> Result<(), DbError> {
+        let p = provider.to_string();
+        let exclude_id = exclude_id.to_string();
+        let removed = self
+            .call(move |c| {
+                let n = c.execute(
+                    "DELETE FROM kv WHERE scope = ?1 AND key = ?2 AND NOT EXISTS
+                     (SELECT 1 FROM providerConnections WHERE provider = ?2 AND id != ?3)",
+                    rusqlite::params![crate::catalog_providers::CATALOG_SCOPE, p, exclude_id],
+                )?;
+                Ok(n)
+            })
+            .await?;
+        if removed > 0 {
+            crate::catalog_providers::forget_provider(provider);
+        }
+        Ok(())
     }
 
     /// `createProviderConnection(data)` including the reference dedupe rules.
@@ -526,24 +557,32 @@ impl Db {
     /// `deleteProviderConnection(id)`.
     pub async fn delete_provider_connection(&self, id: &str) -> Result<bool, DbError> {
         let id = id.to_string();
-        self.call(move |c| {
-            let tx = c.transaction()?;
-            let provider: Option<String> = tx
-                .query_row(
-                    "SELECT provider FROM providerConnections WHERE id = ?1",
-                    [&id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(provider) = provider else {
-                return Ok(false);
-            };
-            tx.execute("DELETE FROM providerConnections WHERE id = ?1", [&id])?;
-            reorder_in_tx(&tx, &provider)?;
-            tx.commit()?;
-            Ok(true)
-        })
-        .await
+        let cleanup_id = id.clone();
+        let (deleted, provider) = self
+            .call(move |c| {
+                let tx = c.transaction()?;
+                let provider: Option<String> = tx
+                    .query_row(
+                        "SELECT provider FROM providerConnections WHERE id = ?1",
+                        [&id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(provider) = provider else {
+                    return Ok((false, None));
+                };
+                tx.execute("DELETE FROM providerConnections WHERE id = ?1", [&id])?;
+                reorder_in_tx(&tx, &provider)?;
+                tx.commit()?;
+                Ok((true, Some(provider)))
+            })
+            .await?;
+        // `clearUnusedCatalog(db, provider, id)`: the last account going away drops the cache.
+        if let Some(provider) = provider.filter(|_| deleted) {
+            self.clear_unused_catalog(provider.as_str(), cleanup_id.as_str())
+                .await?;
+        }
+        Ok(deleted)
     }
 
     /// `deleteProviderConnectionsByProvider(provider)` — delete all connections for one provider.
