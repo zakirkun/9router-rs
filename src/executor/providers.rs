@@ -2224,9 +2224,46 @@ pub enum CodexBootstrapFrameKind {
     Comment,
     Heartbeat,
     Handshake,
-    Overload { matched: String, message: String },
+    Overload {
+        matched: String,
+        message: String,
+    },
     Terminal,
     Output,
+    /// Upstream refused the replayed `encrypted_content` (`invalid_encrypted_content`).
+    Rejected,
+}
+
+/// `INVALID_REASONING` — the wire code Codex answers a rejected replay with.
+pub const CODEX_INVALID_REASONING: &str = "invalid_encrypted_content";
+const CODEX_MAX_DIAGNOSTIC_CHARS: usize = 2000;
+
+static CODEX_REJECTED_REASONING_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)encrypted[_ ]content.{0,200}(?:could not be (?:verified|decrypted)|was not issued to this caller)",
+    )
+    .ok()
+});
+
+/// `rejectedReasoning(error)` — upstream refused the replayed reasoning envelope.
+fn codex_rejected_reasoning(error: Option<&Value>) -> bool {
+    let Some(error) = error else {
+        return false;
+    };
+    if error.get("code").and_then(Value::as_str) == Some(CODEX_INVALID_REASONING) {
+        return true;
+    }
+    let message = match error {
+        Value::String(s) => s.as_str(),
+        _ => match error.get("message").and_then(Value::as_str) {
+            Some(s) => s,
+            None => return false,
+        },
+    };
+    let head: String = message.chars().take(CODEX_MAX_DIAGNOSTIC_CHARS).collect();
+    CODEX_REJECTED_REASONING_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(&head))
 }
 
 fn codex_find_nested_message(value: &Value, depth: usize) -> Option<String> {
@@ -2391,6 +2428,9 @@ pub fn classify_codex_bootstrap_frame(frame: &str) -> CodexBootstrapFrameKind {
         })
     };
     if error_body.is_some() || event_type == "error" || event_type == "response.failed" {
+        if codex_rejected_reasoning(error_body) {
+            return CodexBootstrapFrameKind::Rejected;
+        }
         if let Some(matched) = codex_overload_pattern(error_body) {
             let message = codex_extract_sse_error_message(frame, &matched);
             return CodexBootstrapFrameKind::Overload { matched, message };
@@ -2430,15 +2470,39 @@ pub fn codex_sse_error_response(status: u16, message: &str) -> reqwest::Response
         "error": {
             "message": message,
             "type": if status >= 500 { "server_error" } else { "invalid_request_error" },
-            "code": if status == 503 { "service_unavailable" } else { "upstream_error" },
+            "code": if message == CODEX_INVALID_REASONING { CODEX_INVALID_REASONING }
+                else if status == 503 { "service_unavailable" } else { "upstream_error" },
         }
     });
     build_synthetic_json_response(status, &body)
 }
 
+/// `rejectedHttpReasoning(response)` — a 400 whose JSON body refuses the replayed reasoning.
+pub fn codex_rejects_reasoning_body(body: &Value) -> bool {
+    codex_rejected_reasoning(Some(body.get("error").unwrap_or(body)))
+}
+
+/// `rejectReasoningInput(input, scope)` — drop the reasoning envelopes upstream refused so the
+/// retry carries no rejected `encrypted_content`. Returns `true` when something was removed.
+pub fn strip_rejected_reasoning_input(input: &mut Value) -> bool {
+    let Some(items) = input.as_array_mut() else {
+        return false;
+    };
+    let before = items.len();
+    items.retain(|item| {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+            return true;
+        }
+        !item.get("encrypted_content").is_some_and(Value::is_string)
+    });
+    items.len() != before
+}
+
 /// Outcome of peeking a Codex 200-OK SSE stream (`_peekSseTransientError` in `codex.js` L421-531).
 pub enum CodexSsePeekResult {
     PassThrough(reqwest::Response),
+    /// Upstream refused the replayed `encrypted_content` (`invalid_encrypted_content`).
+    Rejected,
     Overload {
         matched: String,
         message: String,
@@ -2471,19 +2535,24 @@ pub async fn peek_codex_sse_transient_error(response: reqwest::Response) -> Code
     let mut message: Option<String> = None;
     let mut account_fallback = false;
     let mut startup_overload = false;
+    let mut rejected = false;
 
     while text.len() < CODEX_SSE_PEEK_BYTES {
         let Some(item) = upstream.next().await else {
             if is_sse && !pending.trim().is_empty() {
-                if let CodexBootstrapFrameKind::Overload {
-                    matched: m,
-                    message: msg,
-                } = classify_codex_bootstrap_frame(&pending)
-                {
-                    account_fallback = CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.iter().any(|&p| p == m);
-                    startup_overload = true;
-                    matched = Some(m);
-                    message = Some(msg);
+                match classify_codex_bootstrap_frame(&pending) {
+                    CodexBootstrapFrameKind::Rejected => rejected = true,
+                    CodexBootstrapFrameKind::Overload {
+                        matched: m,
+                        message: msg,
+                    } => {
+                        account_fallback =
+                            CODEX_SSE_ACCOUNT_FALLBACK_PATTERNS.iter().any(|&p| p == m);
+                        startup_overload = true;
+                        matched = Some(m);
+                        message = Some(msg);
+                    }
+                    _ => {}
                 }
             }
             break;
@@ -2502,6 +2571,11 @@ pub async fn peek_codex_sse_transient_error(response: reqwest::Response) -> Code
                     continue;
                 }
                 match classify_codex_bootstrap_frame(&frame) {
+                    CodexBootstrapFrameKind::Rejected => {
+                        rejected = true;
+                        release = true;
+                        break;
+                    }
                     CodexBootstrapFrameKind::Overload {
                         matched: m,
                         message: msg,
@@ -2568,6 +2642,9 @@ pub async fn peek_codex_sse_transient_error(response: reqwest::Response) -> Code
         }
     }
 
+    if rejected {
+        return CodexSsePeekResult::Rejected;
+    }
     if let Some(m) = matched {
         let msg = message.unwrap_or_else(|| codex_extract_sse_error_message(&text, &m));
         return CodexSsePeekResult::Overload {
@@ -7361,6 +7438,35 @@ mod tests {
             }
             other => panic!("expected Overload, got {other:?}"),
         }
+
+        // Rejected reasoning replay: `invalid_encrypted_content` (code or diagnostic message).
+        assert_eq!(
+            classify_codex_bootstrap_frame(
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"bad\"}}"
+            ),
+            CodexBootstrapFrameKind::Rejected
+        );
+        assert_eq!(
+            classify_codex_bootstrap_frame(
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"The encrypted content could not be verified\"}}}"
+            ),
+            CodexBootstrapFrameKind::Rejected
+        );
+        assert!(codex_rejects_reasoning_body(&json!({
+            "error": { "message": "encrypted_content was not issued to this caller" }
+        })));
+        assert!(!codex_rejects_reasoning_body(
+            &json!({ "error": { "message": "model not found" } })
+        ));
+
+        // `rejectReasoningInput`: only reasoning items carrying `encrypted_content` are dropped.
+        let mut input = json!([
+            { "type": "reasoning", "encrypted_content": "gAAAA-1", "summary": [] },
+            { "type": "message", "role": "user", "content": "hi" }
+        ]);
+        assert!(strip_rejected_reasoning_input(&mut input));
+        assert_eq!(input.as_array().map(Vec::len), Some(1));
+        assert!(!strip_rejected_reasoning_input(&mut input));
     }
 
     #[test]

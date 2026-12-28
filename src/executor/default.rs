@@ -1372,7 +1372,7 @@ impl<'a> DefaultExecutor<'a> {
                     &credentials,
                 );
             }
-            let body_bytes = serde_json::to_vec(&transformed)?;
+            let mut body_bytes = serde_json::to_vec(&transformed)?;
 
             // Relay proxy pool support (vercel / cloudflare / deno / netlify)
             let dispatch_url = apply_relay_proxy_headers(&url, &mut headers, &credentials);
@@ -1381,6 +1381,7 @@ impl<'a> DefaultExecutor<'a> {
             let mut gaip_403_retries: usize = 0;
             let mut opencode_overload_attempts: usize = 0;
             let mut codex_sse_retries: usize = 0;
+            let mut codex_reasoning_recovered = false;
             let mut force_fresh_socket = false;
             let mut mimo_rebootstrapped = false;
             loop {
@@ -1621,6 +1622,49 @@ impl<'a> DefaultExecutor<'a> {
                             });
                         }
 
+                        // Codex rejected `encrypted_content` recovery (`codex.js` L423-440): drop the
+                        // refused reasoning envelopes and re-send once.
+                        if self.provider == "codex" && status == 400 {
+                            let mut resp_headers = response.headers().clone();
+                            resp_headers.remove(reqwest::header::CONTENT_LENGTH);
+                            resp_headers.remove(reqwest::header::CONTENT_ENCODING);
+                            let err_text = response.text().await.unwrap_or_default();
+                            let parsed = serde_json::from_str::<Value>(&err_text).ok();
+                            if parsed.as_ref().is_some_and(
+                                crate::executor::providers::codex_rejects_reasoning_body,
+                            ) {
+                                if recover_codex_rejected_reasoning(
+                                    &mut codex_reasoning_recovered,
+                                    &mut transformed,
+                                    model,
+                                    body_is_compact,
+                                ) {
+                                    body_bytes = serde_json::to_vec(&transformed)?;
+                                    tracing::warn!(
+                                        provider = "codex",
+                                        "retrying once without rejected encrypted reasoning"
+                                    );
+                                    continue;
+                                }
+                                return Ok(ExecuteResponse {
+                                    response: crate::executor::providers::codex_sse_error_response(
+                                        400,
+                                        crate::executor::providers::CODEX_INVALID_REASONING,
+                                    ),
+                                    url,
+                                    headers,
+                                    transformed_body: transformed,
+                                    response_format: None,
+                                    renamed_tool_names,
+                                });
+                            }
+                            response = crate::executor::providers::build_synthetic_response(
+                                400,
+                                &resp_headers,
+                                reqwest::Body::from(err_text),
+                            );
+                        }
+
                         // Codex 200-OK SSE bootstrap transient overload peeking (`codex.js` L367-416)
                         if self.provider == "codex"
                             && (200..300).contains(&status)
@@ -1631,6 +1675,33 @@ impl<'a> DefaultExecutor<'a> {
                             )
                             .await
                             {
+                                crate::executor::providers::CodexSsePeekResult::Rejected => {
+                                    if recover_codex_rejected_reasoning(
+                                        &mut codex_reasoning_recovered,
+                                        &mut transformed,
+                                        model,
+                                        body_is_compact,
+                                    ) {
+                                        body_bytes = serde_json::to_vec(&transformed)?;
+                                        tracing::warn!(
+                                            provider = "codex",
+                                            "retrying once without rejected encrypted reasoning"
+                                        );
+                                        continue;
+                                    }
+                                    return Ok(ExecuteResponse {
+                                        response:
+                                            crate::executor::providers::codex_sse_error_response(
+                                                400,
+                                                crate::executor::providers::CODEX_INVALID_REASONING,
+                                            ),
+                                        url,
+                                        headers,
+                                        transformed_body: transformed,
+                                        response_format: None,
+                                        renamed_tool_names,
+                                    });
+                                }
                                 crate::executor::providers::CodexSsePeekResult::PassThrough(
                                     rebuilt,
                                 ) => {
@@ -3055,6 +3126,36 @@ fn apply_relay_proxy_headers(
 
 fn has_header_ci(headers: &IndexMap<String, String>, needle: &str) -> bool {
     headers.keys().any(|k| k.eq_ignore_ascii_case(needle))
+}
+
+/// `invalid_encrypted_content` recovery (`codex.js` L423-440): drop the reasoning envelopes the
+/// upstream refused so the retried request carries no rejected `encrypted_content`.
+/// Returns `true` when the request should be re-sent.
+fn recover_codex_rejected_reasoning(
+    recovered: &mut bool,
+    transformed: &mut Value,
+    model: &str,
+    compact: bool,
+) -> bool {
+    if *recovered || compact {
+        return false;
+    }
+    let policy = crate::registry::replay::resolve_thinking_replay(
+        "codex",
+        crate::formats::Format::OpenAiResponses,
+        model,
+    );
+    if policy.recovery != "retry" {
+        return false;
+    }
+    let Some(input) = transformed.get_mut("input") else {
+        return false;
+    };
+    if !crate::executor::providers::strip_rejected_reasoning_input(input) {
+        return false;
+    }
+    *recovered = true;
+    true
 }
 
 fn get_header_ci(headers: &IndexMap<String, String>, needle: &str) -> Option<String> {
