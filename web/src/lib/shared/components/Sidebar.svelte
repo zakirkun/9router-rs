@@ -409,7 +409,7 @@
         <ol class="text-xs text-text-muted space-y-1 list-decimal list-inside mb-4">
           <li>Click <strong>Copy &amp; Shutdown</strong> below.</li>
           <li>Paste the command into your terminal and press Enter.</li>
-          <li>Run <code class="px-1 rounded bg-surface-2 text-green-700 dark:text-green-400">9router</code> again after install.</li>
+          <li>Run <code class="px-1 rounded bg-surface-2 text-green-700 dark:text-green-400">9router.rs</code> again after install.</li>
         </ol>
 
         {#if isDisconnected}

@@ -170,7 +170,7 @@ claude/gemini/responses/pipeline/mgmt = parallel porting agents).
 | `open-sse/services/codexThinkingStore.js` (invalid-encrypted recovery half) | `src/executor/{default,providers}.rs` |
 | `cli/src/cli/terminalUI.js` + `menus/*` | `src/cli_tui.rs` (`9router.rs tui`) |
 - [x] Reference re-synced to v0.6.5 (`e6214d7`); `assets/{registry,pricing}.json` and all 92 golden expectations regenerated from the JS
-- [x] Self-update: GitHub Releases check, SHA-256 verify, rename-aside swap, detached relaunch, startup + `POST /api/version/update`
+- [x] Self-update: GitHub Releases check for startup and dashboard, mandatory SHA-256, same-filesystem swap, relaunch after graceful shutdown for `POST /api/version/update`
 - [x] Per-provider live model catalogs (`kv` scope `providerModels`, 6h scheduler), thinking levels, CodeBuddy static catalog, reasoning redaction, capacity history stripping, Antigravity PKCE onboarding, Codex `persistent` effort, Codex tool-schema normalization, OpenCode free-tier fingerprint, Codex rejected-reasoning replay recovery
 - [x] Interactive terminal UI (`9router.rs tui`): providers/keys/combos/CLI tools/settings, CLI-token auth, numbered line menus (no TUI dependency)
 - [x] Gate green (`cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets` 435 lib + 27 suite tests)

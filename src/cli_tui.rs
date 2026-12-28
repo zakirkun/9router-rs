@@ -11,6 +11,7 @@
 
 use crate::auth::machine_id::{MachineIdentity, CLI_TOKEN_HEADER};
 use crate::config::{resolve_data_dir, DEFAULT_MACHINE_ID_SALT};
+use crate::secret::Secret;
 use serde_json::{json, Map, Value};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -51,7 +52,7 @@ struct Reply {
 
 impl Reply {
     fn ok(&self) -> bool {
-        self.status < 400 && self.body.get("error").is_none()
+        (200..300).contains(&self.status) && self.body.get("error").is_none()
     }
 
     fn error(&self) -> String {
@@ -73,23 +74,49 @@ impl Reply {
 struct Tui {
     http: reqwest::Client,
     base: String,
-    token: String,
+    token: Secret,
+}
+
+fn local_origin(base: &str) -> anyhow::Result<String> {
+    let url = url::Url::parse(base)?;
+    let local = match url.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    anyhow::ensure!(
+        local && matches!(url.scheme(), "http" | "https"),
+        "TUI requires a loopback server URL"
+    );
+    Ok(url.origin().ascii_serialization())
 }
 
 /// Start the terminal UI against a running server.
 pub async fn run_tui(args: TuiArgs) -> anyhow::Result<()> {
-    let base = crate::cli::resolve_video_base_url(args.url.as_deref(), &args.host, args.port);
+    let host = match args.host.as_str() {
+        "0.0.0.0" => "127.0.0.1",
+        "::" | "[::]" | "::1" => "[::1]",
+        other => other,
+    };
+    let base = local_origin(&crate::cli::resolve_video_base_url(
+        args.url.as_deref(),
+        host,
+        args.port,
+    ))?;
     let dir = resolve_data_dir(args.data_dir.as_deref());
     let machine = MachineIdentity::load_or_create(&dir, DEFAULT_MACHINE_ID_SALT)
         .map_err(|e| anyhow::anyhow!("failed to load machine identity: {e}"))?;
     let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| anyhow::anyhow!("failed to build HTTP client: {e}"))?;
     let tui = Tui {
         http,
         base,
-        token: machine.cli_token(),
+        token: machine.cli_token().into(),
     };
 
     match tui.get("/api/settings").await {
@@ -99,7 +126,8 @@ pub async fn run_tui(args: TuiArgs) -> anyhow::Result<()> {
                 tui.base
             )
         }
-        Ok(_) => {}
+        Ok(r) if r.ok() => {}
+        Ok(r) => anyhow::bail!("{}: {}", tui.base, r.error()),
         Err(e) => anyhow::bail!("{e}"),
     }
 
@@ -131,6 +159,7 @@ fn confirm(question: &str) -> bool {
         match answer.as_str() {
             "y" | "yes" => return true,
             "n" | "no" => return false,
+            "" => return false,
             _ => println!("Please answer 'y' or 'n'"),
         }
     }
@@ -235,7 +264,7 @@ impl Tui {
             .http
             .request(method, &url)
             .header(reqwest::header::ACCEPT, "application/json")
-            .header(CLI_TOKEN_HEADER, &self.token);
+            .header(CLI_TOKEN_HEADER, self.token.expose());
         if let Some(b) = body {
             req = req.json(b);
         }
@@ -1781,6 +1810,24 @@ fn urlencode(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_token_stays_on_loopback() {
+        for base in [
+            "http://localhost:20128",
+            "http://127.0.0.1",
+            "https://[::1]",
+        ] {
+            assert_eq!(local_origin(base).ok().as_deref(), Some(base));
+        }
+        for base in [
+            "http://localhost.example",
+            "https://127.0.0.1@example.org",
+            "http://192.0.2.1",
+        ] {
+            assert!(local_origin(base).is_err());
+        }
+    }
 
     #[test]
     fn parses_number_lists_and_filters_duplicates() {

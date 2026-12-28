@@ -39,55 +39,33 @@ pub async fn init() -> Response {
 }
 
 /// `GET /api/version` — returns current version and cached latest release check (offline-safe).
-pub async fn version(State(state): State<AppState>) -> Response {
-    type VersionCacheEntry = Option<(std::time::Instant, Option<String>)>;
-
+pub async fn version() -> Response {
+    use std::time::{Duration, Instant};
+    use tokio::sync::Mutex;
+    static VERSION_CACHE: Mutex<Option<(Instant, String)>> = Mutex::const_new(None);
     let current = env!("CARGO_PKG_VERSION");
-    static VERSION_CACHE: std::sync::LazyLock<std::sync::Mutex<VersionCacheEntry>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
-
-    let cached = VERSION_CACHE.lock().ok().and_then(|g| {
-        g.as_ref().and_then(|(at, latest)| {
-            (at.elapsed() < std::time::Duration::from_secs(3600)).then(|| latest.clone())
-        })
-    });
-    let latest = match cached {
-        Some(v) => v,
-        None => {
-            let fetched = if let Ok(client) = state
-                .http
-                .client_for("https://registry.npmjs.org/9router/latest", None)
-            {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    client
-                        .get("https://registry.npmjs.org/9router/latest")
-                        .send(),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .filter(|r| r.status().is_success())
-            } else {
-                None
-            };
-            let ver = if let Some(resp) = fetched {
-                resp.json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
-            } else {
-                None
-            };
-            if let Ok(mut g) = VERSION_CACHE.lock() {
-                *g = Some((std::time::Instant::now(), ver.clone()));
-            }
-            ver
+    let latest = tokio::time::timeout(Duration::from_secs(4), async {
+        if crate::update::checks_disabled() {
+            return None;
         }
-    };
+        let mut cache = VERSION_CACHE.lock().await;
+        if let Some((_, version)) = cache
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(3600))
+        {
+            return Some(version.clone());
+        }
+        let client = crate::update::build_client().ok()?;
+        let tag = crate::update::latest_tag(&client).await?;
+        let version = tag.trim_start_matches('v').to_string();
+        *cache = Some((Instant::now(), version.clone()));
+        Some(version)
+    })
+    .await
+    .unwrap_or_default();
     let has_update = latest
         .as_deref()
-        .is_some_and(|l| compare_semver(l, current) > 0);
+        .is_some_and(|l| crate::update::compare_semver(l, current) > 0);
     json_response(
         200,
         &json!({
@@ -97,28 +75,6 @@ pub async fn version(State(state): State<AppState>) -> Response {
         }),
         &[],
     )
-}
-
-fn compare_semver(a: &str, b: &str) -> i8 {
-    let parse = |s: &str| -> [u64; 3] {
-        let mut out = [0u64; 3];
-        for (i, part) in s.split('.').take(3).enumerate() {
-            let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
-            out[i] = digits.parse::<u64>().unwrap_or(0);
-        }
-        out
-    };
-    let pa = parse(a);
-    let pb = parse(b);
-    for i in 0..3 {
-        if pa[i] > pb[i] {
-            return 1;
-        }
-        if pa[i] < pb[i] {
-            return -1;
-        }
-    }
-    0
 }
 
 /// `GET /api/models/alias`.

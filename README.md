@@ -91,7 +91,7 @@ curl -fsSL https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/in
 With options (pin version, custom dir, macOS universal, or systemd/launchd service):
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.sh \
-  | sh -s -- --version v0.6.3 --dir /usr/local/bin --service
+  | sh -s -- --version v0.6.6 --dir /usr/local/bin --service
 ```
 
 **Windows (PowerShell 5.1 & 7+ — x64 & ARM64):**
@@ -101,7 +101,7 @@ irm https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.p
 
 With options (pin version, custom dir, or logon Scheduled Task):
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.ps1))) -Version v0.6.3 -RegisterTask
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/zakirkun/9router-rs/main/scripts/install.ps1))) -Version v0.6.6 -RegisterTask
 ```
 
 **Uninstall** (preserves `~/.9router` / `%APPDATA%\9router` unless `--purge-data` / `-PurgeData` is passed):
@@ -194,18 +194,27 @@ docker run -d --name ninerouter -p 127.0.0.1:20128:20128 -v ninerouter-data:/app
 ## CLI Flags
 
 ```text
-9router.rs [OPTIONS]
+9router.rs [OPTIONS] [COMMAND]
+
+Commands:
+  tui [-H HOST] [-p PORT]        Manage a running local server using its DATA_DIR
+  update [--force] [--json]      Verify and install the latest GitHub release
+  connect, show, xai             Run 9router.rs <command> --help for options
 
 Options:
-  -H, --host <HOST>              Listen address [env: HOST, HOSTNAME] [default: 0.0.0.0]
+  -H, --host <HOST>              Listen address [env: HOST] [default: 0.0.0.0]
   -p, --port <PORT>              Listen port [env: PORT] [default: 20128]
-  -d, --data-dir <DIR>           Persistent data directory [env: DATA_DIR]
+      --data-dir <DIR>           Persistent data directory [env: DATA_DIR]
+  -n, --no-browser               Skip opening the dashboard on startup
+      --skip-update              Skip the startup update check
       --static-dir <DIR>         Optional filesystem override for embedded UI [env: NINEROUTER_STATIC_DIR]
       --log-level <LEVEL>        Log filter [env: RUST_LOG, LOG_LEVEL] [default: info]
       --log-json                 Emit structured JSON logs
   -h, --help                     Print help
   -V, --version                  Print version
 ```
+
+Startup and dashboard checks only announce new versions. Set `NINEROUTER_DISABLE_UPDATE_CHECK=1` to disable both. For standalone installs, stop the server, run `9router.rs update`, then restart it. The updater needs `tar`, write access to the installation directory, and a matching entry in `SHA256SUMS.txt`. `--force` can install an older release. For Docker, pull the new image and recreate the container with the same data volume.
 
 See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#5-complete-environment-variable-reference) for the complete environment variable table.
 

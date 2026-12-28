@@ -4831,13 +4831,26 @@ pub async fn providers_web_login_delete(Query(q): Query<HashMap<String, String>>
 /// `POST /api/version/update` (reference: `src/app/api/version/update/route.js`).
 ///
 /// The reference spawns a detached `npm i -g` updater and exits; a single static binary
-/// replaces itself instead, then exits so the relaunched child binds the port.
-pub async fn version_update() -> Response {
-    let (updated, from, to) = match crate::update::run(false).await {
+/// replaces itself and relaunches after graceful shutdown releases the listener.
+pub async fn version_update(State(state): State<AppState>) -> Response {
+    let busy = || {
+        json_response(
+            409,
+            &json!({ "success": false, "message": "Update already in progress" }),
+            &[],
+        )
+    };
+    let Ok(mut restart) = state.restart_after_update.try_lock() else {
+        return busy();
+    };
+    if restart.is_some() {
+        return busy();
+    }
+    let (installed, from, to) = match crate::update::run(false).await {
         Ok(v) => v,
         Err(msg) => return json_response(500, &json!({ "success": false, "message": msg }), &[]),
     };
-    if !updated {
+    let Some(exe) = installed else {
         return json_response(
             200,
             &json!({
@@ -4846,24 +4859,9 @@ pub async fn version_update() -> Response {
             }),
             &[],
         );
-    }
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(e) => {
-            return json_response(
-                500,
-                &json!({ "success": false, "message": e.to_string() }),
-                &[],
-            )
-        }
     };
-    if let Err(e) = crate::update::relaunch(&exe) {
-        return json_response(500, &json!({ "success": false, "message": e }), &[]);
-    }
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        std::process::exit(0);
-    });
+    *restart = Some(exe);
+    state.shutdown_notify.notify_waiters();
     json_response(
         200,
         &json!({

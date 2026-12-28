@@ -217,6 +217,9 @@ sudo journalctl -u ninerouter -f
 | `RUST_LOG` / `LOG_LEVEL` | `info` | Structured `tracing` log level/filter (e.g. `info,ninerouter::routing=debug`). |
 | `ENABLE_REQUEST_LOGS` | `false` | Persist sanitized metadata rows to SQLite `requestDetails` (also toggleable live via `settings.enableObservability`). |
 | `NINEROUTER_PROXY_CLIENT_MAX_BODY_SIZE` | `128mb` | Max HTTP request payload size. |
+| `NINEROUTER_DISABLE_UPDATE_CHECK` | `false` | Set to `1`/`true` to disable release checks for startup logs and `GET /api/version`. Explicit `update` still works. |
+| `NINEROUTER_REPO` | `zakirkun/9router-rs` | GitHub `owner/repo` used by self-update checks and downloads. |
+| `NINEROUTER_TARGET` | *(host triple)* | Override the release target triple (for example, for standalone Linux/macOS binaries). Linux builds detect glibc vs musl. |
 | `FETCH_CONNECT_TIMEOUT_MS` | `60000` | Upstream TCP connect + response headers timeout. |
 | `STREAM_STALL_TIMEOUT_MS` | `360000` | Max idle gap between upstream SSE chunks before emitting terminal error frame. |
 | `FETCH_KEEPALIVE_TIMEOUT_MS` | `4000` | HTTP pool idle keep-alive timeout. |

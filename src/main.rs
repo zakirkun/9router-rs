@@ -79,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
     let data_dir = cfg.data_dir.clone();
     let state = AppState::new(cfg, db, http, machine);
     let shutdown_notify = std::sync::Arc::clone(&state.shutdown_notify);
+    let restart_after_update = std::sync::Arc::clone(&state.restart_after_update);
     let _bg_refresh =
         ninerouter::auth::background_refresh::spawn_background_token_refresh(state.clone());
     ninerouter::lifecycle::start_background_lifecycle(state.clone()).await;
@@ -126,6 +127,9 @@ async fn main() -> anyhow::Result<()> {
     ninerouter::server::api::cli_tools::mitm::stop_mitm_and_cleanup_dns(&data_dir).await;
     remove_pid_record_if_owner(&pid_file, std::process::id());
     serve_res?;
+    if let Some(exe) = restart_after_update.lock().await.take() {
+        ninerouter::update::relaunch(&exe).map_err(anyhow::Error::msg)?;
+    }
     tracing::info!("9Router gateway shut down cleanly");
     Ok(())
 }
@@ -228,9 +232,10 @@ async fn run_subcommand(cmd: Command, data_dir: Option<&Path>) -> anyhow::Result
             .await
         }
         Command::Update { force, json } => {
-            let (updated, from, to) = ninerouter::update::run(force)
+            let (installed, from, to) = ninerouter::update::run(force)
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
+            let updated = installed.is_some();
             if json {
                 println!(
                     "{}",
