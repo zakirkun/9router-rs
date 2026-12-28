@@ -120,12 +120,16 @@ fn hosts_file_path() -> PathBuf {
 }
 
 fn new_cmd(program: &str) -> Command {
-    let c = Command::new(program);
     #[cfg(windows)]
     {
+        let mut c = Command::new(program);
         c.creation_flags(0x0800_0000);
+        c
     }
-    c
+    #[cfg(not(windows))]
+    {
+        Command::new(program)
+    }
 }
 
 fn read_machine_id(data_dir: &Path) -> String {
