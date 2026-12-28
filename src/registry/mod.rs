@@ -6,6 +6,7 @@
 //! `scripts/export_registry.mjs` (see MIGRATION_AUDIT.md §6.1).
 
 pub mod capabilities;
+pub mod codebuddy;
 pub mod models;
 pub mod replay;
 

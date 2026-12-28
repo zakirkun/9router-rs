@@ -1805,6 +1805,111 @@ async fn resolve_kimchi_models(
     Some(models)
 }
 
+/// CodeBuddy `/v3/config` (CN/intl) — the authoritative product-config catalog
+/// (`resolveCodeBuddyModels` in `open-sse/services/codebuddyModels.js`).
+/// Persists the parsed metadata into `registry::codebuddy` so the synchronous
+/// capability/thinking-level tables pick it up.
+async fn resolve_codebuddy_models(
+    state: &AppState,
+    conn_id: &str,
+    provider: &str,
+    creds: &mut Credentials,
+) -> Option<Vec<Value>> {
+    use crate::registry::codebuddy;
+
+    let provider_id = codebuddy::normalize_provider(provider)?;
+    let mut token = creds
+        .access_token_str()
+        .or_else(|| creds.api_key_str())?
+        .to_string();
+    let (url, user_agent, ide_kind) = if provider_id == "codebuddy-intl" {
+        (
+            "https://www.codebuddy.ai/v3/config",
+            "IDE/2.108.1 CodeBuddy/2.108.1",
+            "IDE",
+        )
+    } else {
+        (
+            "https://copilot.tencent.com/v3/config",
+            "CLI/2.108.1 CodeBuddy/2.108.1",
+            "CLI",
+        )
+    };
+
+    let fetch = |t: String, snapshot: Credentials| {
+        let clients = state.http.clone();
+        let target = url.to_string();
+        let ua = user_agent.to_string();
+        let ide = ide_kind.to_string();
+        async move {
+            let mut hdrs = IndexMap::new();
+            hdrs.insert("Accept".into(), "application/json".into());
+            hdrs.insert("Authorization".into(), format!("Bearer {t}"));
+            hdrs.insert("User-Agent".into(), ua);
+            hdrs.insert("X-Product".into(), "SaaS".into());
+            hdrs.insert("X-IDE-Type".into(), ide.clone());
+            hdrs.insert("X-IDE-Name".into(), ide);
+            hdrs.insert("x-requested-with".into(), "XMLHttpRequest".into());
+            hdrs.insert("x-codebuddy-request".into(), "1".into());
+            let client = clients.client_for(&target, Some(&snapshot)).ok()?;
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                client
+                    .get(&target)
+                    .headers(build_reqwest_headers(&hdrs))
+                    .send(),
+            )
+            .await
+            .ok()?
+            .ok()
+        }
+    };
+
+    let mut resp = fetch(token.clone(), creds.clone()).await?;
+    if matches!(resp.status().as_u16(), 401 | 403) && creds.refresh_token.is_some() {
+        let exec = DefaultExecutor::new(provider_id);
+        if let Some(refreshed) = exec.refresh_credentials(&state.http, creds).await {
+            if refreshed.has_credential_update() {
+                let _ = persist_refreshed_credentials_to_db(&state.db, conn_id, &refreshed).await;
+                apply_refreshed_to_creds(creds, &refreshed);
+                if let Some(new_tok) = refreshed.access_token.as_ref().map(Secret::expose) {
+                    token = new_tok.to_string();
+                    resp = fetch(token.clone(), creds.clone()).await?;
+                }
+            }
+        }
+    }
+    if !resp.status().is_success() {
+        return None;
+    }
+    let payload: Value = resp.json().await.ok()?;
+    let data = payload.get("data").unwrap_or(&payload);
+    let raw_models = data.get("models").and_then(Value::as_array)?;
+
+    let entries: Vec<codebuddy::CodeBuddyModel> = raw_models
+        .iter()
+        .filter(|raw| codebuddy::is_chat_model(raw))
+        .filter_map(codebuddy::normalize_model)
+        .collect();
+    // Do not wipe a valid catalog when the payload only has media/default rows.
+    if entries.is_empty() {
+        return None;
+    }
+    let mut models: Vec<Value> = entries
+        .iter()
+        .map(|e| json!({ "id": e.id, "name": e.name }))
+        .collect();
+    codebuddy::restore_catalog(provider_id, entries);
+    // Legacy ids stay selectable even when the snapshot drops them.
+    for (id, name) in codebuddy::legacy_published_models(provider_id) {
+        if models.iter().any(|m| m["id"] == json!(id)) {
+            continue;
+        }
+        models.push(json!({ "id": id, "name": name }));
+    }
+    Some(models)
+}
+
 // 8. Kiro Live Catalog (`kiroModels.js`)
 
 fn region_from_profile_arn(profile_arn: &str) -> &str {
@@ -2912,6 +3017,19 @@ async fn live_models_for_connection(
                 &conn.id,
                 Vec::new(),
                 Some("Qoder returned no models; falling back to static catalog.".into()),
+            );
+        }
+        "codebuddy-cn" | "codebuddy-intl" => {
+            if let Some(models) =
+                resolve_codebuddy_models(state, &conn.id, &provider, &mut creds).await
+            {
+                return respond_models(&provider, &conn.id, models, None);
+            }
+            return respond_models(
+                &provider,
+                &conn.id,
+                Vec::new(),
+                Some("CodeBuddy returned no models; falling back to static catalog.".into()),
             );
         }
         "grok-cli" => {

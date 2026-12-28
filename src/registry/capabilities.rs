@@ -80,30 +80,30 @@ pub fn default_capabilities() -> Capabilities {
 /// Partial capability override used by static tables (`MODEL_CAPABILITIES`,
 /// `PROVIDER_CAPABILITIES`, `PATTERN_CAPABILITIES`).
 #[derive(Clone, Copy)]
-struct CapsPatch {
-    vision: Option<bool>,
-    pdf: Option<bool>,
-    audio_input: Option<bool>,
-    video_input: Option<bool>,
-    image_output: Option<bool>,
-    audio_output: Option<bool>,
-    search: Option<bool>,
-    tools: Option<bool>,
-    reasoning: Option<bool>,
-    thinking_format: Option<&'static str>,
-    thinking_can_disable: Option<bool>,
-    thinking_range: Option<ThinkingRange>,
-    thinking_effort_supported: Option<bool>,
-    thinking_off_type: Option<&'static str>,
-    forced_tool_choice: Option<bool>,
-    long_decode: Option<bool>,
-    context_window: Option<i64>,
-    max_output: Option<i64>,
-    thinking_levels: Option<&'static [&'static str]>,
-    non_streaming_hop_tokens: Option<i64>,
+pub(crate) struct CapsPatch {
+    pub(crate) vision: Option<bool>,
+    pub(crate) pdf: Option<bool>,
+    pub(crate) audio_input: Option<bool>,
+    pub(crate) video_input: Option<bool>,
+    pub(crate) image_output: Option<bool>,
+    pub(crate) audio_output: Option<bool>,
+    pub(crate) search: Option<bool>,
+    pub(crate) tools: Option<bool>,
+    pub(crate) reasoning: Option<bool>,
+    pub(crate) thinking_format: Option<&'static str>,
+    pub(crate) thinking_can_disable: Option<bool>,
+    pub(crate) thinking_range: Option<ThinkingRange>,
+    pub(crate) thinking_effort_supported: Option<bool>,
+    pub(crate) thinking_off_type: Option<&'static str>,
+    pub(crate) forced_tool_choice: Option<bool>,
+    pub(crate) long_decode: Option<bool>,
+    pub(crate) context_window: Option<i64>,
+    pub(crate) max_output: Option<i64>,
+    pub(crate) thinking_levels: Option<&'static [&'static str]>,
+    pub(crate) non_streaming_hop_tokens: Option<i64>,
 }
 
-const EMPTY: CapsPatch = CapsPatch {
+pub(crate) const EMPTY: CapsPatch = CapsPatch {
     vision: None,
     pdf: None,
     audio_input: None,
@@ -127,7 +127,7 @@ const EMPTY: CapsPatch = CapsPatch {
 };
 
 impl CapsPatch {
-    fn apply_over_default(self) -> Capabilities {
+    pub(crate) fn apply_over_default(self) -> Capabilities {
         let mut caps = default_capabilities();
         if let Some(v) = self.vision {
             caps.vision = v;
@@ -2067,6 +2067,597 @@ const MODEL_CAPABILITIES_LIST: &[(&str, CapsPatch)] = &[
 static MODEL_CAPABILITIES: LazyLock<HashMap<&'static str, CapsPatch>> =
     LazyLock::new(|| MODEL_CAPABILITIES_LIST.iter().copied().collect());
 
+/// `CODEBUDDY_STATIC_CAPABILITIES` — generated from the gateway product-config
+/// snapshot (`codebuddyModelData.js`), plus the legacy ids the gateway still
+/// accepts. Both domains mirror the same lineup.
+const CODEBUDDY_CAPS_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "hy4std",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(960000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "hy4free",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(960000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "hy4flash-free",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(960000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "hy4flash-dev",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(960000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "hy4flash",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(960000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "minimax-m4",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(128000),
+            ..EMPTY
+        },
+    ),
+    (
+        "minimax-m2.7",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(128000),
+            ..EMPTY
+        },
+    ),
+    (
+        "minimax-m2.7-ioa",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(128000),
+            ..EMPTY
+        },
+    ),
+    (
+        "deepseek-v4.1-flash",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(true),
+            context_window: Some(1000000),
+            max_output: Some(128000),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-5.4",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(true),
+            context_window: Some(1000000),
+            max_output: Some(32768),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-5.3",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-5.3-flash",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-5.2",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "space-bunny",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(128000),
+            ..EMPTY
+        },
+    ),
+    (
+        "minimax-m3.1-flash",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(128000),
+            ..EMPTY
+        },
+    ),
+    (
+        "kimi-k3.1-pro",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(32000),
+            ..EMPTY
+        },
+    ),
+    (
+        "kimi-k2.6",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(32000),
+            ..EMPTY
+        },
+    ),
+    (
+        "kimi-k2.6-ioa",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(32000),
+            ..EMPTY
+        },
+    ),
+    (
+        "kimi-k3-1",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(32000),
+            ..EMPTY
+        },
+    ),
+    (
+        "kimi-k2.8-preview",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(true),
+            context_window: Some(300000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "deepseek-v4-pro",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(128000),
+            ..EMPTY
+        },
+    ),
+    (
+        "step-5",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "step-5-preview",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "mimo-v2.6-pro",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(128000),
+            ..EMPTY
+        },
+    ),
+    (
+        "deepseek-v4-flash",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(50000),
+            ..EMPTY
+        },
+    ),
+    (
+        "deepseek-v3-2-volc",
+        CapsPatch {
+            vision: Some(false),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(96000),
+            max_output: Some(32000),
+            ..EMPTY
+        },
+    ),
+    (
+        "minimax-m2.5",
+        CapsPatch {
+            vision: Some(false),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(200000),
+            max_output: Some(48000),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-5.0",
+        CapsPatch {
+            vision: Some(false),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(true),
+            context_window: Some(200000),
+            max_output: Some(48000),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-5.0-turbo",
+        CapsPatch {
+            vision: Some(false),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(200000),
+            max_output: Some(48000),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-4.7",
+        CapsPatch {
+            vision: Some(false),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(true),
+            context_window: Some(200000),
+            max_output: Some(48000),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-4.6",
+        CapsPatch {
+            vision: Some(false),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(true),
+            context_window: Some(168000),
+            max_output: Some(32000),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-4.6v",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(true),
+            context_window: Some(128000),
+            max_output: Some(32000),
+            ..EMPTY
+        },
+    ),
+    (
+        "kimi-k2.5",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(164000),
+            max_output: Some(32000),
+            ..EMPTY
+        },
+    ),
+    (
+        "kimi-k2-thinking",
+        CapsPatch {
+            vision: Some(false),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(164000),
+            max_output: Some(32000),
+            ..EMPTY
+        },
+    ),
+    (
+        "hy4-preview-x",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(960000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "hunyuan-chat",
+        CapsPatch {
+            vision: Some(false),
+            reasoning: Some(false),
+            context_window: Some(200000),
+            max_output: Some(8192),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-5.1",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(200000),
+            max_output: Some(48000),
+            ..EMPTY
+        },
+    ),
+    (
+        "minimax-m3",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(512000),
+            max_output: Some(524288),
+            ..EMPTY
+        },
+    ),
+    (
+        "hy3",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(192000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "hy3-preview",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(192000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "hy4-preview",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1000000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "hy4",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(960000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+    (
+        "hy4-flash",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            context_window: Some(960000),
+            max_output: Some(64000),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `getStaticCodeBuddyThinkingLevels` — per-model `reasoning.supportedEfforts`.
+const CODEBUDDY_THINKING_LEVELS: &[(&str, &[&str])] = &[
+    ("hy4std", &["high"]),
+    ("hy4free", &["high"]),
+    ("hy4flash-free", &["high"]),
+    ("hy4flash-dev", &["high"]),
+    ("hy4flash", &["high"]),
+    ("minimax-m4", &["low", "medium", "high", "xhigh", "max"]),
+    ("minimax-m2.7", &["low", "medium", "high", "xhigh", "max"]),
+    (
+        "minimax-m2.7-ioa",
+        &["low", "medium", "high", "xhigh", "max"],
+    ),
+    ("deepseek-v4.1-flash", &["low", "high", "max"]),
+    ("glm-5.4", &["low", "high", "max"]),
+    ("glm-5.3", &["low", "high", "max"]),
+    ("glm-5.3-flash", &["low", "high", "max"]),
+    ("space-bunny", &["low", "medium", "high", "xhigh", "max"]),
+    (
+        "minimax-m3.1-flash",
+        &["low", "medium", "high", "xhigh", "max"],
+    ),
+    ("kimi-k3.1-pro", &["low", "high", "max"]),
+    ("kimi-k2.6", &["low", "high", "max"]),
+    ("kimi-k2.6-ioa", &["low", "high", "max"]),
+    ("kimi-k2.8-preview", &["low", "high", "max"]),
+    ("step-5", &["low", "medium", "high"]),
+    ("step-5-preview", &["low", "medium", "high"]),
+    ("hy4-preview-x", &["high"]),
+    ("hy3", &["low", "high"]),
+    ("hy4-preview", &["high"]),
+    ("hy4", &["high"]),
+    ("hy4-flash", &["high"]),
+];
+/// `getStaticCodeBuddyThinkingLevels(provider, model)` — vendor prefix and
+/// `(level)` suffix stripped before the lookup.
+fn static_codebuddy_thinking_levels(model: &str) -> Option<&'static [&'static str]> {
+    let base = crate::registry::codebuddy::normalize_model_id(model);
+    CODEBUDDY_THINKING_LEVELS
+        .iter()
+        .find(|(id, _)| *id == base)
+        .map(|(_, levels)| *levels)
+}
+
+/// `applyDeclaredCaps` — user-declared custom-model caps may only flip flags on.
+fn apply_declared_caps(
+    mut caps: Capabilities,
+    provider: &str,
+    catalog_provider: &str,
+    model: &str,
+) -> Capabilities {
+    let declared = crate::catalog::get_declared_caps(provider, model).or_else(|| {
+        (normalize_codebuddy_provider(provider).is_some()
+            && !catalog_provider.is_empty()
+            && catalog_provider != provider)
+            .then(|| crate::catalog::get_declared_caps(catalog_provider, model))
+            .flatten()
+    });
+    let Some(declared) = declared else {
+        return caps;
+    };
+    caps.vision |= declared.vision;
+    caps.pdf |= declared.pdf;
+    caps.audio_input |= declared.audio_input;
+    caps.video_input |= declared.video_input;
+    caps.image_output |= declared.image_output;
+    caps.audio_output |= declared.audio_output;
+    caps.search |= declared.search;
+    caps
+}
+
 /// Lookup in `PROVIDER_CAPABILITIES[provider]`.
 fn provider_override(provider: &str, model: &str, base_model: &str) -> Option<CapsPatch> {
     let table: &[(&str, CapsPatch)] = match provider {
@@ -2367,206 +2958,7 @@ fn provider_override(provider: &str, model: &str, base_model: &str) -> Option<Ca
             ("gpt-5.6-luna-thinking-agentic", KIRO_GPT_5_6_CAPS),
         ],
         "devin-cli" | "dv" | "devin" => DEVIN_CLI_TABLE,
-        "codebuddy-cn" => &[
-            (
-                "glm-5.2",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(true),
-                    context_window: Some(1_000_000),
-                    max_output: Some(131_072),
-                    ..EMPTY
-                },
-            ),
-            (
-                "glm-5.1",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(false),
-                    context_window: Some(200_000),
-                    max_output: Some(48_000),
-                    ..EMPTY
-                },
-            ),
-            (
-                "glm-5.0",
-                CapsPatch {
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    context_window: Some(200_000),
-                    max_output: Some(48_000),
-                    ..EMPTY
-                },
-            ),
-            (
-                "glm-4.7",
-                CapsPatch {
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    context_window: Some(200_000),
-                    max_output: Some(48_000),
-                    ..EMPTY
-                },
-            ),
-            (
-                "minimax-m3",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(false),
-                    context_window: Some(512_000),
-                    max_output: Some(524_288),
-                    ..EMPTY
-                },
-            ),
-            (
-                "kimi-k2.5",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(false),
-                    context_window: Some(164_000),
-                    max_output: Some(32_000),
-                    ..EMPTY
-                },
-            ),
-            (
-                "hy3-preview",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(false),
-                    context_window: Some(192_000),
-                    max_output: Some(64_000),
-                    ..EMPTY
-                },
-            ),
-            (
-                "deepseek-v4-flash",
-                CapsPatch {
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(false),
-                    context_window: Some(1_000_000),
-                    max_output: Some(50_000),
-                    ..EMPTY
-                },
-            ),
-            (
-                "deepseek-v3-2-volc",
-                CapsPatch {
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(false),
-                    context_window: Some(96_000),
-                    max_output: Some(32_000),
-                    ..EMPTY
-                },
-            ),
-            (
-                "hy3",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(false),
-                    context_window: Some(192_000),
-                    max_output: Some(64_000),
-                    ..EMPTY
-                },
-            ),
-            (
-                "hy4-preview",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(false),
-                    context_window: Some(1_000_000),
-                    max_output: Some(64_000),
-                    ..EMPTY
-                },
-            ),
-            (
-                "glm-5.3",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(true),
-                    context_window: Some(1_000_000),
-                    max_output: Some(131_072),
-                    ..EMPTY
-                },
-            ),
-            (
-                "glm-5.3-flash",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(true),
-                    context_window: Some(1_000_000),
-                    max_output: Some(131_072),
-                    ..EMPTY
-                },
-            ),
-            (
-                "kimi-k3-1",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(false),
-                    context_window: Some(1_000_000),
-                    max_output: Some(1_048_576),
-                    ..EMPTY
-                },
-            ),
-            (
-                "kimi-k2.8-preview",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(true),
-                    context_window: Some(300_000),
-                    max_output: Some(131_072),
-                    ..EMPTY
-                },
-            ),
-            (
-                "deepseek-v4-pro",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(true),
-                    context_window: Some(1_000_000),
-                    max_output: Some(393_216),
-                    ..EMPTY
-                },
-            ),
-            (
-                "deepseek-v4.1-flash",
-                CapsPatch {
-                    vision: Some(true),
-                    reasoning: Some(true),
-                    thinking_format: Some("openai"),
-                    thinking_can_disable: Some(true),
-                    context_window: Some(1_000_000),
-                    max_output: Some(393_216),
-                    ..EMPTY
-                },
-            ),
-        ],
+        "codebuddy-cn" | "codebuddy-intl" => CODEBUDDY_CAPS_TABLE,
         "poolside" => &[
             (
                 "laguna-s-2.1",
@@ -4188,6 +4580,33 @@ fn get_capabilities_for_model_inner(
 
     let base_model = model.rsplit('/').next().unwrap_or(model);
 
+    // `normalizeCodeBuddyProvider` — `cbcn`/`cbai` are dashboard aliases.
+    let provider = normalize_codebuddy_provider(provider).unwrap_or(provider);
+    let catalog_provider =
+        normalize_codebuddy_provider(catalog_provider).unwrap_or(catalog_provider);
+
+    // Live product-config metadata is authoritative and carries the complete field
+    // set, so it must not inherit name-pattern modalities (`getRemoteCaps`).
+    if normalize_codebuddy_provider(provider).is_some() {
+        let remote = crate::registry::codebuddy::model_metadata(provider, model)
+            .or_else(|| crate::registry::codebuddy::model_metadata(provider, base_model))
+            .or_else(|| {
+                (catalog_provider != provider)
+                    .then(|| crate::registry::codebuddy::model_metadata(catalog_provider, model))
+                    .flatten()
+            })
+            .or_else(|| {
+                (catalog_provider != provider)
+                    .then(|| {
+                        crate::registry::codebuddy::model_metadata(catalog_provider, base_model)
+                    })
+                    .flatten()
+            });
+        if let Some((caps, _)) = remote {
+            return apply_declared_caps(caps, provider, catalog_provider, model);
+        }
+    }
+
     if provider == "commandcode" || provider == "cmc" {
         if let Some(patch) = provider_override("commandcode", model, base_model) {
             return patch.apply_over_default();
@@ -4331,11 +4750,11 @@ const L_BUDGET_X: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 const L_GEMINI: &[&str] = &["minimal", "low", "medium", "high"];
 const L_HI_MAX: &[&str] = &["none", "high", "max"];
 const CODEX_GPT_5_6_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-const CODEX_GPT_5_6_ULTRA_LEVELS: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
-const CLAUDE_NO_XHIGH: &[&str] = &["none", "low", "medium", "high", "max"];
-const AG_CLAUDE_5_5_LEVELS: &[&str] = &["low", "medium", "high", "max"];
+
+/// `normalizeCodeBuddyProvider(provider)` — `cbcn`/`cbai` aliases to catalog ids.
+pub fn normalize_codebuddy_provider(provider: &str) -> Option<&'static str> {
+    crate::registry::codebuddy::normalize_provider(provider)
+}
 
 struct PatternThinkingEntry {
     provider: Option<&'static str>,
@@ -4344,6 +4763,16 @@ struct PatternThinkingEntry {
 }
 
 const PATTERN_THINKING: &[PatternThinkingEntry] = &[
+    PatternThinkingEntry {
+        provider: Some("antigravity"),
+        pattern: "*gemini-helium*",
+        levels: &["low", "medium", "high", "xhigh"],
+    },
+    PatternThinkingEntry {
+        provider: None,
+        pattern: "*gemini-helium*",
+        levels: &["minimal", "low", "medium", "high", "xhigh"],
+    },
     PatternThinkingEntry {
         provider: None,
         pattern: "*gemini-4-neon*",
@@ -4362,52 +4791,56 @@ const PATTERN_THINKING: &[PatternThinkingEntry] = &[
     PatternThinkingEntry {
         provider: Some("antigravity"),
         pattern: "*claude*sonnet-5-5*",
-        levels: AG_CLAUDE_5_5_LEVELS,
+        levels: &["low", "medium", "high", "max"],
     },
     PatternThinkingEntry {
         provider: Some("antigravity"),
         pattern: "*claude*sonnet-5.5*",
-        levels: AG_CLAUDE_5_5_LEVELS,
+        levels: &["low", "medium", "high", "max"],
     },
     PatternThinkingEntry {
         provider: Some("antigravity"),
         pattern: "*claude*opus-5-5*",
-        levels: AG_CLAUDE_5_5_LEVELS,
+        levels: &["low", "medium", "high", "max"],
     },
     PatternThinkingEntry {
         provider: Some("antigravity"),
         pattern: "*claude*opus-5.5*",
-        levels: AG_CLAUDE_5_5_LEVELS,
+        levels: &["low", "medium", "high", "max"],
     },
     PatternThinkingEntry {
         provider: None,
         pattern: "*claude*4.6*",
-        levels: CLAUDE_NO_XHIGH,
+        levels: &["none", "low", "medium", "high", "max"],
     },
     PatternThinkingEntry {
         provider: None,
         pattern: "*claude*4-6*",
-        levels: CLAUDE_NO_XHIGH,
+        levels: &["none", "low", "medium", "high", "max"],
     },
     PatternThinkingEntry {
         provider: Some("codex"),
         pattern: "*gpt-6*",
-        levels: CODEX_GPT_5_6_LEVELS,
+        levels: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
     },
     PatternThinkingEntry {
         provider: Some("codex"),
         pattern: "*gpt-5.6-sol*",
-        levels: CODEX_GPT_5_6_ULTRA_LEVELS,
+        levels: &[
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        ],
     },
     PatternThinkingEntry {
         provider: Some("codex"),
         pattern: "*gpt-5.6-terra*",
-        levels: CODEX_GPT_5_6_ULTRA_LEVELS,
+        levels: &[
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        ],
     },
     PatternThinkingEntry {
         provider: Some("codex"),
         pattern: "*gpt-5.6-luna*",
-        levels: CODEX_GPT_5_6_LEVELS,
+        levels: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
     },
     PatternThinkingEntry {
         provider: None,
@@ -4423,6 +4856,21 @@ const PATTERN_THINKING: &[PatternThinkingEntry] = &[
         provider: None,
         pattern: "*mimo*v2.6*",
         levels: &["none", "low", "medium", "high", "xhigh"],
+    },
+    PatternThinkingEntry {
+        provider: Some("opencode-go"),
+        pattern: "*muse-ember*",
+        levels: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+    },
+    PatternThinkingEntry {
+        provider: Some("openrouter"),
+        pattern: "*muse-ember*",
+        levels: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+    },
+    PatternThinkingEntry {
+        provider: None,
+        pattern: "*muse-ember*",
+        levels: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
     },
     PatternThinkingEntry {
         provider: None,
@@ -4467,7 +4915,7 @@ const PATTERN_THINKING: &[PatternThinkingEntry] = &[
     PatternThinkingEntry {
         provider: Some("codebuddy-cn"),
         pattern: "kimi-k2.8-preview",
-        levels: &["low", "medium", "high"],
+        levels: &["low", "high", "max"],
     },
     PatternThinkingEntry {
         provider: Some("codebuddy-cn"),
@@ -4562,9 +5010,12 @@ pub fn resolve_kiro_effort_path(model: &str) -> Option<&'static str> {
 /// Returns `None` when the model has no reasoning capability (or Kiro does not
 /// support native effort for it).
 pub fn get_thinking_levels(provider: Option<&str>, model: &str) -> Option<Vec<String>> {
-    let normalized_provider = match provider {
-        Some("ag") => Some("antigravity"),
-        other => other,
+    // `cbcn`/`cbai` resolve to the catalog ids before any table lookup.
+    let codebuddy_provider = provider.and_then(normalize_codebuddy_provider);
+    let normalized_provider = match (codebuddy_provider, provider) {
+        (Some(id), _) => Some(id),
+        (None, Some("ag")) => Some("antigravity"),
+        (None, other) => other,
     };
     if normalized_provider == Some("kiro") && resolve_kiro_effort_path(model).is_none() {
         return None;
@@ -4604,10 +5055,20 @@ pub fn get_thinking_levels(provider: Option<&str>, model: &str) -> Option<Vec<St
         None
     };
 
+    // CodeBuddy's static snapshot outranks `caps.thinkingLevels`.
+    let static_levels: Option<&'static [&'static str]> =
+        codebuddy_provider.and_then(|_| static_codebuddy_thinking_levels(&base_id));
+
     let hit_levels: Option<&'static [&'static str]> = PATTERN_THINKING
         .iter()
         .find(|entry| {
-            (entry.provider.is_none() || entry.provider == normalized_provider)
+            (entry.provider.is_none()
+                || entry.provider == normalized_provider
+                // codebuddy-cn and codebuddy-intl ride the same gateway catalog.
+                || (entry.provider == Some("codebuddy-cn")
+                    && normalized_provider == Some("codebuddy-intl"))
+                || (entry.provider == Some("codebuddy-intl")
+                    && normalized_provider == Some("codebuddy-cn")))
                 && match_pattern(entry.pattern, model)
         })
         .map(|entry| entry.levels);
@@ -4617,6 +5078,8 @@ pub fn get_thinking_levels(provider: Option<&str>, model: &str) -> Option<Vec<St
 
     let mut levels: Vec<String> = if let Some(ml) = model_levels {
         ml
+    } else if let Some(sl) = static_levels {
+        sl.iter().map(|s| (*s).to_string()).collect()
     } else if let Some(cl) = caps.thinking_levels.clone() {
         // `caps.thinkingLevels` outranks the pattern table in `thinkingLevels.js`.
         cl
@@ -4803,6 +5266,37 @@ mod tests {
         let opus56 = get_capabilities_for_model("anthropic", "claude-opus-5-6");
         assert_eq!(opus56.thinking_can_disable, Some(false));
         assert_eq!(opus56.forced_tool_choice, Some(false));
+    }
+
+    #[test]
+    fn codebuddy_static_catalog_caps_and_levels() {
+        // Generated from `codebuddyModelData.js` (product-config snapshot).
+        let flash = get_capabilities_for_model("codebuddy-cn", "glm-5.3-flash");
+        assert!(flash.vision && flash.reasoning);
+        assert_eq!(flash.context_length, Some(1_000_000));
+        assert_eq!(flash.max_output_tokens, Some(131_072));
+        assert_eq!(flash.thinking_can_disable, Some(false));
+
+        // `effectiveContextOverrides` keeps kimi-k2.8-preview at its default 300k.
+        let kimi = get_capabilities_for_model("cbcn", "kimi-k2.8-preview");
+        assert_eq!(kimi.context_length, Some(300_000));
+
+        // Short dashboard aliases resolve to the same table, and vendor prefixes and
+        // `(level)` suffixes are stripped by the level lookup.
+        assert_eq!(
+            get_thinking_levels(Some("cbcn"), "vendor/glm-5.3(high)"),
+            Some(vec!["low".into(), "high".into(), "max".into()])
+        );
+        // `hy4` is a LEGACY_ALIAS of `hy4std` (always thinks, no `none`).
+        assert_eq!(
+            get_thinking_levels(Some("codebuddy-intl"), "hy4"),
+            Some(vec!["high".into()])
+        );
+        // Non-reasoning rows carry no levels at all.
+        assert_eq!(
+            get_thinking_levels(Some("codebuddy-cn"), "hunyuan-chat"),
+            None
+        );
     }
 
     #[test]
