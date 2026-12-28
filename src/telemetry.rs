@@ -3,6 +3,7 @@
 //! (reference: `open-sse/utils/requestLogger.js`, `src/lib/db/repos/usageRepo.js`,
 //! `src/lib/consoleLogBuffer.js`).
 
+use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
@@ -613,6 +614,103 @@ pub const TRANSLATOR_LOG_FILES: &[&str] = &[
     "7_res_client.json",
 ];
 
+/// `THINKING_LIMITS.frameChars` (`REPLAY_FRAME_CHARS`) — longest SSE line worth logging.
+const REASONING_LOG_FRAME_CHARS: usize = 2 * 1024 * 1024;
+/// `CHAT_SIGNATURE.idDelimiter`: signed ids are never logged.
+const CHAT_SIGNATURE_ID_DELIMITER: &str = "__thought__";
+/// `PRIVATE_REASONING_FIELDS`.
+const PRIVATE_REASONING_FIELDS: &[&str] = &[
+    "reasoning_signature",
+    "reasoning_opaque",
+    "encrypted_content",
+    "thoughtSignature",
+    "thought_signature",
+    "signature",
+    "reasoning_encrypted_content",
+    "redactedContent",
+    "reasoningOpaque",
+    "reasoningEncryptedContent",
+    "redactedData",
+];
+const REDACTED: &str = "[redacted]";
+
+/// `redactReasoning(key, value)` for one member of `parent` (`this?.type` is the parent's type).
+fn redact_reasoning_member(parent_type: Option<&str>, key: &str, value: &Value) -> Value {
+    if PRIVATE_REASONING_FIELDS.contains(&key) {
+        return Value::String(REDACTED.into());
+    }
+    let typed_signature = matches!(
+        (parent_type, key),
+        (Some("thinking" | "reasoning.text"), "signature")
+            | (Some("redacted_thinking" | "reasoning.encrypted"), "data")
+    );
+    if typed_signature {
+        return Value::String(REDACTED.into());
+    }
+    if matches!(key, "id" | "tool_call_id" | "call_id")
+        && value
+            .as_str()
+            .is_some_and(|s| s.contains(CHAT_SIGNATURE_ID_DELIMITER))
+    {
+        return Value::String(REDACTED.into());
+    }
+    value.clone()
+}
+
+/// `JSON.stringify(data, redactReasoning)` — recursion order is irrelevant to the result.
+pub fn redact_reasoning(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let parent_type = map.get("type").and_then(Value::as_str);
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(
+                    k.clone(),
+                    redact_reasoning_member(parent_type, k, &redact_reasoning(v)),
+                );
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_reasoning).collect()),
+        other => other.clone(),
+    }
+}
+
+/// `createReasoningLogFilter()` applied to a whole buffered body: complete lines only, oversized
+/// frames dropped, `data:` payloads parsed and redacted, unparseable data omitted.
+pub fn filter_reasoning_stream(body: &str) -> String {
+    static EVENT_LINE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"^event: *[\w.-]+$").ok());
+    let mut out = String::with_capacity(body.len());
+    for line in body.split_inclusive('\n') {
+        let Some(text) = line.strip_suffix('\n') else {
+            continue;
+        };
+        if text.len() > REASONING_LOG_FRAME_CHARS {
+            continue;
+        }
+        let trimmed = text.trim();
+        let passthrough = trimmed.is_empty()
+            || trimmed == "data: [DONE]"
+            || EVENT_LINE.as_ref().is_some_and(|re| re.is_match(trimmed));
+        if passthrough {
+            out.push_str(text);
+        } else if let Some(payload) = trimmed.strip_prefix("data:") {
+            out.push_str("data: ");
+            match serde_json::from_str::<Value>(payload) {
+                Ok(parsed) => out.push_str(
+                    &serde_json::to_string(&redact_reasoning(&parsed)).unwrap_or_default(),
+                ),
+                Err(_) => out.push_str("[omitted]"),
+            }
+        } else {
+            continue;
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Write a translator debug stage artifact under `<dataDir>/logs/translator/<filename>`
 /// when `ENABLE_REQUEST_LOGS` is active (best-effort async background write).
 pub fn write_translator_stage_log(data_dir: &Path, filename: &str, payload: &Value) {
@@ -622,8 +720,9 @@ pub fn write_translator_stage_log(data_dir: &Path, filename: &str, payload: &Val
     let dir = data_dir.join("logs").join("translator");
     let path = dir.join(filename);
     let content = match payload {
-        Value::String(s) => s.clone(),
-        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| json!({}).to_string()),
+        Value::String(s) => filter_reasoning_stream(s),
+        other => serde_json::to_string_pretty(&redact_reasoning(other))
+            .unwrap_or_else(|_| json!({}).to_string()),
     };
     tokio::spawn(async move {
         if tokio::fs::create_dir_all(&dir).await.is_ok() {
@@ -636,6 +735,52 @@ pub fn write_translator_stage_log(data_dir: &Path, filename: &str, payload: &Val
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // unit tests
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_redaction_masks_signatures_only_in_typed_blocks() {
+        let value = json!({
+            "type": "thinking",
+            "signature": "sig",
+            "thoughtSignature": "ts",
+            "id": "call__thought__1",
+            "tool_call_id": "plain",
+            "data": {"type": "redacted_thinking", "data": "enc"},
+            "nested": [{"reasoning_opaque": "opaque", "text": "keep"}],
+        });
+        let out = redact_reasoning(&value);
+        assert_eq!(out["signature"], "[redacted]");
+        assert_eq!(out["thoughtSignature"], "[redacted]");
+        assert_eq!(out["id"], "[redacted]");
+        assert_eq!(out["tool_call_id"], "plain");
+        assert_eq!(out["data"]["data"], "[redacted]");
+        assert_eq!(out["nested"][0]["reasoning_opaque"], "[redacted]");
+        assert_eq!(out["nested"][0]["text"], "keep");
+        // Typed `data` stays untouched outside `redacted_thinking`/`reasoning.encrypted`.
+        assert_eq!(redact_reasoning(&json!({"data": "x"}))["data"], "x");
+    }
+
+    #[test]
+    fn reasoning_log_filter_keeps_frames_and_drops_bad_data_lines() {
+        let body = concat!(
+            "event: message_start\n",
+            "data: {\"a\":1,\"signature\":\"s\"}\n",
+            "data: not-json\n",
+            ": comment\n",
+            "data: [DONE]\n",
+            "\n",
+            "data: {\"partial\":",
+        );
+        assert_eq!(
+            filter_reasoning_stream(body),
+            concat!(
+                "event: message_start\n",
+                "data: {\"a\":1,\"signature\":\"[redacted]\"}\n",
+                "data: [omitted]\n",
+                "data: [DONE]\n",
+                "\n",
+            )
+        );
+    }
 
     #[test]
     fn tracing_console_capture_layer_feeds_live_event_hub() {

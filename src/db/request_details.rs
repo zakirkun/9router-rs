@@ -44,7 +44,8 @@ pub fn sanitize_detail_headers(headers: &Map<String, Value>) -> Map<String, Valu
 }
 
 fn truncate_field(val: Option<Value>, max_bytes: usize) -> Value {
-    let obj = val.unwrap_or_else(|| json!({}));
+    // `truncateField` stringifies with `redactReasoning` as the replacer.
+    let obj = crate::telemetry::redact_reasoning(&val.unwrap_or_else(|| json!({})));
     let serialized = serde_json::to_string(&obj).unwrap_or_default();
     if serialized.len() > max_bytes {
         let preview: String = serialized.chars().take(200).collect();
