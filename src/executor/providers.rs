@@ -1762,6 +1762,10 @@ You are producing plain text that will later be styled by the CLI. Follow these 
   * Do not provide range of lines
   * Examples: src/app.ts, src/app.ts:42, b/server/index.js#L10, C:\repo\project\main.rs:12:5"##;
 
+/// `CODEX_PERSISTENT` from `open-sse/providers/registry/codex.js`.
+const CODEX_PERSISTENT_LEVEL: &str = "persistent";
+const CODEX_PERSISTENT_WIRE_EFFORT: &str = "disabled";
+
 const CODEX_RESPONSES_ALLOWLIST: &[&str] = &[
     "model",
     "input",
@@ -2070,28 +2074,31 @@ pub fn transform_codex_request(
 
     let supported_levels =
         crate::registry::capabilities::get_thinking_levels(Some("codex"), &clean_model);
-    let normalize_effort = |val: &str| -> String {
+    // `normalizeReasoningEffort`: `persistent` is a local-only level — Codex manages long
+    // running turns itself, so the fixed effort goes out as `disabled`; unsupported → dropped.
+    let normalize_effort = |val: &str| -> Option<String> {
         let v = val.trim().to_ascii_lowercase();
-        if supported_levels
-            .as_ref()
-            .is_some_and(|lvls| lvls.iter().any(|l| l == &v))
-        {
-            return v;
+        let supports = |lvl: &str| {
+            supported_levels
+                .as_ref()
+                .is_some_and(|lvls| lvls.iter().any(|l| l == lvl))
+        };
+        if v == CODEX_PERSISTENT_LEVEL {
+            return supports(&v).then(|| CODEX_PERSISTENT_WIRE_EFFORT.to_string());
+        }
+        if supports(&v) {
+            return Some(v);
         }
         if responses_lite && (v == "none" || v == "minimal") {
-            return "low".to_string();
+            return Some("low".to_string());
         }
-        if v == "ultra"
-            && supported_levels
-                .as_ref()
-                .is_some_and(|lvls| lvls.iter().any(|l| l == "max"))
-        {
-            return "max".to_string();
+        if v == "ultra" && supports("max") {
+            return Some("max".to_string());
         }
         if v == "max" || v == "ultra" {
-            return "xhigh".to_string();
+            return Some("xhigh".to_string());
         }
-        v
+        Some(v)
     };
 
     let req_effort = obj
@@ -2099,14 +2106,16 @@ pub fn transform_codex_request(
         .and_then(|v| v.as_str().map(str::to_string));
 
     if let Some(Value::Object(r)) = obj.get_mut("reasoning") {
-        if let Some(eff) = r
-            .get("effort")
-            .and_then(Value::as_str)
-            .map(&normalize_effort)
-            .or_else(|| req_effort.as_deref().map(&normalize_effort))
-            .or_else(|| model_effort.map(&normalize_effort))
-        {
-            r.insert("effort".into(), json!(eff));
+        // Reference only normalizes an effort that is already present here.
+        let eff = r.get("effort").and_then(Value::as_str);
+        match eff.and_then(normalize_effort) {
+            Some(eff) => {
+                r.insert("effort".into(), json!(eff));
+            }
+            // `undefined` in the reference: the key is left absent.
+            None => {
+                r.remove("effort");
+            }
         }
         if !responses_lite && !r.contains_key("summary") {
             r.insert("summary".into(), json!("auto"));
@@ -2119,9 +2128,10 @@ pub fn transform_codex_request(
             .as_deref()
             .or(model_effort)
             .unwrap_or(if responses_lite { "medium" } else { "low" });
-        let eff = normalize_effort(eff_raw);
         let mut r = Map::new();
-        r.insert("effort".into(), json!(eff));
+        if let Some(eff) = normalize_effort(eff_raw) {
+            r.insert("effort".into(), json!(eff));
+        }
         if responses_lite {
             r.insert("context".into(), json!("all_turns"));
         } else {
@@ -6968,6 +6978,30 @@ mod tests {
         assert_eq!(cx_body["service_tier"], json!("priority"));
         assert!(cx_body.get("temperature").is_none());
         assert!(cx_body["instructions"].as_str().unwrap().contains("Codex"));
+
+        // `CODEX_PERSISTENT`: `persistent` only ships when the model advertises the level,
+        // and then as the local-only `disabled` wire effort. Unsupported levels drop the key.
+        let mut pers = json!({
+            "model": "gpt-6.3-astra",
+            "input": "hi",
+            "reasoning_effort": "persistent"
+        });
+        let (_, lite) = transform_codex_request("gpt-6.3-astra", &mut pers, &cx_creds);
+        assert!(lite, "gpt-6.3-astra is a responses-lite model");
+        assert_eq!(pers["reasoning"]["effort"], json!("disabled"));
+        assert_eq!(pers["reasoning"]["context"], json!("all_turns"));
+        assert!(pers.get("reasoning_effort").is_none());
+
+        let mut pers_unsupported = json!({
+            "model": "gpt-6-astra",
+            "input": "hi",
+            "reasoning": { "effort": "persistent" }
+        });
+        transform_codex_request("gpt-6-astra", &mut pers_unsupported, &cx_creds);
+        assert!(
+            pers_unsupported["reasoning"].get("effort").is_none(),
+            "persistent must be dropped when the model does not support it"
+        );
         let mut cx_h = IndexMap::new();
         apply_codex_headers(&mut cx_h, &cx_creds, &sid, lite);
         assert_eq!(
