@@ -2477,6 +2477,311 @@ fn oauth_scopes_joined(provider: &str) -> String {
     }
 }
 
+/// `PROJECT_ID` + `LOCAL_PROJECTS` (`src/lib/oauth/providers/antigravity.js`).
+const ANTIGRAVITY_PROJECT_RE: &str = r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$";
+const ANTIGRAVITY_LOCAL_PROJECTS: &[&str] = &[
+    "default-cli-project",
+    "outside-of-project",
+    "agy-sobi-project",
+];
+const ANTIGRAVITY_TIER_RE: &str = r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$";
+const ANTIGRAVITY_TIER_DENIALS: &[&str] = &[
+    "DASHER_USER",
+    "INELIGIBLE_ACCOUNT",
+    "NON_USER_ACCOUNT",
+    "RESTRICTED_AGE",
+    "RESTRICTED_NETWORK",
+    "UNKNOWN_LOCATION",
+    "UNSUPPORTED_CLIENT",
+    "UNSUPPORTED_LOCATION",
+    "VALIDATION_REQUIRED",
+];
+const ANTIGRAVITY_AICODE_SCOPE: &str = "https://www.googleapis.com/auth/aicode";
+const PROJECT_ERROR: &str =
+    "Antigravity did not confirm a valid Google Cloud project. Check your account in Antigravity and sign in again.";
+const ELIGIBILITY_ERROR: &str =
+    "Google did not confirm Antigravity access for this account, plan or region.";
+
+/// `ANTIGRAVITY_CONFIG.eligibilityMode` scope token check (`mapTokens`).
+fn valid_google_email(email: &str) -> bool {
+    static RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").ok());
+    !email.is_empty() && RE.as_ref().is_some_and(|re| re.is_match(email))
+}
+
+fn antigravity_tier_id(tier: &Value) -> String {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(ANTIGRAVITY_TIER_RE).ok());
+    tier.get("id")
+        .and_then(Value::as_str)
+        .filter(|id| RE.as_ref().is_some_and(|re| re.is_match(id)))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// `loginTier(data)` → `(paid, selected)`.
+fn login_tier(data: &Value) -> Result<(String, String), String> {
+    let paid = antigravity_tier_id(
+        data.get("paidTier")
+            .or_else(|| data.get("paid_tier"))
+            .unwrap_or(&Value::Null),
+    );
+    let current = antigravity_tier_id(
+        data.get("currentTier")
+            .or_else(|| data.get("current_tier"))
+            .unwrap_or(&Value::Null),
+    );
+    let Some(allowed) = data
+        .get("allowedTiers")
+        .or_else(|| data.get("allowed_tiers"))
+        .and_then(Value::as_array)
+    else {
+        return Err(ELIGIBILITY_ERROR.into());
+    };
+    let fallback = allowed
+        .iter()
+        .find(|t| {
+            (t.get("isDefault").and_then(Value::as_bool) == Some(true)
+                || t.get("is_default").and_then(Value::as_bool) == Some(true))
+                && !antigravity_tier_id(t).is_empty()
+        })
+        .map(antigravity_tier_id)
+        .unwrap_or_default();
+    let selected = [paid.clone(), current]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    Ok((paid, selected))
+}
+
+/// `readProjectId(data)` — validated, `projects/`-stripped.
+fn read_antigravity_project(data: &Value) -> Result<String, String> {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(ANTIGRAVITY_PROJECT_RE).ok());
+    let project = [
+        "cloudaicompanionProject",
+        "cloudaicompanion_project",
+        "projectId",
+        "project",
+    ]
+    .iter()
+    .find_map(|k| data.get(*k).filter(|v| !v.is_null() && **v != json!("")));
+    let Some(project) = project else {
+        return Ok(String::new());
+    };
+    let value = match project {
+        Value::String(s) => s.clone(),
+        Value::Object(_) => project
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PROJECT_ERROR.to_string())?
+            .to_string(),
+        _ => return Err(PROJECT_ERROR.into()),
+    };
+    let id = value.trim();
+    let id = id
+        .strip_prefix("projects/")
+        .or_else(|| id.strip_prefix("PROJECTS/"))
+        .unwrap_or(id);
+    if !RE.as_ref().is_some_and(|re| re.is_match(id)) || ANTIGRAVITY_LOCAL_PROJECTS.contains(&id) {
+        return Err(PROJECT_ERROR.into());
+    }
+    Ok(id.to_string())
+}
+
+/// `checkEligibility(data, selected)` — only an explicit refusal for a *different* tier is OK.
+fn check_antigravity_eligibility(data: &Value, selected: &str) -> Result<(), String> {
+    if data.get("projectValidationError").is_some()
+        || data.get("project_validation_error").is_some()
+    {
+        return Err(PROJECT_ERROR.into());
+    }
+    static TIER_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(ANTIGRAVITY_TIER_RE).ok());
+    for key in ["ineligibleTiers", "ineligible_tiers"] {
+        let Some(entry) = data.get(key) else {
+            continue;
+        };
+        let Some(list) = entry.as_array() else {
+            return Err(ELIGIBILITY_ERROR.into());
+        };
+        for item in list {
+            let id = item
+                .get("tierId")
+                .or_else(|| item.get("tier_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let reason = item
+                .get("reasonCode")
+                .or_else(|| item.get("reason_code"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let snake_mismatch = item
+                .get("tier_id")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v != id)
+                || item
+                    .get("reason_code")
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v != reason);
+            let ignorable = !selected.is_empty()
+                && TIER_RE.as_ref().is_some_and(|re| re.is_match(id))
+                && id.to_lowercase() != selected.to_lowercase()
+                && ANTIGRAVITY_TIER_DENIALS.contains(&reason)
+                && !snake_mismatch;
+            if !ignorable {
+                return Err(ELIGIBILITY_ERROR.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `loadCodeAssist` request used for the optional project-specific plan lookup.
+#[allow(clippy::too_many_arguments)] // mirrors the reference call shape
+async fn load_antigravity_tier(
+    client: &reqwest::Client,
+    load_ep: &str,
+    access_token: &str,
+    load_ua: &str,
+    metadata: &Value,
+    eligibility_mode: &str,
+    project: Option<&str>,
+) -> Option<Value> {
+    let mut payload = json!({ "metadata": metadata, "mode": eligibility_mode });
+    if let Some(p) = project {
+        payload["cloudaicompanionProject"] = json!(p);
+    }
+    let resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client
+            .post(load_ep)
+            .header("Authorization", format!("Bearer {access_token}"))
+            .header("Content-Type", "application/json")
+            .header("User-Agent", load_ua)
+            .header("x-request-source", "local")
+            .json(&payload)
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+/// `onboardProject(headers, metadata, selected)` — poll the long-running operation.
+async fn onboard_antigravity_project(
+    client: &reqwest::Client,
+    onboard_ep: &str,
+    access_token: &str,
+    load_ua: &str,
+    metadata: &Value,
+    selected: &str,
+) -> Result<String, String> {
+    if selected.is_empty() {
+        return Err(ELIGIBILITY_ERROR.into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut operation: Value = match tokio::time::timeout(
+        Duration::from_secs(15),
+        client
+            .post(onboard_ep)
+            .header("Authorization", format!("Bearer {access_token}"))
+            .header("Content-Type", "application/json")
+            .header("User-Agent", load_ua)
+            .header("x-request-source", "local")
+            .json(&json!({ "tierId": selected, "metadata": metadata }))
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) if r.status().is_success() => r
+            .json::<Value>()
+            .await
+            .map_err(|_| "Invalid Google response during Antigravity project setup.".to_string())?,
+        Ok(Ok(r)) => {
+            return Err(format!(
+                "Antigravity project setup failed (HTTP {}).",
+                r.status()
+            ))
+        }
+        _ => return Err("Antigravity project setup failed.".into()),
+    };
+    while operation.get("done") != Some(&Value::Bool(true)) {
+        let name = operation
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PROJECT_ERROR.to_string())?
+            .to_string();
+        let url = antigravity_operation_url(&name, onboard_ep)?;
+        if Instant::now() > deadline {
+            return Err("Antigravity project setup is still in progress. Try again later.".into());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        operation = match tokio::time::timeout(
+            Duration::from_secs(15),
+            client
+                .get(&url)
+                .header("Authorization", format!("Bearer {access_token}"))
+                .header("User-Agent", load_ua)
+                .header("x-request-source", "local")
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) if r.status().is_success() => r.json::<Value>().await.map_err(|_| {
+                "Invalid Google response during Antigravity project setup.".to_string()
+            })?,
+            Ok(Ok(r)) => {
+                return Err(format!(
+                    "Antigravity project setup failed (HTTP {}).",
+                    r.status()
+                ))
+            }
+            _ => return Err("Antigravity project setup failed.".into()),
+        };
+    }
+    let project_id = read_antigravity_project(operation.get("response").unwrap_or(&Value::Null))?;
+    if project_id.is_empty() {
+        return Err(PROJECT_ERROR.into());
+    }
+    check_antigravity_eligibility(operation.get("response").unwrap_or(&Value::Null), selected)?;
+    Ok(project_id)
+}
+
+/// `operationUrl(name)` — rebuild the LRO URL under `apiVersion`, rejecting traversal.
+fn antigravity_operation_url(name: &str, onboard_ep: &str) -> Result<String, String> {
+    static SEGMENT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[\w.:~-]+$").ok());
+    if name.len() > 512 {
+        return Err(PROJECT_ERROR.into());
+    }
+    let api_version = crate::registry::oauth_config("antigravity")
+        .and_then(|o| o.get("apiVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("v1internal");
+    let mut parts: Vec<&str> = name.trim_start_matches('/').split('/').collect();
+    if parts.first() == Some(&api_version) {
+        parts.remove(0);
+    }
+    let bad = parts.is_empty()
+        || parts[0] == api_version
+        || parts.iter().any(|p| {
+            *p == "." || *p == ".." || !SEGMENT_RE.as_ref().is_some_and(|re| re.is_match(p))
+        });
+    if bad {
+        return Err(PROJECT_ERROR.into());
+    }
+    let base = url::Url::parse(onboard_ep).map_err(|_| PROJECT_ERROR.to_string())?;
+    let origin = format!(
+        "{}://{}{}",
+        base.scheme(),
+        base.host_str().unwrap_or_default(),
+        base.port().map(|p| format!(":{p}")).unwrap_or_default()
+    );
+    Ok(format!("{origin}/{api_version}/{}", parts.join("/")))
+}
+
 fn oauth_platform_enum() -> i32 {
     if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") {
@@ -2573,7 +2878,7 @@ fn provider_flow_info(provider: &str) -> Option<(&'static str, Option<u16>, &'st
         "google-ai-plan" => ("authorization_code_pkce", None, "/callback", 32),
         "gitlab" => ("authorization_code_pkce", None, "/callback", 32),
         "gemini-cli" => ("authorization_code", None, "/callback", 32),
-        "antigravity" => ("authorization_code", None, "/callback", 32),
+        "antigravity" => ("authorization_code_pkce", None, "/callback", 32),
         "iflow" => ("authorization_code", None, "/callback", 32),
         "cline" => ("authorization_code", None, "/callback", 32),
         "clinepass" => ("authorization_code", None, "/callback", 32),
@@ -2904,6 +3209,11 @@ async fn generate_auth_data(
                         ("state", &final_state),
                         ("access_type", "offline"),
                         ("prompt", "consent"),
+                        ("code_challenge", &code_challenge),
+                        (
+                            "code_challenge_method",
+                            oauth_str("antigravity", "codeChallengeMethod").unwrap_or("S256"),
+                        ),
                     ],
                 )?)
             }
@@ -3858,6 +4168,7 @@ async fn exchange_tokens(
                         ("client_id", ANTIGRAVITY_CLIENT_ID),
                         ("client_secret", ANTIGRAVITY_CLIENT_SECRET),
                         ("code", code),
+                        ("code_verifier", code_verifier),
                         ("redirect_uri", redirect_uri),
                     ])
                     .send(),
@@ -3874,6 +4185,21 @@ async fn exchange_tokens(
                 .get("access_token")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            // `exchangeToken` validation: offline access and a sane lifetime are mandatory.
+            let lifespan_ok = tok
+                .get("expires_in")
+                .and_then(Value::as_i64)
+                .is_some_and(|n| (1..=86_400).contains(&n));
+            let rt_ok = tok
+                .get("refresh_token")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if at.trim().is_empty() || !rt_ok || !lifespan_ok {
+                return Err(
+                    "Google did not return valid offline access. Sign in again and approve access."
+                        .into(),
+                );
+            }
             let load_ua = oauth_str("antigravity", "loadCodeAssistUserAgent")
                 .unwrap_or("antigravity/hub/2.33.0 darwin/arm64");
             let metadata = json!({
@@ -3886,35 +4212,65 @@ async fn exchange_tokens(
                 oauth_str("antigravity", "userInfoUrl")
                     .unwrap_or("https://www.googleapis.com/oauth2/v1/userinfo")
             );
-            let email = if let Ok(Ok(r)) = tokio::time::timeout(
-                Duration::from_secs(15),
-                client
-                    .get(&user_info_url)
-                    .header("Authorization", format!("Bearer {at}"))
-                    .header("x-request-source", "local")
-                    .send(),
-            )
-            .await
-            {
-                if r.status().is_success() {
-                    r.json::<Value>()
-                        .await
-                        .ok()
-                        .and_then(|u| u.get("email").and_then(Value::as_str).map(str::to_string))
-                } else {
-                    None
+            let user_body: Option<Value> = {
+                let r = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    client
+                        .get(&user_info_url)
+                        .header("Authorization", format!("Bearer {at}"))
+                        .header("x-request-source", "local")
+                        .send(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
+                match r {
+                    Some(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+                    _ => None,
                 }
-            } else {
-                None
+            };
+            let user_body = user_body.ok_or_else(|| {
+                "Antigravity requires a verified Google account and email address.".to_string()
+            })?;
+            let email = user_body
+                .get("email")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let subject = user_body
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let email_ok = user_body.get("verified_email").and_then(Value::as_bool) == Some(true)
+                && valid_google_email(&email);
+            if !email_ok
+                || subject.is_empty()
+                || !subject.chars().all(|c| c.is_ascii_digit())
+                || subject.len() > 128
+            {
+                return Err(
+                    "Antigravity requires a verified Google account and email address.".into(),
+                );
+            }
+            let binding = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(format!("antigravity-google-subject:{subject}").as_bytes());
+                h.finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
             };
 
             let load_ep = oauth_str("antigravity", "loadCodeAssistEndpoint")
                 .unwrap_or("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist");
             let onboard_ep = oauth_str("antigravity", "onboardUserEndpoint")
                 .unwrap_or("https://cloudcode-pa.googleapis.com/v1internal:onboardUser");
-            let mut project_id = String::new();
-            let mut tier_id = "legacy-tier".to_string();
-            if let Ok(Ok(r)) = tokio::time::timeout(
+            let eligibility_mode =
+                oauth_str("antigravity", "eligibilityMode").unwrap_or("FULL_ELIGIBILITY_CHECK");
+
+            let first = match tokio::time::timeout(
                 Duration::from_secs(15),
                 client
                     .post(load_ep)
@@ -3922,74 +4278,66 @@ async fn exchange_tokens(
                     .header("Content-Type", "application/json")
                     .header("User-Agent", load_ua)
                     .header("x-request-source", "local")
-                    .json(&json!({ "metadata": metadata }))
+                    .json(&json!({ "metadata": metadata, "mode": eligibility_mode }))
                     .send(),
             )
             .await
             {
-                if r.status().is_success() {
-                    if let Ok(d) = r.json::<Value>().await {
-                        project_id = d
-                            .get("cloudaicompanionProject")
-                            .and_then(|p| p.get("id").or(Some(p)))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        if let Some(tiers) = d.get("allowedTiers").and_then(Value::as_array) {
-                            for t in tiers {
-                                if t.get("isDefault") == Some(&Value::Bool(true)) {
-                                    if let Some(id) = t.get("id").and_then(Value::as_str) {
-                                        tier_id = id.trim().to_string();
-                                        break;
-                                    }
-                                }
-                            }
+                Ok(Ok(r)) if r.status().is_success() => r.json::<Value>().await.ok(),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                "Google did not confirm Antigravity access for this account, plan or region."
+                    .to_string()
+            })?;
+            let (paid, tier_id) = login_tier(&first)?;
+            check_antigravity_eligibility(&first, &tier_id)?;
+
+            let mut project_id = read_antigravity_project(&first)?;
+            if project_id.is_empty() {
+                project_id = onboard_antigravity_project(
+                    &client, onboard_ep, at, load_ua, &metadata, &tier_id,
+                )
+                .await?;
+            } else if paid.is_empty() {
+                // Some accounts only return their plan on a project-specific lookup.
+                if let Some(confirmed) = load_antigravity_tier(
+                    &client,
+                    load_ep,
+                    at,
+                    load_ua,
+                    &metadata,
+                    eligibility_mode,
+                    Some(&project_id),
+                )
+                .await
+                {
+                    let confirmed_tier = {
+                        let t = login_tier(&confirmed)?.1;
+                        if t.is_empty() {
+                            tier_id.clone()
+                        } else {
+                            t
                         }
+                    };
+                    if confirmed_tier != tier_id {
+                        check_antigravity_eligibility(&first, &confirmed_tier)?;
+                    }
+                    check_antigravity_eligibility(&confirmed, &confirmed_tier)?;
+                    let confirmed_id = read_antigravity_project(&confirmed)?;
+                    if !confirmed_id.is_empty() && confirmed_id != project_id {
+                        return Err(PROJECT_ERROR.into());
                     }
                 }
             }
 
-            if project_id.is_empty() {
-                for _attempt in 0..5 {
-                    let r = tokio::time::timeout(
-                        Duration::from_secs(15),
-                        client
-                            .post(onboard_ep)
-                            .header("Authorization", format!("Bearer {at}"))
-                            .header("Content-Type", "application/json")
-                            .header("User-Agent", load_ua)
-                            .header("x-request-source", "local")
-                            .json(&json!({ "tier_id": tier_id, "metadata": metadata }))
-                            .send(),
-                    )
-                    .await;
-                    match r {
-                        Ok(Ok(resp)) if resp.status().is_success() => {
-                            if let Ok(res_json) = resp.json::<Value>().await {
-                                if res_json.get("done") == Some(&Value::Bool(true)) {
-                                    project_id = res_json
-                                        .get("response")
-                                        .and_then(|x| x.get("cloudaicompanionProject"))
-                                        .and_then(|p| p.get("id").or(Some(p)))
-                                        .and_then(Value::as_str)
-                                        .map(str::trim)
-                                        .unwrap_or("")
-                                        .to_string();
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(Ok(resp)) => {
-                            let s = resp.status().as_u16();
-                            if s != 429 && s < 500 {
-                                break;
-                            }
-                        }
-                        _ => break,
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-            }
+            let scope = tok.get("scope").and_then(Value::as_str).unwrap_or("");
+            let aicode_granted = scope
+                .split_whitespace()
+                .any(|s| s == ANTIGRAVITY_AICODE_SCOPE);
+            let mut psd = Map::new();
+            psd.insert("antigravityAccountBinding".into(), json!(binding));
+            psd.insert("aicodeScopeGranted".into(), json!(aicode_granted));
 
             let mut m = Map::new();
             m.insert("accessToken".into(), json!(at));
@@ -4002,10 +4350,9 @@ async fn exchange_tokens(
             if let Some(sc) = tok.get("scope") {
                 m.insert("scope".into(), sc.clone());
             }
-            if let Some(em) = email {
-                m.insert("email".into(), json!(em));
-            }
+            m.insert("email".into(), json!(email));
             m.insert("projectId".into(), json!(project_id));
+            m.insert("providerSpecificData".into(), Value::Object(psd));
             Ok(m)
         }
         "google-ai-plan" => {
@@ -8923,6 +9270,88 @@ pub async fn oauth_action_post(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_project_and_tier_validation() {
+        // `readProjectId` strips `projects/` and rejects local sentinels.
+        assert_eq!(
+            read_antigravity_project(&json!({ "cloudaicompanionProject": "projects/my-proj-1" }))
+                .unwrap(),
+            "my-proj-1"
+        );
+        assert_eq!(
+            read_antigravity_project(&json!({ "cloudaicompanionProject": { "id": "my-proj-2" } }))
+                .unwrap(),
+            "my-proj-2"
+        );
+        assert_eq!(read_antigravity_project(&json!({})).unwrap(), "");
+        assert!(read_antigravity_project(&json!({ "project": "default-cli-project" })).is_err());
+        assert!(read_antigravity_project(&json!({ "project": "Bad_Project" })).is_err());
+        // Non-string, non-object project is a hard error, not "missing".
+        assert!(read_antigravity_project(&json!({ "project": 7 })).is_err());
+
+        // `loginTier` prefers paidTier, then currentTier, then the default allowed tier.
+        let paid = json!({
+            "paidTier": { "id": "tier-paid" },
+            "currentTier": { "id": "tier-cur" },
+            "allowedTiers": [{ "id": "tier-def", "isDefault": true }],
+        });
+        assert_eq!(
+            login_tier(&paid).unwrap(),
+            ("tier-paid".into(), "tier-paid".into())
+        );
+        let free = json!({
+            "allowedTiers": [{ "id": "tier-def", "is_default": true }],
+        });
+        assert_eq!(
+            login_tier(&free).unwrap(),
+            (String::new(), "tier-def".into())
+        );
+        // Missing `allowedTiers` is an eligibility failure.
+        assert!(login_tier(&json!({ "paidTier": { "id": "x-y" } })).is_err());
+
+        // Only a refusal for a *different*, understood tier is ignorable.
+        let other_tier = json!({
+            "ineligibleTiers": [
+                { "tierId": "tier-a", "reasonCode": "DASHER_USER" }
+            ]
+        });
+        assert!(check_antigravity_eligibility(&other_tier, "tier-b").is_ok());
+        assert!(check_antigravity_eligibility(&other_tier, "tier-a").is_err());
+        assert!(check_antigravity_eligibility(&other_tier, "").is_err());
+        let unknown_reason = json!({
+            "ineligibleTiers": [{ "tierId": "tier-a", "reasonCode": "SOMETHING_ELSE" }]
+        });
+        assert!(check_antigravity_eligibility(&unknown_reason, "tier-b").is_err());
+        // Snake/camel mismatch inside one entry is a malformed payload.
+        let mixed = json!({
+            "ineligibleTiers": [
+                { "tierId": "tier-a", "tier_id": "tier-z", "reasonCode": "DASHER_USER" }
+            ]
+        });
+        assert!(check_antigravity_eligibility(&mixed, "tier-b").is_err());
+        assert!(
+            check_antigravity_eligibility(&json!({ "projectValidationError": 1 }), "t").is_err()
+        );
+    }
+
+    #[test]
+    fn antigravity_operation_url_stays_under_api_version() {
+        let base = "https://cloudcode-pa.googleapis.com/v1internal:onboardUser";
+        assert_eq!(
+            antigravity_operation_url("v1internal/operations/abc", base).unwrap(),
+            "https://cloudcode-pa.googleapis.com/v1internal/operations/abc"
+        );
+        assert_eq!(
+            antigravity_operation_url("/operations/abc", base).unwrap(),
+            "https://cloudcode-pa.googleapis.com/v1internal/operations/abc"
+        );
+        // Traversal, empty and version-prefixed-twice names are rejected.
+        assert!(antigravity_operation_url("operations/../secret", base).is_err());
+        assert!(antigravity_operation_url("", base).is_err());
+        assert!(antigravity_operation_url("v1internal/v1internal/x", base).is_err());
+        assert!(antigravity_operation_url(&"a".repeat(600), base).is_err());
+    }
 
     #[test]
     fn x25519_rfc7748_test_vector() {

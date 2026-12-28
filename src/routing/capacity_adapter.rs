@@ -511,101 +511,427 @@ pub fn augment_models_with_capacity_adapter(
     (res.models, res.adapter_models)
 }
 
-/// Estimate block length matching `blockLength(content)` in `capacityAdapter.js:109-115`:
-/// text blocks count by characters; non-text blocks (e.g. base64 images) count as 50 chars
-/// so binary media payloads do not blow away conversation history.
+/// `valueLength(val)` — characters of a string, block length of an array, serialized length of an
+/// object.
 fn value_char_len(v: &Value) -> usize {
     match v {
         Value::String(s) => s.chars().count(),
-        Value::Array(arr) => arr
+        Value::Array(_) => block_char_len(v),
+        Value::Object(_) => serde_json::to_string(v)
+            .map(|s| s.chars().count())
+            .unwrap_or(50),
+        _ => 0,
+    }
+}
+
+/// `blockLength(content)` — text counts by characters, tool payloads by their arguments, and
+/// non-text blocks (e.g. base64 images) as 50 chars so media does not blow away history.
+fn block_char_len(content: &Value) -> usize {
+    match content {
+        Value::String(s) => s.chars().count(),
+        Value::Array(blocks) => blocks
             .iter()
             .map(|b| {
-                b.get("text")
-                    .and_then(Value::as_str)
-                    .map(|t| t.chars().count())
-                    .unwrap_or(50)
+                let Some(obj) = b.as_object() else {
+                    return 0;
+                };
+                if let Some(text) = obj.get("text").and_then(Value::as_str) {
+                    return text.chars().count();
+                }
+                let name_len = |k: &str| {
+                    obj.get(k)
+                        .and_then(Value::as_str)
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0)
+                };
+                match obj.get("type").and_then(Value::as_str) {
+                    Some("tool_use") => name_len("name") + value_char_len(&obj["input"]),
+                    Some("tool_result") => value_char_len(&obj["content"]),
+                    _ => {
+                        if let Some(fc) = obj.get("functionCall") {
+                            name_len("functionCall")
+                                + fc.get("name")
+                                    .and_then(Value::as_str)
+                                    .map_or(0, |s| s.chars().count())
+                                + value_char_len(fc.get("args").unwrap_or(&Value::Null))
+                        } else if let Some(fr) = obj.get("functionResponse") {
+                            name_len("functionResponse")
+                                + fr.get("name")
+                                    .and_then(Value::as_str)
+                                    .map_or(0, |s| s.chars().count())
+                                + value_char_len(fr.get("response").unwrap_or(&Value::Null))
+                        } else {
+                            50
+                        }
+                    }
+                }
             })
             .sum(),
         _ => 0,
     }
 }
 
-/// Trim middle conversation turns when routing to a smaller capacity-adapter model
-/// (`stripHistoryForContext`). Preserves system messages, up to 6 head turns, and the trailing user turn.
-pub fn strip_history_for_context(body: Value, context_window: Option<u64>) -> Value {
-    let ctx_tokens = context_window.filter(|&c| c > 0).unwrap_or(200_000);
-    let budget_chars = ((ctx_tokens as f64) * CONTEXT_BUDGET_RATIO) as usize * CHARS_PER_TOKEN;
-
-    let key = if body.get("messages").and_then(Value::as_array).is_some() {
-        "messages"
-    } else if body.get("input").and_then(Value::as_array).is_some() {
-        "input"
-    } else if body.get("contents").and_then(Value::as_array).is_some() {
-        "contents"
-    } else {
-        return body;
+/// `itemLength(m)` — content/parts plus tool-call, Responses and reasoning-summary payloads.
+fn item_char_len(m: &Value) -> usize {
+    let Some(obj) = m.as_object() else {
+        return 0;
     };
-
-    let Some(items) = body.get(key).and_then(Value::as_array) else {
-        return body;
-    };
-    if items.is_empty() {
-        return body;
-    }
-
-    let mut system_msgs: Vec<Value> = Vec::new();
-    let mut non_system: Vec<Value> = Vec::new();
-    for item in items {
-        let role = item.get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "system" || role == "developer" {
-            system_msgs.push(item.clone());
-        } else {
-            non_system.push(item.clone());
+    let mut len = block_char_len(
+        obj.get("content")
+            .or_else(|| obj.get("parts"))
+            .unwrap_or(&Value::Null),
+    );
+    if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
+        for tc in calls {
+            let Some(f) = tc.get("function") else {
+                continue;
+            };
+            len += f
+                .get("name")
+                .and_then(Value::as_str)
+                .map_or(0, |s| s.chars().count());
+            len += value_char_len(f.get("arguments").unwrap_or(&Value::Null));
         }
     }
-    if non_system.is_empty() {
+    match obj.get("type").and_then(Value::as_str) {
+        Some("function_call" | "custom_tool_call") => {
+            len += obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map_or(0, |s| s.chars().count());
+            len += value_char_len(
+                obj.get("arguments")
+                    .or_else(|| obj.get("input"))
+                    .unwrap_or(&Value::Null),
+            );
+        }
+        Some("function_call_output" | "custom_tool_call_output") => {
+            len += value_char_len(obj.get("output").unwrap_or(&Value::Null));
+        }
+        Some("reasoning") => {
+            len += block_char_len(obj.get("summary").unwrap_or(&Value::Null));
+        }
+        _ => {}
+    }
+    len
+}
+
+fn is_system_item(m: &Value) -> bool {
+    matches!(
+        m.get("role").and_then(Value::as_str),
+        Some("system" | "developer")
+    )
+}
+
+fn is_assistant_item(m: &Value) -> bool {
+    matches!(
+        m.get("role").and_then(Value::as_str),
+        Some("assistant" | "model")
+    ) || matches!(
+        m.get("type").and_then(Value::as_str),
+        Some("function_call" | "custom_tool_call" | "reasoning")
+    )
+}
+
+fn is_tool_call_item(m: &Value) -> bool {
+    let Some(obj) = m.as_object() else {
+        return false;
+    };
+    let is_assistant = obj.get("role").and_then(Value::as_str) == Some("assistant");
+    if is_assistant
+        && obj
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    {
+        return true;
+    }
+    if matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("function_call" | "custom_tool_call")
+    ) {
+        return true;
+    }
+    if is_assistant
+        && obj
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|a| {
+                a.iter()
+                    .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+            })
+    {
+        return true;
+    }
+    obj.get("role").and_then(Value::as_str) == Some("model")
+        && obj
+            .get("parts")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|p| p.get("functionCall").is_some()))
+}
+
+fn is_tool_result_item(m: &Value) -> bool {
+    let Some(obj) = m.as_object() else {
+        return false;
+    };
+    if matches!(
+        obj.get("role").and_then(Value::as_str),
+        Some("tool" | "function")
+    ) {
+        return true;
+    }
+    if matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("function_call_output" | "custom_tool_call_output")
+    ) {
+        return true;
+    }
+    let has_block = |key: &str, pred: &dyn Fn(&Value) -> bool| {
+        obj.get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(pred))
+    };
+    if obj.get("role").and_then(Value::as_str) == Some("user")
+        && has_block("content", &|b| {
+            b.get("type").and_then(Value::as_str) == Some("tool_result")
+        })
+    {
+        return true;
+    }
+    obj.get("role").and_then(Value::as_str) == Some("user")
+        && has_block("parts", &|p| p.get("functionResponse").is_some())
+}
+
+fn tool_call_ids(m: &Value) -> Vec<String> {
+    let Some(obj) = m.as_object() else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    let push = |v: &Value, ids: &mut Vec<String>| {
+        if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+            ids.push(s.to_string());
+        }
+    };
+    if obj.get("role").and_then(Value::as_str) == Some("assistant") {
+        if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
+            for tc in calls {
+                push(tc.get("id").unwrap_or(&Value::Null), &mut ids);
+            }
+        }
+        if let Some(blocks) = obj.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    push(b.get("id").unwrap_or(&Value::Null), &mut ids);
+                }
+            }
+        }
+    }
+    if matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("function_call" | "custom_tool_call")
+    ) {
+        push(obj.get("call_id").unwrap_or(&Value::Null), &mut ids);
+    }
+    ids
+}
+
+fn tool_result_ids(m: &Value) -> Vec<String> {
+    let Some(obj) = m.as_object() else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    if obj.get("role").and_then(Value::as_str) == Some("tool") {
+        if let Some(s) = obj.get("tool_call_id").and_then(Value::as_str) {
+            ids.push(s.to_string());
+        }
+    }
+    if matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("function_call_output" | "custom_tool_call_output")
+    ) {
+        if let Some(s) = obj.get("call_id").and_then(Value::as_str) {
+            ids.push(s.to_string());
+        }
+    }
+    if obj.get("role").and_then(Value::as_str) == Some("user") {
+        if let Some(blocks) = obj.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    if let Some(s) = b.get("tool_use_id").and_then(Value::as_str) {
+                        ids.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Trim history to fit a smaller context window by dropping the MIDDLE
+/// (`stripHistoryForContext`). Keeps system messages, the trailing user run that carries the
+/// media the switch happened for, and the tool calls that run answers, so upstreams never see
+/// orphaned tool results.
+pub fn strip_history_for_context(body: Value, context_window: Option<u64>) -> Value {
+    let ctx_tokens = context_window.filter(|&c| c > 0).unwrap_or(200_000);
+    let budget_chars = (ctx_tokens as f64 * CONTEXT_BUDGET_RATIO) as usize * CHARS_PER_TOKEN;
+
+    let key = ["messages", "input", "contents"]
+        .into_iter()
+        .find(|k| body.get(k).and_then(Value::as_array).is_some());
+    let Some(key) = key else {
+        return body;
+    };
+    let Some(items) = body
+        .get(key)
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        return body;
+    };
+
+    let (system_msgs, rest): (Vec<Value>, Vec<Value>) =
+        items.iter().cloned().partition(is_system_item);
+    if rest.is_empty() {
         return body;
     }
 
-    let tail_len = trailing_user_items(&non_system).len();
-    let split_at = non_system.len().saturating_sub(tail_len);
-    let older = &non_system[..split_at];
-    let tail = &non_system[split_at..];
+    let base_chars = value_char_len(body.get("instructions").unwrap_or(&Value::Null))
+        + value_char_len(body.get("system").unwrap_or(&Value::Null));
+    let sum_len = |it: &[Value]| it.iter().map(item_char_len).sum::<usize>();
+    let system_chars = sum_len(&system_msgs);
+    if base_chars + system_chars + sum_len(&rest) <= budget_chars {
+        return body;
+    }
+
+    // Trailing run after the last assistant turn is the current user turn.
+    let mut tail_start = rest.len() - 1;
+    while !is_assistant_item(&rest[tail_start]) {
+        if tail_start == 0 {
+            break;
+        }
+        tail_start -= 1;
+    }
+    tail_start += 1;
+
+    // Keep the tool calls the trailing run answers so no tool output is orphaned.
+    if rest[tail_start..].iter().any(is_tool_result_item) {
+        let mut needed: HashSet<String> = HashSet::new();
+        let mut idless_result = false;
+        for item in &rest[tail_start..] {
+            if !is_tool_result_item(item) {
+                continue;
+            }
+            let ids = tool_result_ids(item);
+            if ids.is_empty() {
+                idless_result = true;
+            }
+            needed.extend(ids);
+        }
+        let mut satisfied: HashSet<String> = HashSet::new();
+        let mut absorbed_call = false;
+        let absorb = |item: &Value,
+                      needed: &mut HashSet<String>,
+                      satisfied: &mut HashSet<String>,
+                      absorbed_call: &mut bool| {
+            if is_tool_call_item(item) {
+                *absorbed_call = true;
+            }
+            for id in tool_call_ids(item) {
+                satisfied.insert(id.clone());
+                needed.remove(&id);
+            }
+            for id in tool_result_ids(item) {
+                if !satisfied.contains(&id) {
+                    needed.insert(id);
+                }
+            }
+        };
+        while tail_start > 0 && is_assistant_item(&rest[tail_start - 1]) {
+            tail_start -= 1;
+            absorb(
+                &rest[tail_start],
+                &mut needed,
+                &mut satisfied,
+                &mut absorbed_call,
+            );
+        }
+        while tail_start > 0 && (!needed.is_empty() || (idless_result && !absorbed_call)) {
+            tail_start -= 1;
+            absorb(
+                &rest[tail_start],
+                &mut needed,
+                &mut satisfied,
+                &mut absorbed_call,
+            );
+        }
+        while tail_start > 0
+            && rest[tail_start - 1].get("type").and_then(Value::as_str) == Some("reasoning")
+        {
+            tail_start -= 1;
+        }
+    }
+
+    let tail = &rest[tail_start..];
+    let older = &rest[..tail_start];
     if older.is_empty() {
         return body;
     }
 
-    let msg_len = |m: &Value| -> usize {
-        m.get("content")
-            .or_else(|| m.get("parts"))
-            .map(value_char_len)
-            .unwrap_or(0)
-    };
-
-    let mut total: usize =
-        system_msgs.iter().map(msg_len).sum::<usize>() + tail.iter().map(msg_len).sum::<usize>();
-
-    let head_keep = older.len().min(HEAD_KEEP_TURNS);
-    let mut head: Vec<Value> = older[..head_keep].to_vec();
-    total += head.iter().map(msg_len).sum::<usize>();
-
-    while total > budget_chars && !head.is_empty() {
-        if let Some(dropped) = head.pop() {
-            total = total.saturating_sub(msg_len(&dropped));
+    // Group older items into atomic units so tool calls stay paired with their results.
+    let mut units: Vec<Vec<Value>> = Vec::new();
+    let mut idx = 0;
+    while idx < older.len() {
+        if is_assistant_item(&older[idx]) {
+            let mut unit = Vec::new();
+            let mut has_tool_call = false;
+            while idx < older.len() && is_assistant_item(&older[idx]) {
+                has_tool_call |= is_tool_call_item(&older[idx]);
+                unit.push(older[idx].clone());
+                idx += 1;
+            }
+            if has_tool_call {
+                while idx < older.len() && is_tool_result_item(&older[idx]) {
+                    unit.push(older[idx].clone());
+                    idx += 1;
+                }
+            }
+            units.push(unit);
+        } else {
+            units.push(vec![older[idx].clone()]);
+            idx += 1;
         }
     }
 
+    // Keep the first HEAD_KEEP messages verbatim, trimming further only if that still overflows.
+    let mut head_units: Vec<Vec<Value>> = Vec::new();
+    let mut head_count = 0;
+    for unit in units {
+        if head_count >= HEAD_KEEP_TURNS {
+            break;
+        }
+        head_count += unit.len();
+        head_units.push(unit);
+    }
+
+    let mut total = base_chars + system_chars + sum_len(tail);
+    total += head_units.iter().map(|u| sum_len(u)).sum::<usize>();
+    while total > budget_chars && !head_units.is_empty() {
+        if let Some(dropped) = head_units.pop() {
+            total = total.saturating_sub(sum_len(&dropped));
+        }
+    }
+
+    let head: Vec<Value> = head_units.into_iter().flatten().collect();
     if head.len() == older.len() {
         return body;
     }
-    let mut next_arr = Vec::with_capacity(system_msgs.len() + head.len() + tail.len());
-    next_arr.extend(system_msgs);
-    next_arr.extend(head);
-    next_arr.extend_from_slice(tail);
+    let mut next: Vec<Value> = system_msgs;
+    next.extend(head);
+    next.extend_from_slice(tail);
 
     let mut next_body = body;
     if let Some(obj) = next_body.as_object_mut() {
-        obj.insert(key.to_string(), json!(next_arr));
+        obj.insert(key.to_string(), json!(next));
     }
     next_body
 }
@@ -687,6 +1013,47 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["role"], json!("system"));
         assert_eq!(msgs[1]["content"], json!("latest question"));
+    }
+
+    #[test]
+    fn strip_history_keeps_tool_calls_paired_with_their_results() {
+        let big = "x".repeat(2000);
+        // OpenAI: trailing tool result must keep its assistant tool_calls message.
+        let body = json!({
+            "messages": [
+                { "role": "system", "content": "sys" },
+                { "role": "user", "content": big },
+                { "role": "assistant", "content": big },
+                { "role": "user", "content": big },
+                { "role": "assistant", "content": null, "tool_calls": [
+                    { "id": "call_1", "type": "function",
+                      "function": { "name": "view_image", "arguments": "{}" } }
+                ]},
+                { "role": "tool", "tool_call_id": "call_1", "content": "img" }
+            ]
+        });
+        // 500 tokens * 0.8 * 4 = 1600 chars: the whole older prefix must go, tail stays paired.
+        let trimmed = strip_history_for_context(body, Some(500));
+        let msgs = trimmed["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "{msgs:?}");
+        assert_eq!(msgs[0]["role"], json!("system"));
+        assert_eq!(msgs[1]["tool_calls"][0]["id"], json!("call_1"));
+        assert_eq!(msgs[2]["role"], json!("tool"));
+
+        // Responses API: head units are dropped from the end (closest to the middle) first, so
+        // only the trailing user message survives this budget.
+        let responses = json!({
+            "input": [
+                { "type": "message", "role": "user", "content": big },
+                { "type": "message", "role": "assistant", "content": big },
+                { "type": "reasoning", "summary": [{ "text": big }] },
+                { "type": "message", "role": "user", "content": "now?" }
+            ]
+        });
+        let trimmed = strip_history_for_context(responses, Some(500));
+        let items = trimmed["input"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["content"], json!("now?"));
     }
 
     #[test]

@@ -243,13 +243,14 @@ fn apply_patch(existing: &Connection, patch: &Map<String, Value>) -> Connection 
     Connection::from_value(&v)
 }
 
-/// `resetHealthStateOnActivation(existing, patch)`.
+/// `resetHealthStateOnActivation(existing, patch)`. Errors when a reactivated Antigravity OAuth
+/// connection is re-signed into a different Google account.
 fn reset_health_state_on_activation(
     existing: &Connection,
     patch: &Map<String, Value>,
-) -> Map<String, Value> {
+) -> Result<Map<String, Value>, DbError> {
     if patch.get("testStatus").and_then(Value::as_str) != Some("active") {
-        return patch.clone();
+        return Ok(patch.clone());
     }
     let mut normalized = patch.clone();
     normalized.insert("testStatus".into(), json!("active"));
@@ -265,7 +266,50 @@ fn reset_health_state_on_activation(
     for (k, _) in existing.lock_keys() {
         normalized.insert(k.clone(), Value::Null);
     }
-    normalized
+
+    // Both OAuth reconnection and a duplicate sign-in activate the row inside this transaction.
+    if existing.provider == "antigravity"
+        && normalized.get("authType").and_then(Value::as_str) == Some("oauth")
+    {
+        let patch_psd = normalized
+            .get("providerSpecificData")
+            .and_then(Value::as_object);
+        if let Some(patch_binding) = patch_psd
+            .and_then(|p| p.get("antigravityAccountBinding"))
+            .and_then(Value::as_str)
+        {
+            let existing_psd = existing.provider_specific_data();
+            let existing_binding = existing_psd
+                .get("antigravityAccountBinding")
+                .and_then(Value::as_str);
+            let same_account = match existing_binding {
+                Some(b) => b == patch_binding,
+                None => {
+                    let patch_email = normalized
+                        .get("email")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_lowercase())
+                        .unwrap_or_default();
+                    existing.email.as_deref().map(|s| s.trim().to_lowercase()) == Some(patch_email)
+                }
+            };
+            if !same_account {
+                return Err(DbError::Conflict {
+                    code: "ANTIGRAVITY_ACCOUNT_MISMATCH",
+                    message: "Sign in with the original Google account or add a separate Antigravity connection.".into(),
+                    existing_id: None,
+                });
+            }
+            let mut merged = existing_psd.clone();
+            if let Some(p) = patch_psd {
+                for (k, v) in p {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            normalized.insert("providerSpecificData".into(), Value::Object(merged));
+        }
+    }
+    Ok(normalized)
 }
 
 fn reorder_in_tx(conn: &rusqlite::Connection, provider: &str) -> Result<(), DbError> {
@@ -372,7 +416,7 @@ impl Db {
                 let Some(existing) = get_by_id(&tx, &id)? else {
                     return Ok((None, None));
                 };
-                let normalized = reset_health_state_on_activation(&existing, &patch);
+                let normalized = reset_health_state_on_activation(&existing, &patch)?;
                 let mut merged = apply_patch(&existing, &normalized);
                 if merged.id.is_empty() {
                     merged.id = existing.id.clone();
@@ -490,7 +534,7 @@ impl Db {
                         existing_id: Some(existing.id.clone()),
                     });
                 }
-                let normalized = reset_health_state_on_activation(&existing, &data);
+                let normalized = reset_health_state_on_activation(&existing, &data)?;
                 let mut merged = apply_patch(&existing, &normalized);
                 merged.updated_at = now.clone();
                 upsert(&tx, &merged)?;
