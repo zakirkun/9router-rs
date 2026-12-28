@@ -10,7 +10,7 @@
 
 > **Completed:** All **P0** (7 security defects + 15 runtime-breaking bugs), **P1** (native Rust MITM HTTPS/H2 SNI proxy & cert manager, Cloudflare Quick Tunnel / Tailscale Funnel / Headroom supervisor, `models.dev` catalog sync + runtime capability/pricing overrides, all 11 missing pure-HTTP/RPC executors, live quota circuit breakers / out-of-band recovery / Gemini 4 long decode / boot-shutdown orchestration), **P2** (all 31+ live provider quota fetchers, all 10 live `*Models.js` catalogs & provider probes, complete image/TTS/STT/search/fetch/video adapters, full multimodal Gemini native routing, SQLite `thoughtSignatureStore`, Headroom `/v1/compress` runtime compression, and all partial executor/translator gaps), and **P3** (all 10 CLI `connect`/`show` tools, `xai video` polling + MP4 download, root launcher `-n`/`-l`/PID takeover, and SvelteKit frontend fixes).
 >
-> **Remaining Boundary (P4 only):** Environment-gated external drivers outside a single `#![forbid(unsafe_code)]` Rust binary (Playwright headless Chromium, `wreq-js` TLS ClientHello forging, `devin-cli` subprocess, in-process JS `pxpipe`, AWS SDK INI/SSO/STS/IMDS, OS desktop tray/self-updater/cloud sync, and interactive CLI TUI menus).
+> **Remaining Boundary (P4 only):** Environment-gated external drivers outside a single `#![forbid(unsafe_code)]` Rust binary (Playwright headless Chromium, `wreq-js` TLS ClientHello forging, `devin-cli` subprocess, in-process JS `pxpipe`, AWS SDK INI/SSO/STS/IMDS, and OS desktop tray/cloud sync).
 
 | Reference Area | Ref Files | Complete / Parity | Partial / Ref-Inherited | Remaining (P4 External Driver / Env-Gated) |
 |---|---:|---:|---:|---:|
@@ -21,11 +21,11 @@
 | `open-sse/services/**` (incl. 27 `usage/*`) | 70 | 62 | 0 | 8 *(Playwright browser/webLogin)* |
 | `open-sse/utils/**` + `shared/**` + `lib/**` | 59 | 55 | 0 | 4 *(TLS clients / AWS SSO-IMDS)* |
 | `open-sse/rtk/**` | 27 | 25 | 0 | 2 *(`pxpipe`)* |
-| `src/app/api/**` (route paths 182/182 mounted) | 182 | 179 | 0 | 3 *(web-login, pxpipe, self-update)* |
+| `src/app/api/**` (route paths 182/182 mounted) | 182 | 180 | 0 | 2 *(web-login, pxpipe)* |
 | `src/lib/**` | 140 | 134 | 0 | 6 *(pxpipe, appUpdater, tray/cloud)* |
 | `src/mitm/**` | 17 | 17 | 0 | 0 *(native Rust TLS SNI server)* |
 | `custom-server.js`, `src/proxy.js`, `dashboardGuard.js`, `instrumentation.js`, `next.config.mjs` | 5 | 5 | 0 | 0 |
-| `cli/**` (launcher, TUI, tray, commands) | 31 | 21 | 0 | 10 *(TUI menus, OS tray, standalone CLI OAuth)* |
+| `cli/**` (launcher, TUI, tray, commands) | 31 | 23 | 0 | 8 *(OS tray, autostart)* |
 | Frontend UI (`src/app/(ui)` + `src/shared` + `src/store` + `src/i18n`) → `web/src/**` | 233 | 229 | 4 *(custom SVG charts + 3 ref-inherited)* | 0 |
 
 ---
@@ -215,7 +215,8 @@
 - [x] **`9router.rs connect`** (`src/cli.rs`, `src/main.rs`, `src/server/api/cli_tools.rs`): Supports all 10 tools (`claude`, `codex`, `opencode`, `droid`, `crush`, `kilo`, `cline`, `pi`, `omp`, `jcode`) + `all` + aliases, remote login (`POST /api/auth/login`), API key lookup/creation, server model inheritance, `/v1/models` validation, `.bak-9router` backups, `0600` perms, and all flags (`--password`/`NINE_ROUTER_PASSWORD`, `--save`, `--key-name`, `--fable`/`--opus`/`--sonnet`/`--haiku`, `--print-env`, `--reset`, `--json`).
 - [x] **`9router.rs show`** (`src/cli.rs`, `src/main.rs`, `src/server/api/cli_tools.rs`): Supports `--tools <list>`, `all` alias, `--json`, and tabular output with masked API keys, base URLs, tier models, and config paths.
 - [x] **`9router.rs xai video`** (`src/cli.rs`, `src/main.rs`): Full submit → poll `GET /v1/videos/{id}` → atomic MP4 download with all flags (`--prompt`, `-o`/`--output`, `--duration`, `--aspect-ratio`, `--resolution`, `--image`, `--timeout`, `--poll-interval-ms`, `--url`, `-p`/`--port`, `-H`/`--host`, `--api-key`/`NINE_ROUTER_API_KEY`, `--json`).
-- [x] **Root launcher flags** (`src/cli.rs`, `src/main.rs`, `src/telemetry.rs`): Wired `-n/--no-browser` (`NINE_ROUTER_NO_BROWSER` + CI/headless/test guards), `-l/--log` (`FileLogLayer` writing `<data_dir>/server.log`), and safe `stop_previous_instance` (`PidRecord` + port/binary verification). *(Interactive TUI menus & OS tray remain in P4.)*
+- [x] **Root launcher flags** (`src/cli.rs`, `src/main.rs`, `src/telemetry.rs`): Wired `-n/--no-browser` (`NINE_ROUTER_NO_BROWSER` + CI/headless/test guards), `-l/--log` (`FileLogLayer` writing `<data_dir>/server.log`), and safe `stop_previous_instance` (`PidRecord` + port/binary verification).
+- [x] **Interactive terminal UI** (`src/cli_tui.rs`, `src/cli.rs` `Command::Tui`): Ported `cli/src/cli/terminalUI.js` + all 5 `menus/*` sections (Providers incl. OAuth auth-code/device-code/API-key add and custom nodes, API Keys, Combos, CLI Tools for claude/codex/droid/openclaw/opencode/hermes, Settings incl. tunnel/RTK/Headroom/password/auth-mode), authenticated with the same `x-9r-cli-token` machine-id token as the reference client. Menus are numbered line input instead of raw-mode arrow keys (`utils/input.js#selectMenu`) — no TUI dependency. *(OS tray remains in P4.)*
 
 ### P3.2 Minor Frontend Svelte Parity & Hygiene Issues (`web/src/**`)
 - [x] **`MonacoEditor.svelte`**: Real Vite `?worker` imports (`editor.worker` & `json.worker`) replacing no-op stub; deleted unused `constants/monaco.js`.
@@ -236,4 +237,4 @@ These modules depend on external binaries, headless Chromium, native TLS ClientH
 - [ ] **External Binary Subprocess Executor**: `devin-cli.js` (`devin acp` stdio JSON-RPC + MCP bridge; commented out in ref registry).
 - [ ] **In-Process JS Library (`pxpipe`)**: `open-sse/rtk/pxpipe.js` & `src/lib/pxpipe/*` (`aux_services.rs:1139-1174,1384-1389` are explicit stubs).
 - [ ] **AWS SDK Named Profiles / SSO / STS / IMDS for Bedrock**: `open-sse/shared/awsCredentials.js:125-309` (Rust `bedrock.rs` supports static keys + env vars; missing `~/.aws/config` INI/SSO `GetRoleCredentials`, STS `AssumeRole`, IMDS, and `ASIA...` temp-key-without-`sessionToken` guard).
-- [ ] **Desktop OS Tray, Autostart, Self-Updater & Cloud Sync**: `cli/src/cli/tray/*`, `src/lib/{appUpdater,updater/updater}.js` (`POST /api/version/update` returns 403), `src/sse/services/cloudSync.js`.
+- [ ] **Desktop OS Tray, Autostart & Cloud Sync**: `cli/src/cli/tray/*`, `src/sse/services/cloudSync.js`. *(Self-update is implemented natively in `src/update.rs` + `POST /api/version/update` + `9router.rs update`.)*

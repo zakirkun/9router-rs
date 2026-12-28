@@ -151,6 +151,19 @@ pub enum Command {
         #[command(subcommand)]
         action: XaiCommand,
     },
+    /// Interactive terminal UI for a server running on this machine (providers, keys, combos,
+    /// CLI tool setup, settings).
+    Tui {
+        /// Server URL to manage (default: `http://localhost:<port>`).
+        #[arg(long = "url")]
+        url: Option<String>,
+        /// Server host (env: `HOST`, default: `localhost`).
+        #[arg(short = 'H', long, env = "HOST", default_value = "localhost")]
+        host: String,
+        /// Server port (env: `PORT`, default: `20128`).
+        #[arg(short = 'p', long, env = "PORT", default_value_t = 20128)]
+        port: u16,
+    },
     /// Download, verify and install the latest GitHub release, replacing this binary.
     Update {
         /// Install even when the published release is not newer than this build.

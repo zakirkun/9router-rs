@@ -10,6 +10,7 @@ pub mod auth;
 pub mod catalog;
 pub mod catalog_providers;
 pub mod cli;
+pub mod cli_tui;
 pub mod config;
 pub mod db;
 pub mod error;

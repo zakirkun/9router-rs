@@ -158,3 +158,19 @@ claude/gemini/responses/pipeline/mgmt = parallel porting agents).
 - [x] Audit & align all 176 `/api/*` routes (0 missing routes, 0 HTTP method gaps) across CLI tools (27 routes), OAuth (21 static + 33 dynamic providers), Providers/Nodes/Models/Availability, Auth/SSO/Settings/Locale/Shutdown, Usage/Quota/Translator, Aux managers (Tunnel/Headroom/pxpipe/MCP/Serverless deployers)
 - [x] Audit & align core handlers (`chat`, `chat_core`, `sse_to_json`, `embeddings`, `systemone`, `video`, `media`, `models`, `gemini_native`), all specialized provider executors + Bedrock, streaming/Ollama/usage, routing/combos/capacity adapter, 9-filter RTK/Caveman/Ponytail/CustomPromptPairs, and SQLite v2 repos + WAL-safe `backup_db_lite`
 - [x] Full verification gate green (`cargo fmt --all -- --check`, `cargo check --all-targets`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets` 267/267, `cargo build --release`)
+
+## M19 - Upstream v0.6.5 sync, self-update & remaining gaps [lead]
+| Reference | Rust |
+|---|---|
+| `src/lib/updater/updater.js`, `api/version/update/route.js` | `src/update.rs`, `POST /api/version/update`, `9router.rs update` |
+| `open-sse/config/providerModels.js` live catalogs, `providerModelSync.js` | `src/catalog_providers.rs` |
+| provider `thinkingLevels.js`, CodeBuddy capability tables | `src/registry/codebuddy.rs`, `capabilities::PATTERN_THINKING` |
+| `open-sse/utils/reasoningRedaction.js` | `telemetry::{redact_reasoning,filter_reasoning_stream}` |
+| `open-sse/translator/concerns/{codexSchema,webTools}.js` | `codex_schema.rs`, `web_tools.rs` |
+| `open-sse/services/codexThinkingStore.js` (invalid-encrypted recovery half) | `src/executor/{default,providers}.rs` |
+| `cli/src/cli/terminalUI.js` + `menus/*` | `src/cli_tui.rs` (`9router.rs tui`) |
+- [x] Reference re-synced to v0.6.5 (`e6214d7`); `assets/{registry,pricing}.json` and all 92 golden expectations regenerated from the JS
+- [x] Self-update: GitHub Releases check, SHA-256 verify, rename-aside swap, detached relaunch, startup + `POST /api/version/update`
+- [x] Per-provider live model catalogs (`kv` scope `providerModels`, 6h scheduler), thinking levels, CodeBuddy static catalog, reasoning redaction, capacity history stripping, Antigravity PKCE onboarding, Codex `persistent` effort, Codex tool-schema normalization, OpenCode free-tier fingerprint, Codex rejected-reasoning replay recovery
+- [x] Interactive terminal UI (`9router.rs tui`): providers/keys/combos/CLI tools/settings, CLI-token auth, numbered line menus (no TUI dependency)
+- [x] Gate green (`cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets` 435 lib + 27 suite tests)

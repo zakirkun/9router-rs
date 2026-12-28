@@ -218,6 +218,15 @@ async fn run_subcommand(cmd: Command, data_dir: Option<&Path>) -> anyhow::Result
             })
             .await
         }
+        Command::Tui { url, host, port } => {
+            ninerouter::cli_tui::run_tui(ninerouter::cli_tui::TuiArgs {
+                url,
+                host,
+                port,
+                data_dir: data_dir.map(Path::to_path_buf),
+            })
+            .await
+        }
         Command::Update { force, json } => {
             let (updated, from, to) = ninerouter::update::run(force)
                 .await
