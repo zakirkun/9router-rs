@@ -2194,10 +2194,7 @@ pub fn is_unified_rate_limit_rejection(headers: Option<&HeaderMap>) -> bool {
         || !overage_disabled_reason.is_empty()
         || representative_claim.contains("overage");
     let shared_allowed = |v: &str| v == "allowed" || v == "allowed_warning";
-    if overage_rejected && shared_allowed(&status_5h) && shared_allowed(&status_7d) {
-        return false;
-    }
-    true
+    !(overage_rejected && shared_allowed(&status_5h) && shared_allowed(&status_7d))
 }
 
 fn parse_reset_value(raw: &str, now: i64) -> Option<i64> {

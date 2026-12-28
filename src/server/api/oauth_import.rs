@@ -4044,12 +4044,11 @@ fn mimo_decode_cookie(value: &str) -> Option<MimoLoginSession> {
             })
             .ok()?;
         String::from_utf8(bytes).ok()?
-    } else if let Some(raw) = value.strip_prefix("v1.") {
+    } else {
+        let raw = value.strip_prefix("v1.")?;
         url::form_urlencoded::parse(format!("v={raw}").as_bytes())
             .next()
             .map(|(_, v)| v.into_owned())?
-    } else {
-        return None;
     };
 
     let payload: Value = serde_json::from_str(&json_str).ok()?;

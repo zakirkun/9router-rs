@@ -3,9 +3,9 @@
     [],
     [
       {
-        "id": "chatcmpl-1797444514236",
+        "id": "chatcmpl-1798438257460",
         "object": "chat.completion.chunk",
-        "created": 1797444514,
+        "created": 1798438257,
         "model": "qwen3:8b",
         "choices": [
           {
@@ -20,9 +20,9 @@
     ],
     [
       {
-        "id": "chatcmpl-1797444514236",
+        "id": "chatcmpl-1798438257460",
         "object": "chat.completion.chunk",
-        "created": 1797444514,
+        "created": 1798438257,
         "model": "qwen3:8b",
         "choices": [
           {
@@ -37,9 +37,9 @@
     ],
     [
       {
-        "id": "chatcmpl-1797444514236",
+        "id": "chatcmpl-1798438257460",
         "object": "chat.completion.chunk",
-        "created": 1797444514,
+        "created": 1798438257,
         "model": "qwen3:8b",
         "choices": [
           {
@@ -57,7 +57,7 @@
                 },
                 {
                   "index": 1,
-                  "id": "call_1_1797444514236",
+                  "id": "call_1_1798438257460",
                   "type": "function",
                   "function": {
                     "name": "ping",
@@ -73,9 +73,9 @@
     ],
     [
       {
-        "id": "chatcmpl-1797444514236",
+        "id": "chatcmpl-1798438257460",
         "object": "chat.completion.chunk",
-        "created": 1797444514,
+        "created": 1798438257,
         "model": "qwen3:8b",
         "choices": [
           {

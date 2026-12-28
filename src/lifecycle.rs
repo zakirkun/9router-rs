@@ -222,10 +222,9 @@ fn parse_fixed_offset_minutes(raw: &str) -> Option<i32> {
     }
     let (sign, rest) = if let Some(r) = s.strip_prefix('+') {
         (1, r)
-    } else if let Some(r) = s.strip_prefix('-') {
-        (-1, r)
     } else {
-        return None;
+        let r = s.strip_prefix('-')?;
+        (-1, r)
     };
     let (h, m): (i32, i32) = if let Some((hs, ms)) = rest.split_once(':') {
         if hs.is_empty() || hs.len() > 2 || ms.len() != 2 {
@@ -253,10 +252,9 @@ fn parse_etc_gmt(raw: &str) -> Option<i32> {
     // POSIX `Etc/GMT+N` has inverted sign: `Etc/GMT+5` is UTC-5, `Etc/GMT-7` is UTC+7.
     let (sign, digits) = if let Some(d) = rest.strip_prefix('+') {
         (-1, d)
-    } else if let Some(d) = rest.strip_prefix('-') {
-        (1, d)
     } else {
-        return None;
+        let d = rest.strip_prefix('-')?;
+        (1, d)
     };
     if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
         return None;
@@ -632,8 +630,7 @@ pub fn get_schedule_slots(schedule: &PingSchedule, now_ms: i64) -> Vec<PingSlot>
 pub fn get_due_ping_slot(schedule: &PingSchedule, now_ms: i64, grace_ms: i64) -> Option<PingSlot> {
     get_schedule_slots(schedule, now_ms)
         .into_iter()
-        .filter(|slot| slot.at <= now_ms && now_ms - slot.at <= grace_ms)
-        .next_back()
+        .rfind(|slot| slot.at <= now_ms && now_ms - slot.at <= grace_ms)
 }
 
 /// Next upcoming slot strictly after `now_ms` (`getNextPingSlot`).

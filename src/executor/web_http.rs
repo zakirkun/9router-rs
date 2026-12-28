@@ -247,7 +247,7 @@ fn strip_ranges_lines(text: &str, ranges: &[(usize, usize)]) -> String {
     static TRIPLE_NL: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\n{3,}").ok());
     let mut content = text.to_string();
     let mut sorted = ranges.to_vec();
-    sorted.sort_by(|a, b| b.0.cmp(&a.0));
+    sorted.sort_by_key(|r| std::cmp::Reverse(r.0));
     for (r_start, r_end) in sorted {
         if r_start > r_end || r_end > content.len() {
             continue;
@@ -997,16 +997,14 @@ fn messages_to_deepseek_prompt(messages: &[Value], history_window: usize) -> Str
                     }
                 }
             }
-            "tool" => {
-                if !text.is_empty() {
-                    let name = m
-                        .get("tool_call_id")
-                        .and_then(Value::as_str)
-                        .and_then(|id| call_name_by_id.get(id).map(String::as_str))
-                        .or_else(|| m.get("name").and_then(Value::as_str))
-                        .unwrap_or("tool");
-                    conversation.push(("tool", format!("({name}) {text}")));
-                }
+            "tool" if !text.is_empty() => {
+                let name = m
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| call_name_by_id.get(id).map(String::as_str))
+                    .or_else(|| m.get("name").and_then(Value::as_str))
+                    .unwrap_or("tool");
+                conversation.push(("tool", format!("({name}) {text}")));
             }
             _ => {}
         }

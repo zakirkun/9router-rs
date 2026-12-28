@@ -7,6 +7,7 @@
 
 pub mod capabilities;
 pub mod models;
+pub mod replay;
 
 use crate::formats::Format;
 use indexmap::IndexMap;
@@ -43,6 +44,8 @@ pub struct Transport {
     pub token_url: Option<String>,
     pub refresh_url: Option<String>,
     pub thinking_format: Option<String>,
+    /// `thinkingReplay` policy overrides (`open-sse/providers/schema.js`).
+    pub thinking_replay: Map<String, Value>,
     pub no_auth: bool,
     /// Every other transport key, untouched.
     #[serde(flatten)]

@@ -18,18 +18,13 @@ use std::sync::LazyLock;
 pub const EFFORT_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// Normalized thinking mode (`{ mode, budget?, level? }` in JS `thinkingUnified.js`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ThinkingMode {
     None,
+    #[default]
     Auto,
     Level(String),
     Budget(i64),
-}
-
-impl Default for ThinkingMode {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 /// Thinking intent captured from the original (pre-translation) body.

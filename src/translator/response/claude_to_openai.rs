@@ -346,35 +346,33 @@ pub fn claude_to_openai_response(chunk: Option<Value>, state: &mut StreamState) 
             }
         }
 
-        "message_stop" => {
-            if !state.finish_reason_sent {
-                let finish_reason = state.finish_reason.clone().unwrap_or_else(|| {
-                    if !state.tool_calls.is_empty() {
-                        openai_finish::TOOL_CALLS.to_string()
-                    } else {
-                        openai_finish::STOP.to_string()
-                    }
-                });
-                let mut final_chunk = create_chunk(state, json!({}), Some(&finish_reason));
-                if let Some(ref st_usage) = state.usage {
-                    if st_usage.is_object() {
-                        let input_tokens = opt_num_i64(st_usage, "input_tokens").unwrap_or(0);
-                        let output_tokens = opt_num_i64(st_usage, "output_tokens").unwrap_or(0);
-                        if let Some(fc_obj) = final_chunk.as_object_mut() {
-                            fc_obj.insert(
-                                "usage".into(),
-                                json!({
-                                    "prompt_tokens": input_tokens,
-                                    "completion_tokens": output_tokens,
-                                    "total_tokens": input_tokens + output_tokens
-                                }),
-                            );
-                        }
+        "message_stop" if !state.finish_reason_sent => {
+            let finish_reason = state.finish_reason.clone().unwrap_or_else(|| {
+                if !state.tool_calls.is_empty() {
+                    openai_finish::TOOL_CALLS.to_string()
+                } else {
+                    openai_finish::STOP.to_string()
+                }
+            });
+            let mut final_chunk = create_chunk(state, json!({}), Some(&finish_reason));
+            if let Some(ref st_usage) = state.usage {
+                if st_usage.is_object() {
+                    let input_tokens = opt_num_i64(st_usage, "input_tokens").unwrap_or(0);
+                    let output_tokens = opt_num_i64(st_usage, "output_tokens").unwrap_or(0);
+                    if let Some(fc_obj) = final_chunk.as_object_mut() {
+                        fc_obj.insert(
+                            "usage".into(),
+                            json!({
+                                "prompt_tokens": input_tokens,
+                                "completion_tokens": output_tokens,
+                                "total_tokens": input_tokens + output_tokens
+                            }),
+                        );
                     }
                 }
-                results.push(final_chunk);
-                state.finish_reason_sent = true;
             }
+            results.push(final_chunk);
+            state.finish_reason_sent = true;
         }
 
         _ => {}

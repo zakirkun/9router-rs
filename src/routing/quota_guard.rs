@@ -292,7 +292,7 @@ pub fn get_antigravity_model_quota(
     }
 
     if !exhausted.is_empty() {
-        exhausted.sort_by(|a, b| b.1.cmp(&a.1));
+        exhausted.sort_by_key(|e| std::cmp::Reverse(e.1));
         if let Some((primary, reset_ms)) = exhausted.first() {
             return Some(AntigravityQuotaEntry {
                 used: if primary.used > 0 { primary.used } else { 1000 },

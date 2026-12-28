@@ -918,8 +918,11 @@ async fn ensure_cloudflared(data_dir: &FsPath, http: &HttpClients) -> Result<Pat
                 .await
                 .map_err(|e| format!("Failed writing cloudflared binary: {e}"))?;
             received_bytes = received_bytes.saturating_add(chunk.len() as u64);
-            if total_bytes > 0 {
-                let pct = ((received_bytes.saturating_mul(100)) / total_bytes).min(100) as u8;
+            if let Some(pct) = received_bytes
+                .saturating_mul(100)
+                .checked_div(total_bytes)
+                .map(|p| p.min(100) as u8)
+            {
                 set_download_status(true, pct, None);
             }
         }
@@ -3447,8 +3450,11 @@ async fn download_to_file_with_sse(
             .await
             .map_err(|e| format!("Failed writing download file: {e}"))?;
         received = received.saturating_add(chunk.len() as u64);
-        if total > 0 {
-            let pct = ((received.saturating_mul(100)) / total).min(100) as u8;
+        if let Some(pct) = received
+            .saturating_mul(100)
+            .checked_div(total)
+            .map(|p| p.min(100) as u8)
+        {
             if pct >= last_pct.saturating_add(5) || pct == 100 {
                 last_pct = pct;
                 send_sse_log(tx, &format!("Downloading... {pct}%")).await;
@@ -4785,7 +4791,7 @@ pub async fn providers_web_login_get(Query(q): Query<HashMap<String, String>>) -
     };
     json_response(
         404,
-        &json!({ "error": format!("No login session for this provider"), "provider": provider }),
+        &json!({ "error": "No login session for this provider", "provider": provider }),
         &[],
     )
 }
@@ -4823,12 +4829,47 @@ pub async fn providers_web_login_delete(Query(q): Query<HashMap<String, String>>
 }
 
 /// `POST /api/version/update` (reference: `src/app/api/version/update/route.js`).
+///
+/// The reference spawns a detached `npm i -g` updater and exits; a single static binary
+/// replaces itself instead, then exits so the relaunched child binds the port.
 pub async fn version_update() -> Response {
+    let (updated, from, to) = match crate::update::run(false).await {
+        Ok(v) => v,
+        Err(msg) => return json_response(500, &json!({ "success": false, "message": msg }), &[]),
+    };
+    if !updated {
+        return json_response(
+            200,
+            &json!({
+                "success": false,
+                "message": format!("Already up to date (v{from}); latest is {to}"),
+            }),
+            &[],
+        );
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            return json_response(
+                500,
+                &json!({ "success": false, "message": e.to_string() }),
+                &[],
+            )
+        }
+    };
+    if let Err(e) = crate::update::relaunch(&exe) {
+        return json_response(500, &json!({ "success": false, "message": e }), &[]);
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        std::process::exit(0);
+    });
     json_response(
-        403,
+        200,
         &json!({
-            "success": false,
-            "message": "Update is only available in production build (9router CLI)"
+            "success": true,
+            "message": "Updater started. This app will exit shortly.",
+            "version": to,
         }),
         &[],
     )

@@ -120,7 +120,7 @@ fn hosts_file_path() -> PathBuf {
 }
 
 fn new_cmd(program: &str) -> Command {
-    let mut c = Command::new(program);
+    let c = Command::new(program);
     #[cfg(windows)]
     {
         c.creation_flags(0x0800_0000);
@@ -469,6 +469,7 @@ pub fn sha1_hex_upper(data: &[u8]) -> String {
     hex::encode_upper(digest.as_ref())
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn cert_sha1_fingerprint(cert_path: &Path) -> Option<String> {
     let pem = std::fs::read_to_string(cert_path).ok()?;
     let der = crate::mitm::cert::pem_to_der(&pem).ok()?;

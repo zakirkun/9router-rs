@@ -27,7 +27,7 @@
       }
     ],
     "stream": false,
-    "max_tokens": 32000,
+    "max_tokens": 16384,
     "tools": [
       {
         "type": "function",

@@ -14,6 +14,7 @@ mod thinking_store;
 use crate::formats::Format;
 use crate::registry;
 use crate::registry::capabilities::get_capabilities_for_model;
+use crate::registry::replay::{resolve_thinking_replay, ThinkingReplay};
 use crate::translator::concerns::{js_string, truthy};
 use crate::translator::schema::{claude_block, role, DEFAULT_MAX_TOKENS};
 use crate::types::{Credentials, RawHeaders};
@@ -40,10 +41,6 @@ static CLAUDE_SERVER_TOOL_USE_ID: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^srvtoolu_[a-zA-Z0-9_]+$").ok());
 static MID_CONVERSATION_SYSTEM_MODEL: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^claude-(opus|fable|sonnet-5-5|haiku-5-5)").ok());
-static THINKING_SUFFIX_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"\([^()]+\)\s*$").ok());
-static DEEPSEEK_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)^deepseek-").ok());
-
 static WARNED_SIGNATURE_PREFIXES: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -58,18 +55,6 @@ fn cache_control_5m() -> Value {
 
 fn cache_control_1h() -> Value {
     json!({ "type": "ephemeral", "ttl": "1h" })
-}
-
-fn is_deepseek_model(model: Option<&str>) -> bool {
-    let Some(m) = model.filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let clean = match THINKING_SUFFIX_RE.as_ref() {
-        Some(re) => re.replace(m, "").trim().to_string(),
-        None => m.trim().to_string(),
-    };
-    let base = clean.rsplit('/').next().unwrap_or(&clean);
-    DEEPSEEK_RE.as_ref().is_some_and(|re| re.is_match(base))
 }
 
 /// `lastCacheableToolIndex(tools)`: last tool whose `defer_loading !== true`.
@@ -148,10 +133,8 @@ fn count_cache_control_blocks(body: &Value) -> usize {
                         }
                     }
                 }
-                Some(Value::Object(c)) => {
-                    if truthy(c.get("cache_control")) {
-                        n += 1;
-                    }
+                Some(Value::Object(c)) if truthy(c.get("cache_control")) => {
+                    n += 1;
                 }
                 _ => {}
             }
@@ -355,9 +338,32 @@ fn is_adaptive_thinking_unsupported(model: &str) -> bool {
     }
 }
 
-fn handles_thinking_blocks(provider: Option<&str>) -> bool {
-    matches!(provider, Some("claude") | Some("deepseek"))
+/// `claudeReplayPolicy(provider, model)`.
+pub fn claude_replay_policy(provider: Option<&str>, model: &str) -> ThinkingReplay {
+    match provider.filter(|p| !p.is_empty()) {
+        Some(p) => resolve_thinking_replay(p, Format::Claude, model),
+        None => ThinkingReplay::default(),
+    }
+}
+
+/// `handlesThinkingBlocks(provider, policy)`.
+fn handles_thinking_blocks(provider: Option<&str>, policy: &ThinkingReplay) -> bool {
+    policy.protocol.as_deref() == Some("anthropic")
+        || policy.text_only
         || provider.is_some_and(|p| p.starts_with("anthropic-compatible"))
+}
+
+/// `isKeepableClaudeBlock(block)` — redacted blocks carry `data`, not `signature`.
+fn is_keepable_claude_block(block: &Value, provider: Option<&str>, model: Option<&str>) -> bool {
+    let redacted =
+        block.get("type").and_then(Value::as_str) == Some(claude_block::REDACTED_THINKING);
+    let Some(Value::String(value)) = block.get(if redacted { "data" } else { "signature" }) else {
+        return false;
+    };
+    if value.is_empty() {
+        return false;
+    }
+    redacted || is_keepable_claude_signature(Some(value), provider, model)
 }
 
 fn is_keepable_claude_signature(
@@ -441,6 +447,62 @@ fn build_thinking_placeholder(provider: Option<&str>, unsigned: bool) -> Value {
         );
     }
     Value::Object(block)
+}
+
+/// `addDefaultThinking(body, provider, policy)`.
+///
+/// Runs after translation and after `normalize_claude_passthrough`, so native and
+/// restored thinking are already in place when placeholders are considered.
+pub fn add_default_thinking(body: &mut Value, provider: Option<&str>) {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let policy = claude_replay_policy(provider, &model);
+    if !handles_thinking_blocks(provider, &policy) {
+        return;
+    }
+    let thinking_type = body
+        .get("thinking")
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str);
+    if thinking_type != Some("enabled") && !(policy.text_only && thinking_type == Some("adaptive"))
+    {
+        return;
+    }
+    let Some(Value::Array(messages)) = body.get_mut("messages") else {
+        return;
+    };
+    if messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        != Some(role::USER)
+    {
+        return;
+    }
+    let placeholder = build_thinking_placeholder(provider, policy.text_only);
+    for msg in messages.iter_mut() {
+        if msg.get("role").and_then(Value::as_str) != Some(role::ASSISTANT) {
+            continue;
+        }
+        let Some(Value::Array(content)) = msg.get_mut("content") else {
+            continue;
+        };
+        let has_thinking = content.iter().any(|b| {
+            matches!(
+                b.get("type").and_then(Value::as_str),
+                Some(claude_block::THINKING) | Some(claude_block::REDACTED_THINKING)
+            )
+        });
+        let has_tool_use = content
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some(claude_block::TOOL_USE));
+        if !has_thinking && has_tool_use {
+            content.insert(0, placeholder.clone());
+        }
+    }
 }
 
 fn has_foreign_server_tool_use_id(block: &Value) -> bool {
@@ -597,12 +659,9 @@ pub fn normalize_claude_passthrough(body: &mut Value, model: &str, provider: &st
         }
     }
 
-    // 5. Drop foreign thinking signatures & foreign server_tool_use ids
-    let thinking_enabled = body
-        .get("thinking")
-        .and_then(|t| t.get("type"))
-        .and_then(Value::as_str)
-        == Some("enabled");
+    // 5. Drop thinking blocks whose signature is not Claude's (combo mixes models,
+    // so foreign signatures leak into history and Anthropic rejects them).
+    let policy = claude_replay_policy(provider_opt, model);
     let mut dropped_server_tool_use_ids: HashSet<String> = HashSet::new();
     if let Some(Value::Array(messages)) = body.get_mut("messages") {
         for msg in messages.iter_mut() {
@@ -612,17 +671,13 @@ pub fn normalize_claude_passthrough(body: &mut Value, model: &str, provider: &st
             let Some(Value::Array(content)) = msg.get_mut("content") else {
                 continue;
             };
-            let mut has_tool_use = false;
-            let mut has_kept_thinking = false;
             let mut kept = Vec::with_capacity(content.len());
             for block in std::mem::take(content) {
                 let btype = block.get("type").and_then(Value::as_str);
                 if btype == Some(claude_block::THINKING)
                     || btype == Some(claude_block::REDACTED_THINKING)
                 {
-                    let sig = block.get("signature").and_then(Value::as_str);
-                    if is_keepable_claude_signature(sig, provider_opt, Some(model)) {
-                        has_kept_thinking = true;
+                    if is_keepable_claude_block(&block, provider_opt, Some(model)) {
                         kept.push(block);
                     }
                     continue;
@@ -633,13 +688,7 @@ pub fn normalize_claude_passthrough(body: &mut Value, model: &str, provider: &st
                     }
                     continue;
                 }
-                if btype == Some(claude_block::TOOL_USE) {
-                    has_tool_use = true;
-                }
                 kept.push(block);
-            }
-            if thinking_enabled && !has_kept_thinking && has_tool_use {
-                kept.insert(0, build_thinking_placeholder(Some("claude"), false));
             }
             *content = kept;
         }
@@ -668,7 +717,7 @@ pub fn normalize_claude_passthrough(body: &mut Value, model: &str, provider: &st
     }
 
     // 6. Drop empty text/thinking blocks and emptied messages
-    let keep_signed_empty_thinking = provider == "claude" || provider == "anthropic";
+    let keep_signed_empty_thinking = policy.protocol.as_deref() == Some("anthropic");
     if let Some(Value::Array(messages)) = body.get_mut("messages") {
         let mut retained = Vec::with_capacity(messages.len());
         for mut msg in std::mem::take(messages) {
@@ -691,13 +740,11 @@ pub fn normalize_claude_passthrough(body: &mut Value, model: &str, provider: &st
                                 Some(Value::Null) | None => String::new(),
                                 Some(v) => js_string(v),
                             };
-                            if th.trim().is_empty() {
-                                let sig = block.get("signature").and_then(Value::as_str);
-                                if !(keep_signed_empty_thinking
-                                    && is_keepable_claude_signature(sig, provider_opt, Some(model)))
-                                {
-                                    return false;
-                                }
+                            if th.trim().is_empty()
+                                && !(keep_signed_empty_thinking
+                                    && is_keepable_claude_block(block, provider_opt, Some(model)))
+                            {
+                                return false;
                             }
                         }
                         true
@@ -1096,16 +1143,16 @@ pub fn prepare_claude_request(
         let last_message_is_user = filtered
             .last()
             .is_some_and(|m| m.get("role").and_then(Value::as_str) == Some(role::USER));
-        let deepseek_served = provider == Some("deepseek")
-            || (provider == Some("opencode-go") && is_deepseek_model(Some(&model)));
+        let policy = claude_replay_policy(provider, &model);
+        let is_claude_native = policy.protocol.as_deref() == Some("anthropic");
+        let text_only = policy.text_only;
         let thinking_enabled = last_message_is_user
             && (thinking_type.as_deref() == Some("enabled")
-                || (deepseek_served && thinking_type.as_deref() == Some("adaptive")));
+                || (text_only && thinking_type.as_deref() == Some("adaptive")));
 
         // Pass 2 (reverse): add cache_control to last assistant + handle thinking blocks
+        let process_thinking = handles_thinking_blocks(provider, &policy);
         let mut last_assistant_processed = false;
-        let is_claude_native = provider == Some("claude");
-        let process_thinking = handles_thinking_blocks(provider) || deepseek_served;
 
         for msg in filtered.iter_mut().rev() {
             if msg.get("role").and_then(Value::as_str) != Some(role::ASSISTANT) {
@@ -1135,7 +1182,7 @@ pub fn prepare_claude_request(
                 let mut has_kept_thinking = false;
                 let mut kept: Vec<Value> = Vec::with_capacity(content.len());
 
-                for mut block in std::mem::take(content) {
+                for block in std::mem::take(content) {
                     let btype = block.get("type").and_then(Value::as_str);
                     let is_thinking = btype == Some(claude_block::THINKING)
                         || btype == Some(claude_block::REDACTED_THINKING);
@@ -1145,33 +1192,18 @@ pub fn prepare_claude_request(
                             Some(v) => js_string(v),
                         };
                         let has_text = !thinking_text.trim().is_empty();
-                        let sig = block.get("signature").and_then(Value::as_str);
-                        if !(has_text
-                            || (is_claude_native
-                                && is_keepable_claude_signature(sig, provider, Some(&model))))
-                        {
+                        let valid = is_keepable_claude_block(&block, provider, Some(&model));
+                        if is_claude_native && !valid {
                             continue;
                         }
-                        if is_claude_native {
-                            if is_keepable_claude_signature(sig, provider, Some(&model)) {
-                                has_kept_thinking = true;
-                                kept.push(block);
-                            }
-                        } else if deepseek_served {
-                            has_kept_thinking = true;
-                            kept.push(block);
-                        } else {
-                            if let Some(bobj) = block.as_object_mut() {
-                                bobj.insert(
-                                    "signature".into(),
-                                    Value::String(
-                                        signature::DEFAULT_THINKING_CLAUDE_SIGNATURE.to_string(),
-                                    ),
-                                );
-                            }
-                            has_kept_thinking = true;
-                            kept.push(block);
+                        if !has_text && !valid {
+                            continue;
                         }
+                        if text_only && !has_text {
+                            continue;
+                        }
+                        has_kept_thinking = true;
+                        kept.push(block);
                         continue;
                     }
                     if btype == Some(claude_block::TOOL_USE) {
@@ -1194,8 +1226,9 @@ pub fn prepare_claude_request(
                     has_kept_thinking = true;
                 }
 
-                if thinking_enabled && !has_kept_thinking && has_tool_use {
-                    kept.insert(0, build_thinking_placeholder(provider, deepseek_served));
+                // `textOnly` providers get a bare placeholder; policy handles the rest.
+                if text_only && thinking_enabled && !has_kept_thinking && has_tool_use {
+                    kept.insert(0, build_thinking_placeholder(provider, true));
                 }
 
                 *content = kept;

@@ -28,5 +28,6 @@ pub mod stream;
 pub mod telemetry;
 pub mod translator;
 pub mod types;
+pub mod update;
 pub mod usage;
 pub mod util;

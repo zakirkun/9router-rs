@@ -157,7 +157,7 @@ pub async fn prune_persisted_gemini_thought_signatures(
     }
 
     if valid.len() > max_entries {
-        valid.sort_by(|a, b| b.1.cmp(&a.1));
+        valid.sort_by_key(|v| std::cmp::Reverse(v.1));
         for (k, _) in valid.into_iter().skip(max_entries) {
             let _ = db.kv_remove(GEMINI_THOUGHT_SIGNATURES_SCOPE, &k).await;
         }
@@ -223,7 +223,7 @@ async fn hydrate_gemini_thought_signatures_from_db(db: &crate::db::Db, now: u64)
     }
 
     // Keep newest entries when SQLite holds more than MAX_SIGNATURES.
-    valid.sort_by(|a, b| a.3.cmp(&b.3));
+    valid.sort_by_key(|a| a.3);
     let start = valid.len().saturating_sub(MAX_SIGNATURES);
     let to_load = valid.into_iter().skip(start);
     let mut loaded = 0usize;

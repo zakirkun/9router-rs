@@ -8,7 +8,7 @@
           "response": {
             "id": "resp_chatcmpl-tools",
             "object": "response",
-            "created_at": 1797444514,
+            "created_at": 1798438257,
             "status": "in_progress",
             "background": false,
             "error": null,
@@ -24,7 +24,7 @@
           "response": {
             "id": "resp_chatcmpl-tools",
             "object": "response",
-            "created_at": 1797444514,
+            "created_at": 1798438257,
             "status": "in_progress"
           },
           "sequence_number": 2
@@ -129,11 +129,11 @@
           "type": "response.output_item.added",
           "output_index": 0,
           "item": {
-            "id": "fc_call_search",
             "type": "function_call",
-            "arguments": "",
+            "id": "fc_call_search",
             "call_id": "call_search",
-            "name": "search"
+            "name": "search",
+            "arguments": ""
           },
           "sequence_number": 9
         }
@@ -169,11 +169,11 @@
           "type": "response.output_item.added",
           "output_index": 1,
           "item": {
-            "id": "ctc_call_exec_1",
             "type": "custom_tool_call",
-            "input": "",
+            "id": "ctc_call_exec_1",
             "call_id": "call_exec_1",
-            "name": "exec"
+            "name": "exec",
+            "input": ""
           },
           "sequence_number": 12
         }
@@ -196,11 +196,11 @@
           "type": "response.output_item.done",
           "output_index": 0,
           "item": {
-            "id": "fc_call_search",
             "type": "function_call",
-            "arguments": "{\"q\":\"rust\"}",
+            "id": "fc_call_search",
             "call_id": "call_search",
-            "name": "search"
+            "name": "search",
+            "arguments": "{\"q\":\"rust\"}"
           },
           "sequence_number": 14
         }
@@ -231,11 +231,11 @@
           "type": "response.output_item.done",
           "output_index": 1,
           "item": {
-            "id": "ctc_call_exec_1",
             "type": "custom_tool_call",
-            "input": "return 42;",
+            "id": "ctc_call_exec_1",
             "call_id": "call_exec_1",
-            "name": "exec"
+            "name": "exec",
+            "input": "return 42;"
           },
           "sequence_number": 17
         }
@@ -247,24 +247,24 @@
           "response": {
             "id": "resp_chatcmpl-tools",
             "object": "response",
-            "created_at": 1797444514,
+            "created_at": 1798438257,
             "status": "completed",
             "background": false,
             "error": null,
             "output": [
               {
-                "id": "fc_call_search",
                 "type": "function_call",
-                "arguments": "{\"q\":\"rust\"}",
+                "id": "fc_call_search",
                 "call_id": "call_search",
-                "name": "search"
+                "name": "search",
+                "arguments": "{\"q\":\"rust\"}"
               },
               {
-                "id": "ctc_call_exec_1",
                 "type": "custom_tool_call",
-                "input": "return 42;",
+                "id": "ctc_call_exec_1",
                 "call_id": "call_exec_1",
-                "name": "exec"
+                "name": "exec",
+                "input": "return 42;"
               }
             ],
             "usage": {

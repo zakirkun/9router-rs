@@ -586,6 +586,13 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
     } else {
         target_format
     };
+    if final_format == Format::Claude {
+        // `chatCore.js:360` — placeholders only after native/restored thinking landed.
+        crate::translator::formats::claude::add_default_thinking(
+            &mut translated_body,
+            Some(&provider),
+        );
+    }
 
     // TTS models don't support tool messages/function calling
     if registry::models::get_model_type(&alias, &model).as_deref() == Some("tts") {

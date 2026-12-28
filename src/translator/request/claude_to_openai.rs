@@ -424,9 +424,17 @@ pub fn claude_to_openai_request(
     result.insert("messages".into(), Value::Array(out_messages));
     result.insert("stream".into(), Value::Bool(stream));
 
-    // Max tokens
+    // Max tokens: cap at the model's real output ceiling (JS `opts.modelMaxOutput`).
     if truthy(body.get("max_tokens")) {
-        result.insert("max_tokens".into(), json!(adjust_max_tokens(&body, None)));
+        let ceiling = ctx
+            .provider
+            .map(|p| crate::registry::capabilities::get_capabilities_for_model(p, model))
+            .and_then(|c| c.max_output_tokens)
+            .filter(|&v| v > 0);
+        result.insert(
+            "max_tokens".into(),
+            json!(adjust_max_tokens(&body, ceiling)),
+        );
     }
 
     // Temperature

@@ -249,7 +249,7 @@ fn prune_old_backups(backups_root: &Path) {
     if dirs.len() <= MAX_BACKUPS_TO_KEEP {
         return;
     }
-    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
     for (_, old_dir) in dirs.into_iter().skip(MAX_BACKUPS_TO_KEEP) {
         let _ = std::fs::remove_dir_all(old_dir);
     }

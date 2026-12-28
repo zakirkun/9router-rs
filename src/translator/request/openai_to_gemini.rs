@@ -7,9 +7,8 @@ use crate::registry::capabilities::is_gemini4_model;
 use crate::translator::concerns::{extract_text_content, js_string, js_stringify, truthy};
 use crate::translator::formats::gemini::{
     clean_json_schema_for_antigravity, convert_openai_content_to_parts, default_safety_settings,
-    generate_project_id, generate_request_id, generate_session_id,
-    get_gemini_thought_signature_sync, normalize_gemini_contents, try_parse_json,
-    DEFAULT_THINKING_AG_SIGNATURE, DEFAULT_THINKING_GEMINI_CLI_SIGNATURE,
+    generate_project_id, generate_request_id, generate_session_id, normalize_gemini_contents,
+    try_parse_json,
 };
 use crate::translator::formats::session::{derive_session_id, to_numeric_session_id};
 use crate::translator::request::openai_to_claude::openai_to_claude_request_for_antigravity;
@@ -85,12 +84,7 @@ struct EmittedToolCall {
     name: Option<String>,
 }
 
-fn openai_to_gemini_base(
-    model: &str,
-    body: &Value,
-    signature: &str,
-    session_id: Option<&str>,
-) -> Value {
+fn openai_to_gemini_base(model: &str, body: &Value) -> Value {
     let mut gen_config = Map::new();
     let allow_sampling = !is_gemini4_model(model);
     if allow_sampling {
@@ -183,10 +177,8 @@ fn openai_to_gemini_base(
             } else if msg_role == Some(role::ASSISTANT) {
                 let mut parts: Vec<Value> = Vec::new();
 
-                if let Some(reasoning) = msg.get("reasoning_content").filter(|v| truthy(Some(v))) {
-                    parts.push(json!({ "thought": true, "text": reasoning }));
-                    parts.push(json!({ "thoughtSignature": signature, "text": "" }));
-                }
+                // Signed parts are restored only after the complete turn has been
+                // normalized (`openai-to-gemini.js` relies on thoughtSignatureStore).
 
                 if truthy(content) {
                     let text = match content {
@@ -200,7 +192,6 @@ fn openai_to_gemini_base(
 
                 if let Some(Value::Array(tool_calls)) = msg.get("tool_calls") {
                     let mut tool_call_ids: Vec<EmittedToolCall> = Vec::new();
-                    let mut first_function_call_seen = false;
 
                     for tc in tool_calls {
                         if tc.get("type").and_then(Value::as_str) != Some(openai_block::FUNCTION) {
@@ -218,18 +209,6 @@ fn openai_to_gemini_base(
 
                         let orig_id_val = tc.get("id").cloned();
                         let orig_id_key = tc.get("id").filter(|v| truthy(Some(v))).map(js_string);
-
-                        let cached_sig = orig_id_key.as_deref().and_then(|id| {
-                            get_gemini_thought_signature_sync(id, session_id, Some(model))
-                        });
-                        let call_sig = cached_sig.or_else(|| {
-                            if !first_function_call_seen {
-                                Some(signature.to_string())
-                            } else {
-                                None
-                            }
-                        });
-                        first_function_call_seen = true;
 
                         let emit_id = match orig_id_key.as_deref() {
                             Some(id) => Some(Value::String(uniquifier.next(id))),
@@ -253,9 +232,6 @@ fn openai_to_gemini_base(
 
                         let mut part = Map::new();
                         part.insert("functionCall".into(), Value::Object(fc_obj));
-                        if let Some(sig) = call_sig.filter(|s| !s.is_empty()) {
-                            part.insert("thoughtSignature".into(), Value::String(sig));
-                        }
                         parts.push(Value::Object(part));
 
                         tool_call_ids.push(EmittedToolCall {
@@ -430,28 +406,14 @@ pub fn openai_to_gemini_request(
     model: &str,
     body: Value,
     _stream: bool,
-    ctx: &mut RequestCtx<'_>,
+    _ctx: &mut RequestCtx<'_>,
 ) -> Result<Value, TranslateError> {
-    let session_id = ctx
-        .credentials
-        .as_deref()
-        .and_then(|c| c.client_session_id.as_deref());
-    Ok(openai_to_gemini_base(
-        model,
-        &body,
-        DEFAULT_THINKING_AG_SIGNATURE,
-        session_id,
-    ))
+    Ok(openai_to_gemini_base(model, &body))
 }
 
 /// Unwrapped `openaiToGeminiCLIRequest(model, body, stream, credentials)`.
-pub fn openai_to_gemini_cli_inner(model: &str, body: &Value, session_id: Option<&str>) -> Value {
-    let mut gemini = openai_to_gemini_base(
-        model,
-        body,
-        DEFAULT_THINKING_GEMINI_CLI_SIGNATURE,
-        session_id,
-    );
+pub fn openai_to_gemini_cli_inner(model: &str, body: &Value) -> Value {
+    let mut gemini = openai_to_gemini_base(model, body);
     if let Some(Value::Array(tools)) = gemini.get_mut("tools") {
         if let Some(Value::Array(decls)) = tools
             .first_mut()
@@ -567,7 +529,7 @@ pub fn openai_to_gemini_cli_request(
     _stream: bool,
     ctx: &mut RequestCtx<'_>,
 ) -> Result<Value, TranslateError> {
-    let gemini_cli = openai_to_gemini_cli_inner(model, &body, None);
+    let gemini_cli = openai_to_gemini_cli_inner(model, &body);
     Ok(wrap_in_cloud_code_envelope(model, gemini_cli, ctx, false))
 }
 
@@ -575,7 +537,6 @@ fn wrap_in_cloud_code_envelope_for_claude(
     model: &str,
     claude_request: Value,
     ctx: &RequestCtx<'_>,
-    signature: &str,
 ) -> Value {
     let project_id = ctx
         .credentials
@@ -639,7 +600,6 @@ fn wrap_in_cloud_code_envelope_for_claude(
 
             match msg.get("content") {
                 Some(Value::Array(blocks)) => {
-                    let mut first_tool_use_seen = false;
                     for block in blocks {
                         let btype = block.get("type").and_then(Value::as_str);
                         if btype == Some(claude_block::TEXT) {
@@ -649,23 +609,6 @@ fn wrap_in_cloud_code_envelope_for_claude(
                             }
                             parts.push(Value::Object(p));
                         } else if btype == Some(claude_block::TOOL_USE) {
-                            let id_str = block.get("id").filter(|v| truthy(Some(v))).map(js_string);
-                            let cached_sig = id_str.as_deref().and_then(|id| {
-                                get_gemini_thought_signature_sync(
-                                    id,
-                                    client_session_id,
-                                    Some(model),
-                                )
-                            });
-                            let call_sig = cached_sig.or_else(|| {
-                                if !first_tool_use_seen {
-                                    Some(signature.to_string())
-                                } else {
-                                    None
-                                }
-                            });
-                            first_tool_use_seen = true;
-
                             let name = block
                                 .get("name")
                                 .filter(|v| truthy(Some(v)))
@@ -689,9 +632,6 @@ fn wrap_in_cloud_code_envelope_for_claude(
 
                             let mut part = Map::new();
                             part.insert("functionCall".into(), Value::Object(fc));
-                            if let Some(sig) = call_sig.filter(|s| !s.is_empty()) {
-                                part.insert("thoughtSignature".into(), Value::String(sig));
-                            }
                             parts.push(Value::Object(part));
                         } else if btype == Some(claude_block::TOOL_RESULT) {
                             let content_val: Option<Value> = match block.get("content") {
@@ -846,11 +786,10 @@ pub fn openai_to_antigravity_request(
             model,
             claude_request,
             ctx,
-            DEFAULT_THINKING_AG_SIGNATURE,
         ));
     }
 
-    let gemini_cli = openai_to_gemini_cli_inner(model, &body, None);
+    let gemini_cli = openai_to_gemini_cli_inner(model, &body);
     Ok(wrap_in_cloud_code_envelope(model, gemini_cli, ctx, true))
 }
 

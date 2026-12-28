@@ -742,13 +742,13 @@ fn parse_rsa_spki_pem(pem: &str) -> Option<RsaPublicKey> {
         return None;
     }
     // Strip leading ASN.1 sign-extension zero byte(s).
-    let n_trimmed = match n_raw.iter().position(|&b| b != 0) {
-        Some(idx) => n_raw.get(idx..).unwrap_or(n_raw),
-        None => return None,
+    let n_trimmed = {
+        let idx = n_raw.iter().position(|&b| b != 0)?;
+        n_raw.get(idx..).unwrap_or(n_raw)
     };
-    let e_trimmed = match e_raw.iter().position(|&b| b != 0) {
-        Some(idx) => e_raw.get(idx..).unwrap_or(e_raw),
-        None => return None,
+    let e_trimmed = {
+        let idx = e_raw.iter().position(|&b| b != 0)?;
+        e_raw.get(idx..).unwrap_or(e_raw)
     };
     let modulus = BigUint::from_be_bytes(n_trimmed);
     let exponent = BigUint::from_be_bytes(e_trimmed);

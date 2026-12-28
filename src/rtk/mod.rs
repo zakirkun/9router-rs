@@ -2862,10 +2862,9 @@ fn collect_tool_output_text(body: &Value, format: Format) -> Option<ToolOutputPr
             .and_then(Value::as_array)
         {
             (true, arr)
-        } else if let Some(arr) = body.get("contents").and_then(Value::as_array) {
-            (false, arr)
         } else {
-            return None;
+            let arr = body.get("contents").and_then(Value::as_array)?;
+            (false, arr)
         };
         if root_key {
             path.push(JsonPathSeg::Key("request".into()));

@@ -21,10 +21,6 @@
         "role": "assistant",
         "content": [
           {
-            "type": "thinking",
-            "thinking": "Need two tools."
-          },
-          {
             "type": "text",
             "text": "Calling tools."
           },

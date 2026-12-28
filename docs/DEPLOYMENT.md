@@ -204,7 +204,7 @@ sudo journalctl -u ninerouter -f
 
 | Variable | Default | Description |
 |---|---|---|
-| `HOST` / `HOSTNAME` | `0.0.0.0` | Listen address (`--host` overrides). |
+| `HOST` | `0.0.0.0` | Listen address (`--host` overrides). `HOSTNAME` is deliberately not read — it is the OS-standard machine name. |
 | `PORT` | `20128` | Listen TCP port (`--port` overrides). |
 | `DATA_DIR` | `~/.9router` / `%APPDATA%\9router` | Persistent data directory containing `db/data.sqlite`, `jwt-secret`, `machine-id`, and optional `.env`. |
 | `NINEROUTER_STATIC_DIR` | *(embedded)* | Optional filesystem directory overriding embedded `ui/` assets (`--static-dir`). |

@@ -43,8 +43,8 @@ pub struct Cli {
     #[arg(short = 'p', long, env = "PORT", default_value_t = 20128)]
     pub port: u16,
 
-    /// Host/interface to bind (default: 0.0.0.0, env: HOSTNAME).
-    #[arg(short = 'H', long, env = "HOSTNAME", default_value = "0.0.0.0")]
+    /// Host/interface to bind (default: 0.0.0.0, env: HOST).
+    #[arg(short = 'H', long, env = "HOST", default_value = "0.0.0.0")]
     pub host: String,
 
     /// Persistent data directory (env: DATA_DIR, default: ~/.9router or %APPDATA%\9router).
@@ -71,7 +71,7 @@ pub struct Cli {
     #[arg(short = 'l', long, default_value_t = false)]
     pub log: bool,
 
-    /// Accepted for parity with `9router` CLI (auto-update is disabled in the Rust binary).
+    /// Skip the startup update check (reference: `cli/cli.js --skip-update`).
     #[arg(long, default_value_t = false)]
     pub skip_update: bool,
 
@@ -150,6 +150,15 @@ pub enum Command {
     Xai {
         #[command(subcommand)]
         action: XaiCommand,
+    },
+    /// Download, verify and install the latest GitHub release, replacing this binary.
+    Update {
+        /// Install even when the published release is not newer than this build.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Print machine-readable JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 

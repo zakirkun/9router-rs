@@ -1789,7 +1789,7 @@ fn to_arguments_string(value: Option<&Value>) -> String {
 fn strip_ranges(text: &str, ranges: &[(usize, usize)]) -> String {
     let mut content = text.to_string();
     let mut sorted = ranges.to_vec();
-    sorted.sort_by(|a, b| b.0.cmp(&a.0));
+    sorted.sort_by_key(|r| std::cmp::Reverse(r.0));
     for (r_start, r_end) in sorted {
         if r_start > r_end || r_end > content.len() {
             continue;

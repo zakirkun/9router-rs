@@ -91,6 +91,23 @@ async fn main() -> anyhow::Result<()> {
         "9Router gateway listening"
     );
 
+    // Reference runs `checkForUpdate()` in parallel with the server boot and only surfaces
+    // the result in the CLI menu; here it just logs, without blocking the listener.
+    if !cli.skip_update && !ninerouter::update::checks_disabled() {
+        tokio::spawn(async {
+            if let Ok(client) = ninerouter::update::build_client() {
+                if let Some(tag) =
+                    ninerouter::update::check(&client, env!("CARGO_PKG_VERSION")).await
+                {
+                    tracing::warn!(
+                        latest = %tag,
+                        "a newer 9router.rs release is available; run `9router.rs update`"
+                    );
+                }
+            }
+        });
+    }
+
     if should_open_browser(cli.no_browser, cli.tray) {
         open_browser_detached(&dashboard_url);
     }
@@ -200,6 +217,26 @@ async fn run_subcommand(cmd: Command, data_dir: Option<&Path>) -> anyhow::Result
                 json,
             })
             .await
+        }
+        Command::Update { force, json } => {
+            let (updated, from, to) = ninerouter::update::run(force)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "updated": updated,
+                        "from": from,
+                        "to": to,
+                    })
+                );
+            } else if updated {
+                println!("Installed {} (was {})", to, from);
+            } else {
+                println!("Already up to date ({}), latest is {}", from, to);
+            }
+            Ok(())
         }
     }
 }

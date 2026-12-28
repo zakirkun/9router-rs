@@ -8,7 +8,7 @@
           "response": {
             "id": "resp_chatcmpl-think",
             "object": "response",
-            "created_at": 1797444514,
+            "created_at": 1798438257,
             "status": "in_progress",
             "background": false,
             "error": null,
@@ -24,7 +24,7 @@
           "response": {
             "id": "resp_chatcmpl-think",
             "object": "response",
-            "created_at": 1797444514,
+            "created_at": 1798438257,
             "status": "in_progress"
           },
           "sequence_number": 2
@@ -238,7 +238,7 @@
           "response": {
             "id": "resp_chatcmpl-think",
             "object": "response",
-            "created_at": 1797444514,
+            "created_at": 1798438257,
             "status": "completed",
             "background": false,
             "error": null,

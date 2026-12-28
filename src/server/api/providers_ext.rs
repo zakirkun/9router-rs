@@ -3828,7 +3828,7 @@ fn filter_suggested_models(filter_type: &str, raw: &[Value]) -> Option<Vec<Value
                     }
                 })
                 .collect();
-            items.sort_by(|a, b| b.0.cmp(&a.0));
+            items.sort_by_key(|i| std::cmp::Reverse(i.0));
             Some(items.into_iter().map(|(_, v)| v).collect())
         }
         "opencode-free" => {
@@ -3897,7 +3897,7 @@ fn filter_suggested_models(filter_type: &str, raw: &[Value]) -> Option<Vec<Value
                     (ctx.unwrap_or(0), Value::Object(o))
                 })
                 .collect();
-            items.sort_by(|a, b| b.0.cmp(&a.0));
+            items.sort_by_key(|i| std::cmp::Reverse(i.0));
             Some(items.into_iter().map(|(_, v)| v).collect())
         }
         "airforce-free" => {
