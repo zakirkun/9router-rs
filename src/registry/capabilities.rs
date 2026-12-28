@@ -45,6 +45,10 @@ pub struct Capabilities {
     pub thinking_range: Option<ThinkingRange>,
     pub thinking_effort_supported: bool,
     pub long_decode: bool,
+    /// Per-model effort set overriding the format default (`thinkingLevels` in capabilities.js).
+    pub thinking_levels: Option<Vec<String>>,
+    /// Non-streaming hop budget for Gemini 4 long decode (`nonStreamingHopTokens`).
+    pub non_streaming_hop_tokens: Option<i64>,
 }
 
 /// `DEFAULT_CAPABILITIES` safe floor — every resolved result merges over this.
@@ -68,6 +72,8 @@ pub fn default_capabilities() -> Capabilities {
         thinking_range: None,
         thinking_effort_supported: false,
         long_decode: false,
+        thinking_levels: None,
+        non_streaming_hop_tokens: None,
     }
 }
 
@@ -93,6 +99,8 @@ struct CapsPatch {
     long_decode: Option<bool>,
     context_window: Option<i64>,
     max_output: Option<i64>,
+    thinking_levels: Option<&'static [&'static str]>,
+    non_streaming_hop_tokens: Option<i64>,
 }
 
 const EMPTY: CapsPatch = CapsPatch {
@@ -114,6 +122,8 @@ const EMPTY: CapsPatch = CapsPatch {
     long_decode: None,
     context_window: None,
     max_output: None,
+    thinking_levels: None,
+    non_streaming_hop_tokens: None,
 };
 
 impl CapsPatch {
@@ -172,6 +182,12 @@ impl CapsPatch {
         }
         if let Some(v) = self.max_output {
             caps.max_output_tokens = Some(v);
+        }
+        if let Some(v) = self.thinking_levels {
+            caps.thinking_levels = Some(v.iter().map(|s| (*s).to_string()).collect());
+        }
+        if let Some(v) = self.non_streaming_hop_tokens {
+            caps.non_streaming_hop_tokens = Some(v);
         }
         caps
     }
@@ -664,6 +680,914 @@ const DEVIN_CLI_TABLE: &[(&str, CapsPatch)] = &[
 ];
 
 /// `MODEL_CAPABILITIES` exact-id table.
+/// `PROVIDER_CAPABILITIES["gemini"]`
+const PROVIDER_GEMINI_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "gemini-4-carbon",
+        CapsPatch {
+            vision: Some(true),
+            pdf: Some(true),
+            audio_input: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            search: Some(true),
+            thinking_format: Some("gemini-level"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1048576),
+            max_output: Some(65536),
+            long_decode: Some(true),
+            non_streaming_hop_tokens: Some(32768),
+            ..EMPTY
+        },
+    ),
+    (
+        "gemini-4-neon",
+        CapsPatch {
+            vision: Some(true),
+            pdf: Some(true),
+            audio_input: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            search: Some(true),
+            thinking_format: Some("gemini-level"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1048576),
+            max_output: Some(65536),
+            long_decode: Some(true),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["muse"]`
+const PROVIDER_MUSE_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "muse-ember-1.1",
+        CapsPatch {
+            vision: Some(true),
+            audio_input: Some(true),
+            video_input: Some(true),
+            pdf: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai-responses"),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["minimal", "low", "medium", "high", "xhigh", "max"]),
+            context_window: Some(1048576),
+            max_output: Some(524288),
+            ..EMPTY
+        },
+    ),
+    (
+        "muse-ember-1.0",
+        CapsPatch {
+            vision: Some(true),
+            audio_input: Some(true),
+            video_input: Some(true),
+            pdf: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai-responses"),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["minimal", "low", "medium", "high", "xhigh", "max"]),
+            context_window: Some(1048576),
+            max_output: Some(524288),
+            ..EMPTY
+        },
+    ),
+    (
+        "muse-wonder-1.0",
+        CapsPatch {
+            vision: Some(true),
+            audio_input: Some(true),
+            video_input: Some(true),
+            pdf: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai-responses"),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["minimal", "low", "medium", "high", "xhigh", "max"]),
+            context_window: Some(1048576),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["opencode-zen"]`
+const PROVIDER_OPENCODE_ZEN_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "deepseek-v4.1-flash-fast",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_levels: Some(&["none", "low", "high", "max"]),
+            context_window: Some(1000000),
+            max_output: Some(384000),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-5.3-fast",
+        CapsPatch {
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["low", "high", "max"]),
+            context_window: Some(1000000),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+    (
+        "kimi-k3.1-pro-fast",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["low", "high", "max"]),
+            context_window: Some(1048576),
+            max_output: Some(1048576),
+            ..EMPTY
+        },
+    ),
+    (
+        "gpt-6.3-astra",
+        CapsPatch {
+            vision: Some(true),
+            pdf: Some(true),
+            reasoning: Some(true),
+            search: Some(true),
+            thinking_format: Some("openai-responses"),
+            context_window: Some(1050000),
+            max_output: Some(128000),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["low", "medium", "high", "xhigh", "max"]),
+            audio_input: Some(true),
+            ..EMPTY
+        },
+    ),
+    (
+        "muse-ember-1.1",
+        CapsPatch {
+            vision: Some(true),
+            audio_input: Some(false),
+            video_input: Some(true),
+            pdf: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai-responses"),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["minimal", "low", "medium", "high", "xhigh", "max"]),
+            context_window: Some(1048576),
+            max_output: Some(270000),
+            ..EMPTY
+        },
+    ),
+    (
+        "grok-4.7",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai-responses"),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["low", "medium", "high", "xhigh"]),
+            context_window: Some(500000),
+            max_output: Some(500000),
+            ..EMPTY
+        },
+    ),
+    (
+        "amazon-ergo-1.0",
+        CapsPatch {
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["low", "medium", "high", "xhigh", "max"]),
+            context_window: Some(1048576),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["cloudflare-ai"]`
+const PROVIDER_CLOUDFLARE_AI_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "@cf/thinkingmachines/inkling-2-small",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(1048576),
+            ..EMPTY
+        },
+    ),
+    (
+        "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(384000),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["alicode"]`
+const PROVIDER_ALICODE_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "qwen3.7-plus",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("qwen"),
+            context_window: Some(1000000),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+    (
+        "qwen3.6-plus",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("qwen"),
+            context_window: Some(1000000),
+            max_output: Some(65536),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["alims-intl"]`
+const PROVIDER_ALIMS_INTL_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "qwen4-max",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            pdf: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("qwen"),
+            context_window: Some(1000000),
+            max_output: Some(262144),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-5.4",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("zai"),
+            thinking_effort_supported: Some(true),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["low", "high", "max"]),
+            context_window: Some(1048576),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+    (
+        "kimi-k3.1-pro",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("kimi"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1048576),
+            max_output: Some(1048576),
+            ..EMPTY
+        },
+    ),
+    (
+        "deepseek-v4.1-flash-1214",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("deepseek"),
+            context_window: Some(1000000),
+            max_output: Some(393216),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["volcengine-ark"]`
+const PROVIDER_VOLCENGINE_ARK_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "doubao-seed-2.1-pro",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(262144),
+            ..EMPTY
+        },
+    ),
+    (
+        "doubao-seed-2.1-lite",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            audio_input: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(262144),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-5.4",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+    (
+        "deepseek-v4.1-flash-1214",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(393216),
+            ..EMPTY
+        },
+    ),
+    (
+        "kimi-k3.1-pro",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(1048576),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["cerebras"]`
+const PROVIDER_CEREBRAS_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "inkling-2-small",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(262144),
+            max_output: Some(40960),
+            ..EMPTY
+        },
+    ),
+    (
+        "qwen-3.8-27b",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(131072),
+            max_output: Some(40960),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["groq"]`
+const PROVIDER_GROQ_TABLE: &[(&str, CapsPatch)] = &[(
+    "qwen/qwen3.8-27b",
+    CapsPatch {
+        vision: Some(true),
+        reasoning: Some(true),
+        thinking_format: Some("openai"),
+        context_window: Some(131072),
+        max_output: Some(16384),
+        ..EMPTY
+    },
+)];
+
+/// `PROVIDER_CAPABILITIES["sambanova"]`
+const PROVIDER_SAMBANOVA_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "MiniMax-M3.1-Flash",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(1048576),
+            ..EMPTY
+        },
+    ),
+    (
+        "GLM-5.3",
+        CapsPatch {
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(1048576),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["fireworks"]`
+const PROVIDER_FIREWORKS_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(384000),
+            ..EMPTY
+        },
+    ),
+    (
+        "accounts/fireworks/models/kimi-k3p1-pro",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(1048576),
+            ..EMPTY
+        },
+    ),
+    (
+        "accounts/fireworks/models/minimax-m3p1-flash",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(524288),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["together"]`
+const PROVIDER_TOGETHER_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(384000),
+            ..EMPTY
+        },
+    ),
+    (
+        "stepfun-ai/Step-5",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(65536),
+            ..EMPTY
+        },
+    ),
+    (
+        "thinkingmachines/Inkling-2-Small",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(262144),
+            ..EMPTY
+        },
+    ),
+    (
+        "moonshotai/Kimi-K3.1-Pro",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(1048576),
+            ..EMPTY
+        },
+    ),
+    (
+        "MiniMaxAI/MiniMax-M3.1-Flash",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(524288),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["synthetic"]`
+const PROVIDER_SYNTHETIC_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "hf:Amazon-FMR/Ergo",
+        CapsPatch {
+            reasoning: Some(true),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["low", "medium", "high", "xhigh", "max"]),
+            thinking_format: Some("openai"),
+            context_window: Some(524288),
+            max_output: Some(65536),
+            ..EMPTY
+        },
+    ),
+    (
+        "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_levels: Some(&["none", "low", "high", "xhigh", "max"]),
+            thinking_format: Some("openai"),
+            context_window: Some(524288),
+            max_output: Some(65536),
+            ..EMPTY
+        },
+    ),
+    (
+        "hf:moonshotai/Kimi-K3.1-Pro",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["low", "high", "max"]),
+            thinking_format: Some("openai"),
+            context_window: Some(524288),
+            max_output: Some(65536),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["featherless"]`
+const PROVIDER_FEATHERLESS_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "Amazon-FMR/Ergo",
+        CapsPatch {
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(262144),
+            max_output: Some(32768),
+            ..EMPTY
+        },
+    ),
+    (
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        CapsPatch {
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(262144),
+            max_output: Some(32768),
+            ..EMPTY
+        },
+    ),
+    (
+        "moonshotai/Kimi-K3.1-Pro",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(262144),
+            ..EMPTY
+        },
+    ),
+    (
+        "Qwen/Qwen4-35B-A3B",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(32768),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["morph"]`
+const PROVIDER_MORPH_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "morph-ergo",
+        CapsPatch {
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+    (
+        "morph-dsv41flash-1214",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(1048576),
+            ..EMPTY
+        },
+    ),
+    (
+        "morph-kimik31",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(1048576),
+            ..EMPTY
+        },
+    ),
+    (
+        "morph-qwen4-35b-a3b",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["deeprelay"]`
+const PROVIDER_DEEPRELAY_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "glm-5.4",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            search: Some(true),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["minimal", "low", "medium", "high", "xhigh", "max"]),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+    (
+        "deepseek-v4.1-flash-1214",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            search: Some(true),
+            thinking_levels: Some(&["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(393216),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["runcrate"]`
+const PROVIDER_RUNCRATE_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(1048576),
+            ..EMPTY
+        },
+    ),
+    (
+        "Qwen/Qwen3.8-27B",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(262144),
+            max_output: Some(235929),
+            ..EMPTY
+        },
+    ),
+    (
+        "MiniMaxAI/minimax-m3-1-flash",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1000000),
+            max_output: Some(1000000),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["bazaarlink"]`
+const PROVIDER_BAZAARLINK_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "deepseek-v4.1-flash-1214",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_levels: Some(&["none", "low", "high", "max"]),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(943718),
+            ..EMPTY
+        },
+    ),
+    (
+        "qwen4-35b-a3b",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_levels: Some(&["none", "low", "high", "xhigh"]),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(65536),
+            ..EMPTY
+        },
+    ),
+    (
+        "qwen4-max",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_levels: Some(&["none", "low", "high", "xhigh"]),
+            thinking_format: Some("openai"),
+            context_window: Some(1000000),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+    (
+        "kimi-k3.1-pro",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_levels: Some(&["none", "low", "high", "max"]),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(943718),
+            ..EMPTY
+        },
+    ),
+    (
+        "gpt-6.3-astra",
+        CapsPatch {
+            vision: Some(true),
+            audio_input: Some(true),
+            pdf: Some(true),
+            reasoning: Some(true),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["low", "medium", "high", "xhigh", "max"]),
+            thinking_format: Some("openai"),
+            context_window: Some(1050000),
+            max_output: Some(128000),
+            ..EMPTY
+        },
+    ),
+    (
+        "minimax-m3.1-flash",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_can_disable: Some(false),
+            thinking_levels: Some(&["low", "medium", "high", "xhigh", "max"]),
+            thinking_format: Some("openai"),
+            context_window: Some(1000000),
+            max_output: Some(524288),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["llm7"]`
+const PROVIDER_LLM7_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "ergo",
+        CapsPatch {
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1000000),
+            ..EMPTY
+        },
+    ),
+    (
+        "glm-5.4",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1000000),
+            ..EMPTY
+        },
+    ),
+    (
+        "gpt-6.3-astra",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1050000),
+            ..EMPTY
+        },
+    ),
+    (
+        "kimi-k3.1-pro",
+        CapsPatch {
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1000000),
+            ..EMPTY
+        },
+    ),
+    (
+        "minimax-m3.1-flash",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(975000),
+            ..EMPTY
+        },
+    ),
+];
+
+/// `PROVIDER_CAPABILITIES["kilo-gateway"]`
+const PROVIDER_KILO_GATEWAY_TABLE: &[(&str, CapsPatch)] = &[
+    (
+        "prime-intellect/intellect-4:free",
+        CapsPatch {
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+    (
+        "recursive/flint-v1.1:free",
+        CapsPatch {
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(262144),
+            max_output: Some(235929),
+            ..EMPTY
+        },
+    ),
+    (
+        "nvidia/nemotron-3.5-super-vl:free",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1000000),
+            max_output: Some(131072),
+            ..EMPTY
+        },
+    ),
+    (
+        "nvidia/nemotron-3.5-lightning:free",
+        CapsPatch {
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1000000),
+            max_output: Some(65536),
+            ..EMPTY
+        },
+    ),
+];
+
 const MODEL_CAPABILITIES_LIST: &[(&str, CapsPatch)] = &[
     (
         "sensenova-6.8-flash-lite",
@@ -1095,6 +2019,36 @@ const MODEL_CAPABILITIES_LIST: &[(&str, CapsPatch)] = &[
             thinking_format: Some("openai"),
             context_window: Some(1_048_576),
             max_output: Some(65_536),
+            ..EMPTY
+        },
+    ),
+    (
+        "claude-opus-5-6",
+        CapsPatch {
+            vision: Some(true),
+            pdf: Some(true),
+            reasoning: Some(true),
+            search: Some(true),
+            thinking_format: Some("claude-adaptive"),
+            context_window: Some(1_000_000),
+            max_output: Some(128_000),
+            thinking_can_disable: Some(false),
+            forced_tool_choice: Some(false),
+            ..EMPTY
+        },
+    ),
+    (
+        "claude-sonnet-5-6",
+        CapsPatch {
+            vision: Some(true),
+            pdf: Some(true),
+            reasoning: Some(true),
+            search: Some(true),
+            thinking_format: Some("claude-adaptive"),
+            context_window: Some(1_000_000),
+            max_output: Some(128_000),
+            thinking_can_disable: Some(false),
+            forced_tool_choice: Some(false),
             ..EMPTY
         },
     ),
@@ -1749,6 +2703,26 @@ fn provider_override(provider: &str, model: &str, base_model: &str) -> Option<Ca
             ("sensenova-6.8-flash-lite", SENSENOVA_INTL_CHAT),
             ("sensenova-6.7-flash-lite", SENSENOVA_INTL_CHAT),
         ],
+        "gemini" => PROVIDER_GEMINI_TABLE,
+        "muse" => PROVIDER_MUSE_TABLE,
+        "opencode-zen" => PROVIDER_OPENCODE_ZEN_TABLE,
+        "cloudflare-ai" => PROVIDER_CLOUDFLARE_AI_TABLE,
+        "alicode" => PROVIDER_ALICODE_TABLE,
+        "alims-intl" => PROVIDER_ALIMS_INTL_TABLE,
+        "volcengine-ark" => PROVIDER_VOLCENGINE_ARK_TABLE,
+        "cerebras" => PROVIDER_CEREBRAS_TABLE,
+        "groq" => PROVIDER_GROQ_TABLE,
+        "sambanova" => PROVIDER_SAMBANOVA_TABLE,
+        "fireworks" => PROVIDER_FIREWORKS_TABLE,
+        "together" => PROVIDER_TOGETHER_TABLE,
+        "synthetic" => PROVIDER_SYNTHETIC_TABLE,
+        "featherless" => PROVIDER_FEATHERLESS_TABLE,
+        "morph" => PROVIDER_MORPH_TABLE,
+        "deeprelay" => PROVIDER_DEEPRELAY_TABLE,
+        "runcrate" => PROVIDER_RUNCRATE_TABLE,
+        "bazaarlink" => PROVIDER_BAZAARLINK_TABLE,
+        "llm7" => PROVIDER_LLM7_TABLE,
+        "kilo-gateway" => PROVIDER_KILO_GATEWAY_TABLE,
         _ => return None,
     };
 
@@ -1959,6 +2933,23 @@ const PATTERN_CAPABILITIES: &[(&str, CapsPatch)] = &[
             thinking_can_disable: Some(false),
             context_window: Some(1_048_576),
             max_output: Some(65_536),
+            long_decode: Some(true),
+            ..EMPTY
+        },
+    ),
+    (
+        "*gemini-helium*",
+        CapsPatch {
+            vision: Some(true),
+            pdf: Some(true),
+            audio_input: Some(true),
+            video_input: Some(true),
+            reasoning: Some(true),
+            search: Some(true),
+            thinking_format: Some("gemini-level"),
+            thinking_can_disable: Some(false),
+            context_window: Some(1048576),
+            max_output: Some(65536),
             long_decode: Some(true),
             ..EMPTY
         },
@@ -2618,6 +3609,30 @@ const PATTERN_CAPABILITIES: &[(&str, CapsPatch)] = &[
         },
     ),
     (
+        "*deepseek-v4-1*",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("deepseek"),
+            thinking_effort_supported: Some(true),
+            context_window: Some(1000000),
+            max_output: Some(128000),
+            ..EMPTY
+        },
+    ),
+    (
+        "*deepseek-v41*",
+        CapsPatch {
+            vision: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("deepseek"),
+            thinking_effort_supported: Some(true),
+            context_window: Some(1000000),
+            max_output: Some(128000),
+            ..EMPTY
+        },
+    ),
+    (
         "*deepseek-v4*",
         CapsPatch {
             reasoning: Some(true),
@@ -2884,6 +3899,19 @@ const PATTERN_CAPABILITIES: &[(&str, CapsPatch)] = &[
         },
     ),
     // ── Muse Spark ───────────────────────────────────────────────────
+    (
+        "*muse*ember*",
+        CapsPatch {
+            vision: Some(true),
+            video_input: Some(true),
+            pdf: Some(true),
+            reasoning: Some(true),
+            thinking_format: Some("openai"),
+            context_window: Some(1048576),
+            max_output: Some(524288),
+            ..EMPTY
+        },
+    ),
     (
         "*muse*spark*",
         CapsPatch {
@@ -3286,6 +4314,8 @@ fn aggregate_combo_inner(
         thinking_off_type: first.thinking_off_type.clone(),
         forced_tool_choice: first.forced_tool_choice,
         long_decode: first.long_decode,
+        thinking_levels: first.thinking_levels.clone(),
+        non_streaming_hop_tokens: None,
         context_length: min_ctx,
         max_output_tokens: max_out,
     })
@@ -3587,6 +4617,9 @@ pub fn get_thinking_levels(provider: Option<&str>, model: &str) -> Option<Vec<St
 
     let mut levels: Vec<String> = if let Some(ml) = model_levels {
         ml
+    } else if let Some(cl) = caps.thinking_levels.clone() {
+        // `caps.thinkingLevels` outranks the pattern table in `thinkingLevels.js`.
+        cl
     } else if let Some(hl) = hit_levels {
         hl.iter().map(|s| (*s).to_string()).collect()
     } else if is_openai_compatible(provider_str)
@@ -3710,6 +4743,66 @@ mod tests {
         assert!(!is_gemini4_model("gemini-3.5-flash"));
         assert!(!is_gemini4_model("gemini-40-pro"));
         assert!(!is_gemini4_model("my-gemini-4"));
+    }
+
+    #[test]
+    fn v065_provider_tables_and_thinking_levels() {
+        // v0.6.5 provider rows absent before this port (capabilities.js PROVIDER_CAPABILITIES).
+        let helium = get_capabilities_for_model("antigravity", "gemini-helium");
+        assert!(helium.vision && helium.long_decode);
+        assert_eq!(helium.thinking_format.as_deref(), Some("gemini-level"));
+
+        let carbon = get_capabilities_for_model("gemini", "gemini-4-carbon");
+        assert_eq!(carbon.non_streaming_hop_tokens, Some(32_768));
+        assert_eq!(carbon.max_output_tokens, Some(65_536));
+
+        let muse = get_capabilities_for_model("muse", "muse-ember-1.1");
+        assert!(muse.audio_input && muse.video_input && muse.pdf);
+        assert_eq!(muse.max_output_tokens, Some(524_288));
+        assert_eq!(
+            muse.thinking_levels.as_deref(),
+            Some(
+                ["minimal", "low", "medium", "high", "xhigh", "max"]
+                    .map(str::to_string)
+                    .as_slice()
+            )
+        );
+
+        // thinkingLevels outranks the format default in getThinkingLevels.
+        assert_eq!(
+            get_thinking_levels(Some("muse"), "muse-ember-1.1"),
+            Some(
+                ["minimal", "low", "medium", "high", "xhigh", "max"]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            )
+        );
+
+        // opencode-zen fast rows keep their per-model effort sets and canDisable.
+        let fast = get_capabilities_for_model("opencode-zen", "kimi-k3.1-pro-fast");
+        assert!(fast.video_input);
+        assert_eq!(fast.thinking_can_disable, Some(false));
+        assert_eq!(fast.max_output_tokens, Some(1_048_576));
+
+        // A sample of the newly ported provider tables.
+        let groq = get_capabilities_for_model("groq", "qwen/qwen3.8-27b");
+        assert_eq!(groq.max_output_tokens, Some(16_384));
+        let bazaar = get_capabilities_for_model("bazaarlink", "deepseek-v4.1-flash-1214");
+        assert_eq!(bazaar.max_output_tokens, Some(943_718));
+        let kilo = get_capabilities_for_model("kilo-gateway", "nvidia/nemotron-3.5-super-vl:free");
+        assert!(kilo.vision && kilo.video_input);
+
+        // New families that only have pattern rows.
+        let ember = get_capabilities_for_model("acme", "some-muse-ember-9");
+        assert_eq!(ember.max_output_tokens, Some(524_288));
+        let v41 = get_capabilities_for_model("acme", "vendor/deepseek-v4-1-flash");
+        assert_eq!(v41.context_length, Some(1_000_000));
+
+        // Claude 5.6 exact rows.
+        let opus56 = get_capabilities_for_model("anthropic", "claude-opus-5-6");
+        assert_eq!(opus56.thinking_can_disable, Some(false));
+        assert_eq!(opus56.forced_tool_choice, Some(false));
     }
 
     #[test]

@@ -6,6 +6,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 const TTL_MS: i64 = 1000 * 60 * 60;
@@ -42,6 +43,13 @@ struct Store {
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::default()));
+
+/// SQLite write-through handle, bound on the first request that carries a Claude body.
+static PERSIST_DB: LazyLock<Mutex<Option<crate::db::Db>>> = LazyLock::new(|| Mutex::new(None));
+static HYDRATED: AtomicBool = AtomicBool::new(false);
+
+/// `thinkingCache.kind` for stored Claude turns.
+pub const THINKING_KIND: &str = "claude-turn";
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -227,7 +235,134 @@ pub fn store_claude_thinking(
         store.total_chars += size;
     }
     store.prune(now);
+    let persisted: Vec<(String, Value)> = segments
+        .iter()
+        .map(|seg| (seg.tool_use_id.clone(), persisted_value(&key, &segments)))
+        .collect();
+    drop(store);
+    spawn_persist(persisted);
     true
+}
+
+/// Fire-and-forget SQLite write-through (`writeThinking(changes)` in `thinkingRepo.js`).
+fn spawn_persist(changes: Vec<(String, Value)>) {
+    if changes.is_empty() {
+        return;
+    }
+    let Some(db) = PERSIST_DB.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let changes = changes
+            .into_iter()
+            .map(|(id, value)| (THINKING_KIND.to_string(), id, Some(value)))
+            .collect();
+        db.thinking_write(changes).await;
+    });
+}
+
+fn spawn_forget(ids: Vec<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    let Some(db) = PERSIST_DB.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let changes = ids
+            .into_iter()
+            .map(|id| (THINKING_KIND.to_string(), id, None))
+            .collect();
+        db.thinking_write(changes).await;
+    });
+}
+
+/// Hydrate the RAM cache from `thinkingCache` once per process and bind `db` for
+/// write-through persistence (`hydrate` side of `thinkingRepo.js` + `claudeThinkingStore.js`).
+pub async fn hydrate_claude_thinking(db: &crate::db::Db) {
+    {
+        let mut slot = PERSIST_DB.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(db.clone());
+    }
+    if HYDRATED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let now = now_ms();
+    let rows = db.thinking_load(THINKING_KIND).await;
+    let loaded = rows.len();
+    if loaded > 0 {
+        let Ok(mut store) = STORE.lock() else {
+            return;
+        };
+        for (value, expires_at) in rows {
+            let Some(entry) = persisted_entry(&value, expires_at, now) else {
+                continue;
+            };
+            for seg in &entry.segments {
+                store.entries.shift_remove(&seg.tool_use_id);
+                store.entries.insert(seg.tool_use_id.clone(), entry.clone());
+            }
+            store.total_chars = store.total_chars.saturating_add(entry.size);
+        }
+        store.prune(now);
+        tracing::debug!(
+            loaded,
+            "hydrated persisted Claude thinking blocks from SQLite"
+        );
+    }
+}
+
+/// Decode one persisted `{ key, segments: [{ toolUseId, blocks }] }` row back into an `Entry`.
+fn persisted_entry(value: &Value, expires_at: i64, now: i64) -> Option<Entry> {
+    let key = value.get("key").and_then(Value::as_str)?.to_string();
+    let mut segments = Vec::new();
+    let mut size = 0usize;
+    for seg in value.get("segments").and_then(Value::as_array)? {
+        let tool_use_id = seg.get("toolUseId").and_then(Value::as_str)?;
+        if tool_use_id.is_empty() {
+            return None;
+        }
+        let blocks = seg.get("blocks").and_then(Value::as_array)?.clone();
+        for block in &blocks {
+            size += block_size(block);
+        }
+        segments.push(StoredSegment {
+            tool_use_id: tool_use_id.to_string(),
+            blocks,
+        });
+    }
+    if segments.is_empty() || size == 0 {
+        return None;
+    }
+    Some(Entry {
+        key,
+        segments,
+        size,
+        expires_at: expires_at.min(now.saturating_add(TTL_MS)),
+    })
+}
+
+/// JSON shape written to `thinkingCache` for one tool-use id.
+fn persisted_value(key: &str, segments: &[StoredSegment]) -> Value {
+    let segs: Vec<Value> = segments
+        .iter()
+        .map(|seg| {
+            json!({
+                "toolUseId": seg.tool_use_id,
+                "blocks": seg.blocks,
+            })
+        })
+        .collect();
+    json!({ "key": key, "segments": segs })
 }
 
 pub fn restore_claude_thinking(
@@ -268,9 +403,12 @@ pub fn forget_claude_thinking(tool_use_ids: &[String]) {
             }
         }
     }
-    for id in doomed {
-        store.delete_key(&id);
+    for id in &doomed {
+        store.delete_key(id);
     }
+    let doomed: Vec<String> = doomed.into_iter().collect();
+    drop(store);
+    spawn_forget(doomed);
 }
 
 pub fn remember_claude_signatures(content: &[Value], provider: Option<&str>, model: Option<&str>) {
@@ -426,4 +564,8 @@ pub fn clear_claude_thinking_store() {
         store.seen_signatures.clear();
         store.total_chars = 0;
     }
+    if let Ok(mut slot) = PERSIST_DB.lock() {
+        *slot = None;
+    }
+    HYDRATED.store(false, Ordering::Release);
 }

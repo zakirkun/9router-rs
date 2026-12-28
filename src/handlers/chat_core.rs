@@ -370,6 +370,12 @@ pub async fn handle_chat_core(state: &AppState, args: ChatCoreArgs) -> ChatCoreR
         crate::translator::formats::gemini::hydrate_gemini_thought_signatures(&state.db).await;
     }
 
+    // Claude turn replay cache (`thinkingRepo.js` + `claudeThinkingStore.js`): bind SQLite for
+    // write-through and hydrate persisted turns once per process.
+    if source_format == Format::Claude || target_format == Format::Claude {
+        crate::translator::formats::claude::hydrate_claude_thinking(&state.db).await;
+    }
+
     // Provider-level thinking config override (only if client hasn't set)
     if let Some(mode) = provider_thinking
         .as_ref()

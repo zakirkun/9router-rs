@@ -6087,68 +6087,158 @@ async fn fetch_clinepass_usage(state: &AppState, creds: &Credentials) -> Value {
 // 27. Normalized OpenRouter / KiloCode / Trae / Windsurf / Nous / Qwen
 // ─────────────────────────────────────────────────────────────────────────────
 
-async fn fetch_openrouter_usage(state: &AppState, creds: &Credentials) -> Value {
-    let Some(token) = creds.token() else {
-        return json!({ "message": "OpenRouter API key not available." });
-    };
+/// One authenticated `GET` for the OpenRouter usage endpoints, returning `(status, body)`.
+async fn openrouter_get(
+    state: &AppState,
+    creds: &Credentials,
+    token: &str,
+    url: &str,
+) -> Option<(u16, String)> {
     let mut hdrs = IndexMap::new();
     hdrs.insert("Authorization".into(), format!("Bearer {token}"));
     hdrs.insert("Accept".into(), "application/json".into());
-    let target = apply_relay_url("https://openrouter.ai/api/v1/auth/key", &mut hdrs, creds);
-    let Ok(client) = state.http.client_for(&target, Some(creds)) else {
-        return json!({ "message": "OpenRouter HTTP client error." });
-    };
-    let resp = match tokio::time::timeout(
+    let target = apply_relay_url(url, &mut hdrs, creds);
+    let client = state.http.client_for(&target, Some(creds)).ok()?;
+    let resp = tokio::time::timeout(
         Duration::from_secs(10),
         client.get(&target).headers(to_header_map(&hdrs)).send(),
     )
     .await
-    {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => return json!({ "message": format!("OpenRouter usage fetch failed: {e}") }),
-        Err(_) => return json!({ "message": "OpenRouter usage request timed out." }),
+    .ok()?
+    .ok()?;
+    let status = resp.status().as_u16();
+    Some((status, resp.text().await.unwrap_or_default()))
+}
+
+/// `getOpenRouterUsage` (`open-sse/services/usage/openrouter.js`): `GET /api/v1/key`, plus
+/// `/api/v1/credits` for paid accounts. Each counter becomes its own quota entry.
+async fn fetch_openrouter_usage(state: &AppState, creds: &Credentials) -> Value {
+    const KEY_URL: &str = "https://openrouter.ai/api/v1/key";
+    const CREDITS_URL: &str = "https://openrouter.ai/api/v1/credits";
+    let Some(token) = creds
+        .api_key_str()
+        .or_else(|| creds.token())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json!({ "message": "OpenRouter API key not available. Add a key to view usage." });
     };
-    if !resp.status().is_success() {
+
+    let Some((status, text)) = openrouter_get(state, creds, token, KEY_URL).await else {
         return json!({
-            "message": format!("OpenRouter connected. Usage API returned {}.", resp.status().as_u16())
+            "plan": "OpenRouter",
+            "message": "Unable to fetch OpenRouter usage right now.",
+            "quotas": {},
+        });
+    };
+    if status == 401 || status == 403 {
+        return json!({
+            "plan": "OpenRouter",
+            "message": "OpenRouter authentication failed. Check the API key."
         });
     }
-    let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-    let data = body.get("data").unwrap_or(&body);
-    let is_free = data.get("is_free_tier").and_then(Value::as_bool) == Some(true);
-    let plan = if is_free { "Free" } else { "Pay-as-you-go" };
-    let used = to_finite_f64(data.get("usage"), 0.0);
-    let limit = to_opt_finite_f64(data.get("limit")).filter(|&v| v > 0.0);
+    if !(200..300).contains(&status) {
+        let err = text.chars().take(120).collect::<String>();
+        return json!({
+            "plan": "OpenRouter",
+            "message": if err.is_empty() {
+                format!("OpenRouter usage API error ({status})")
+            } else {
+                format!("OpenRouter usage API error ({status}): {err}")
+            },
+        });
+    }
+    let Ok(key_body) = serde_json::from_str::<Value>(&text) else {
+        return json!({ "message": "OpenRouter usage response was not JSON." });
+    };
+    let Some(key) = key_body.get("data").filter(|d| d.is_object()) else {
+        return json!({ "message": "OpenRouter usage response was not JSON." });
+    };
+
+    let is_free_tier = key.get("is_free_tier").and_then(Value::as_bool) == Some(true);
     let mut quotas = Map::new();
-    if let Some(lim) = limit {
-        let rem =
-            to_opt_finite_f64(data.get("limit_remaining")).unwrap_or_else(|| (lim - used).max(0.0));
+
+    if !is_free_tier {
+        if let Some((cstatus, ctext)) = openrouter_get(state, creds, token, CREDITS_URL).await {
+            if (200..300).contains(&cstatus) {
+                if let Ok(cbody) = serde_json::from_str::<Value>(&ctext) {
+                    let cd = cbody.get("data").unwrap_or(&cbody);
+                    let total = to_opt_finite_f64(
+                        cd.get("total_credits")
+                            .or_else(|| cd.get("balance"))
+                            .or_else(|| cd.get("credit_balance"))
+                            .or_else(|| cd.get("limit")),
+                    )
+                    .unwrap_or(0.0);
+                    let used = to_finite_f64(
+                        cd.get("total_usage")
+                            .or_else(|| cd.get("used"))
+                            .or_else(|| cd.get("spent"))
+                            .or_else(|| cd.get("usage")),
+                        0.0,
+                    );
+                    quotas.insert(
+                        "Credits".into(),
+                        json!({
+                            "name": "Credits",
+                            "unit": "USD",
+                            "used": used,
+                            "total": total,
+                            "resetAt": Value::Null,
+                        }),
+                    );
+                }
+            }
+        }
+
+        // Effective in-flight budget (`{ limit_usd, spend_usd, remaining_usd, resets_at }`).
+        if let Some(budget) = key.get("effective_budget").filter(|b| b.is_object()) {
+            quotas.insert(
+                "Budget".into(),
+                json!({
+                    "name": "Budget",
+                    "unit": "USD",
+                    "used": to_finite_f64(budget.get("spend_usd"), 0.0),
+                    "total": to_opt_finite_f64(budget.get("limit_usd")).unwrap_or(0.0),
+                    "resetAt": parse_reset_time(budget.get("resets_at")),
+                }),
+            );
+        }
+    }
+
+    // Free-model daily request counter, reported for free and paid keys alike.
+    if let Some(fr) = key
+        .get("free_model_daily_requests")
+        .filter(|f| f.is_object())
+    {
+        let used = to_finite_f64(fr.get("used"), 0.0);
+        let limit = to_opt_finite_f64(fr.get("limit")).unwrap_or(0.0);
         quotas.insert(
-            "Credits ($)".into(),
+            "Free requests".into(),
             json!({
-                "used": round2(used),
-                "total": round2(lim),
-                "remaining": round2(rem),
-                "remainingPercentage": ((rem / lim) * 100.0).clamp(0.0, 100.0),
-                "resetAt": Value::Null,
-                "unlimited": false,
-                "unit": "USD",
-            }),
-        );
-    } else {
-        quotas.insert(
-            "Used ($)".into(),
-            json!({
-                "used": round2(used),
-                "total": 0,
-                "remainingPercentage": 100,
-                "resetAt": Value::Null,
-                "unlimited": true,
-                "unit": "USD",
+                "name": "Free requests",
+                "unit": "requests",
+                "used": used,
+                "total": limit,
+                "resetAt": next_utc_midnight(),
             }),
         );
     }
-    json!({ "plan": plan, "quotas": Value::Object(quotas) })
+
+    json!({ "plan": "OpenRouter", "quotas": Value::Object(quotas) })
+}
+
+/// Daily reset for OpenRouter free-model credits: next UTC midnight, ISO-8601.
+fn next_utc_midnight() -> String {
+    let now = Utc::now();
+    let tomorrow = now
+        .date_naive()
+        .succ_opt()
+        .unwrap_or_else(|| now.date_naive());
+    tomorrow
+        .and_hms_opt(0, 0, 0)
+        .map(|dt| dt.and_utc().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+        .unwrap_or_default()
 }
 
 async fn fetch_kilocode_usage(state: &AppState, creds: &Credentials) -> Value {
@@ -7031,6 +7121,18 @@ pub async fn usage_stream_live(State(state): State<AppState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openrouter_free_request_reset_is_next_utc_midnight() {
+        let reset = next_utc_midnight();
+        assert!(
+            reset.ends_with("T00:00:00.000Z"),
+            "unexpected reset: {reset}"
+        );
+        let parsed = chrono::DateTime::parse_from_rfc3339(&reset).unwrap();
+        assert!(parsed.with_timezone(&Utc) > Utc::now());
+        assert!(parsed.with_timezone(&Utc) - Utc::now() <= chrono::Duration::hours(24));
+    }
 
     #[test]
     fn grok_cli_grpc_web_quota_frame_roundtrip_and_trailers() {

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 const MIGRATION_TARGET_VERSION: i64 = 1;
 const MAX_BACKUPS_TO_KEEP: usize = 3;
-const BACKUP_EXCLUDE_TABLES: &[&str] = &["requestDetails"];
+const BACKUP_EXCLUDE_TABLES: &[&str] = &["requestDetails", "thinkingCache"];
 
 /// Complete column list per table for additive `syncSchemaFromTables`
 /// (matches `TABLES` in `src/lib/db/schema.js`).
@@ -130,6 +130,16 @@ const ALL_TABLE_COLUMNS: &[(&str, &[(&str, &str)])] = &[
             ("connectionId", "TEXT"),
             ("status", "TEXT"),
             ("data", "TEXT NOT NULL DEFAULT '{}'"),
+        ],
+    ),
+    (
+        "thinkingCache",
+        &[
+            ("key", "TEXT"),
+            ("kind", "TEXT NOT NULL DEFAULT ''"),
+            ("expiresAt", "INTEGER NOT NULL DEFAULT 0"),
+            ("sizeBytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("payload", "TEXT NOT NULL DEFAULT ''"),
         ],
     ),
 ];

@@ -4440,8 +4440,11 @@ pub fn supports_gemini_long_decode(provider: &str, model: &str) -> bool {
     registry::capabilities::get_capabilities_for_model(provider, model).long_decode
 }
 
-/// Long decode runs only when the caller asked for more than a single hop can return (> 64K)
-/// and the model supports long decode (`wantsGeminiLongDecode`).
+/// Long decode runs only when the caller asked for more than a single hop can return
+/// (`wantsGeminiLongDecode(provider, model, generationConfig, stream = false)`).
+///
+/// The non-streaming hop budget is `caps.nonStreamingHopTokens` when set (Gemini 4 Carbon
+/// publishes 32768), otherwise the streaming 64K constant.
 pub fn wants_gemini_long_decode(
     provider: &str,
     model: &str,
@@ -4454,7 +4457,14 @@ pub fn wants_gemini_long_decode(
         })
         .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
         .unwrap_or(0);
-    max_out > GEMINI_HOP_OUTPUT_TOKENS && supports_gemini_long_decode(provider, model)
+    let caps = registry::capabilities::get_capabilities_for_model(provider, model);
+    if !caps.long_decode {
+        return false;
+    }
+    let limit = caps
+        .non_streaming_hop_tokens
+        .unwrap_or(GEMINI_HOP_OUTPUT_TOKENS);
+    max_out > limit
 }
 
 /// Sum numeric `usageMetadata` fields across hops (`addGeminiUsage`).

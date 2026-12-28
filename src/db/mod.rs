@@ -14,6 +14,7 @@ pub mod pricing;
 pub mod proxy_pools;
 pub mod request_details;
 pub mod settings;
+pub mod thinking_cache;
 pub mod usage;
 
 use rusqlite::Connection as SqlConnection;
@@ -56,6 +57,8 @@ const SCHEMA_SQL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_combo_name ON combos(name)",
     "CREATE TABLE IF NOT EXISTS kv (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key))",
     "CREATE INDEX IF NOT EXISTS idx_kv_scope ON kv(scope)",
+    "CREATE TABLE IF NOT EXISTS thinkingCache (key TEXT PRIMARY KEY, kind TEXT NOT NULL, expiresAt INTEGER NOT NULL, sizeBytes INTEGER NOT NULL, payload TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_thinking_expiry ON thinkingCache(expiresAt, sizeBytes)",
     "CREATE TABLE IF NOT EXISTS usageHistory (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, provider TEXT, model TEXT, connectionId TEXT, apiKey TEXT, endpoint TEXT, promptTokens INTEGER DEFAULT 0, completionTokens INTEGER DEFAULT 0, cost REAL DEFAULT 0, status TEXT, tokens TEXT, meta TEXT)",
     "CREATE INDEX IF NOT EXISTS idx_uh_ts ON usageHistory(timestamp DESC)",
     "CREATE INDEX IF NOT EXISTS idx_uh_provider ON usageHistory(provider)",
