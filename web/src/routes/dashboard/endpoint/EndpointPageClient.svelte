@@ -1349,22 +1349,26 @@
             createError = "";
           }}
         />
-        {#if organizations.length > 0}
-          <div class="flex flex-col gap-1.5">
-            <label for="new-key-org" class="text-sm font-medium text-text-main">Organization</label>
-            <select
-              id="new-key-org"
-              value={newKeyOrgId}
-              onchange={(e) => (newKeyOrgId = e.currentTarget.value)}
-              class="w-full py-2.5 px-3.5 text-sm text-text-main lg-inset rounded-[14px] focus:outline-none focus:ring-2 focus:ring-brand-500/25 focus:border-brand-500/40"
-            >
-              <option value="">No organization</option>
-              {#each organizations as org (org.id)}
-                <option value={org.id}>{org.name}</option>
-              {/each}
-            </select>
-          </div>
-        {/if}
+        <div class="flex flex-col gap-1.5">
+          <label for="new-key-org" class="text-sm font-medium text-text-main">Organization</label>
+          <select
+            id="new-key-org"
+            value={newKeyOrgId}
+            onchange={(e) => (newKeyOrgId = e.currentTarget.value)}
+            disabled={organizations.length === 0}
+            class="w-full py-2.5 px-3.5 text-sm text-text-main lg-inset rounded-[14px] focus:outline-none focus:ring-2 focus:ring-brand-500/25 focus:border-brand-500/40 disabled:opacity-60"
+          >
+            <option value="">{organizations.length === 0 ? "No organizations yet" : "No organization"}</option>
+            {#each organizations as org (org.id)}
+              <option value={org.id}>{org.name}</option>
+            {/each}
+          </select>
+          {#if organizations.length === 0}
+            <p class="text-xs text-text-muted">
+              Create one in <a href="/dashboard/organizations" class="text-primary hover:underline">Organizations</a> to group API keys.
+            </p>
+          {/if}
+        </div>
         <p class="text-xs text-text-muted">
           New keys allow all models. To limit access, edit the key before sharing it.
         </p>
@@ -1410,25 +1414,29 @@
           {pickerOpen}
           setPickerOpen={(v) => (pickerOpen = v)}
         />
-        {#if organizations.length > 0}
-          <div class="flex flex-col gap-1.5">
-            <label for="edit-key-org" class="text-sm font-medium text-text-main">Organization</label>
-            <select
-              id="edit-key-org"
-              value={editOrgId}
-              onchange={(e) => {
-                editOrgId = e.currentTarget.value;
-                editError = "";
-              }}
-              class="w-full py-2.5 px-3.5 text-sm text-text-main lg-inset rounded-[14px] focus:outline-none focus:ring-2 focus:ring-brand-500/25 focus:border-brand-500/40"
-            >
-              <option value="">No organization</option>
-              {#each organizations as org (org.id)}
-                <option value={org.id}>{org.name}</option>
-              {/each}
-            </select>
-          </div>
-        {/if}
+        <div class="flex flex-col gap-1.5">
+          <label for="edit-key-org" class="text-sm font-medium text-text-main">Organization</label>
+          <select
+            id="edit-key-org"
+            value={editOrgId}
+            onchange={(e) => {
+              editOrgId = e.currentTarget.value;
+              editError = "";
+            }}
+            disabled={organizations.length === 0}
+            class="w-full py-2.5 px-3.5 text-sm text-text-main lg-inset rounded-[14px] focus:outline-none focus:ring-2 focus:ring-brand-500/25 focus:border-brand-500/40 disabled:opacity-60"
+          >
+            <option value="">{organizations.length === 0 ? "No organizations yet" : "No organization"}</option>
+            {#each organizations as org (org.id)}
+              <option value={org.id}>{org.name}</option>
+            {/each}
+          </select>
+          {#if organizations.length === 0}
+            <p class="text-xs text-text-muted">
+              Create one in <a href="/dashboard/organizations" class="text-primary hover:underline">Organizations</a> to group API keys.
+            </p>
+          {/if}
+        </div>
         <div class="flex flex-col gap-1.5">
           <div class="flex items-center justify-between">
             <label for="key-note" class="text-sm font-medium text-text-main">Note</label>

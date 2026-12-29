@@ -1,0 +1,1 @@
+import"../chunks/BZC9NroV.js";import"../chunks/NOr4VTmz.js";import{p as a,h as p,a as i}from"../chunks/BFKmJjpz.js";import{i as n}from"../chunks/BPNWL2EE.js";function c(r,o){a(o,!1),p(()=>{window.location.replace("/dashboard")}),n(),i()}export{c as component};

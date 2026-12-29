@@ -20,6 +20,7 @@
 
   const navItems = [
     { href: "/dashboard/endpoint", label: "Endpoint & Key", icon: "api" },
+    { href: "/dashboard/organizations", label: "Organizations", icon: "groups" },
     { href: "/dashboard/providers", label: "Providers", icon: "dns" },
     { href: "/dashboard/combos", label: "Combo & Vision Adapter", icon: "layers" },
     { href: "/dashboard/usage", label: "Usage", icon: "bar_chart" },
