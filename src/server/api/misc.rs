@@ -5,7 +5,7 @@ use crate::db::kv::scope;
 use crate::error::json_response;
 use crate::state::AppState;
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, State};
+use axum::extract::{Query, RawQuery, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
@@ -138,7 +138,7 @@ pub async fn delete_alias(
 pub async fn usage_history(State(state): State<AppState>) -> Response {
     match state
         .db
-        .get_usage_stats_with_live("all", Some(&state.live_events))
+        .get_usage_stats_with_live("all", None, Some(&state.live_events))
         .await
     {
         Ok(stats) => json_response(200, &stats, &[]),
@@ -146,23 +146,78 @@ pub async fn usage_history(State(state): State<AppState>) -> Response {
     }
 }
 
-#[derive(Deserialize)]
-pub struct StatsQuery {
-    pub period: Option<String>,
+struct ParsedUsageQuery {
+    period: String,
+    key_id: Option<String>,
 }
 
-/// `GET /api/usage/stats?period=today|24h|7d|30d|60d|all`.
-pub async fn usage_stats(State(state): State<AppState>, Query(q): Query<StatsQuery>) -> Response {
-    let period = q.period.as_deref().unwrap_or("7d");
-    if !matches!(period, "today" | "24h" | "7d" | "30d" | "60d" | "all") {
-        return json_response(400, &json!({ "error": "Invalid period" }), &[]);
+/// `parseUsageQuery(request)` from `src/app/api/usage/usageQuery.js`.
+fn parse_usage_query(raw: Option<&str>) -> Result<ParsedUsageQuery, &'static str> {
+    let mut period: Option<String> = None;
+    let mut key_ids: Vec<String> = Vec::new();
+    if let Some(q) = raw {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            match k.as_ref() {
+                "period" if period.is_none() => period = Some(v.into_owned()),
+                "keyId" => key_ids.push(v.into_owned()),
+                _ => {}
+            }
+        }
     }
+    let period = period
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "7d".to_string());
+    if !matches!(
+        period.as_str(),
+        "today" | "24h" | "7d" | "30d" | "60d" | "all"
+    ) {
+        return Err("Invalid period");
+    }
+    if !key_ids.is_empty() {
+        if key_ids.len() != 1 || key_ids[0].trim().is_empty() {
+            return Err("Invalid keyId");
+        }
+        return Ok(ParsedUsageQuery {
+            period,
+            key_id: Some(key_ids.remove(0)),
+        });
+    }
+    Ok(ParsedUsageQuery {
+        period,
+        key_id: None,
+    })
+}
+
+/// `GET /api/usage/stats?period=today|24h|7d|30d|60d|all[&keyId=...]`.
+pub async fn usage_stats(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Response {
+    let q = match parse_usage_query(raw.as_deref()) {
+        Ok(q) => q,
+        Err(e) => return json_response(400, &json!({ "error": e }), &[]),
+    };
     match state
         .db
-        .get_usage_stats_with_live(period, Some(&state.live_events))
+        .get_usage_stats_with_live(&q.period, q.key_id.as_deref(), Some(&state.live_events))
         .await
     {
+        Ok(stats) if stats.is_null() => {
+            json_response(404, &json!({ "error": "Unknown keyId" }), &[])
+        }
         Ok(stats) => json_response(200, &stats, &[]),
+        Err(_) => json_response(500, &json!({ "error": "Failed to fetch usage stats" }), &[]),
+    }
+}
+
+/// `GET /api/usage/keys` - per-key usage summary (`getKeyUsage`).
+pub async fn usage_keys(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Response {
+    let q = match parse_usage_query(raw.as_deref()) {
+        Ok(q) => q,
+        Err(e) => return json_response(400, &json!({ "error": e }), &[]),
+    };
+    match state.db.get_key_usage(&q.period, q.key_id.clone()).await {
+        Ok(keys) if q.key_id.is_some() && keys.is_empty() => {
+            json_response(404, &json!({ "error": "Unknown keyId" }), &[])
+        }
+        Ok(keys) => json_response(200, &json!({ "period": q.period, "keys": keys }), &[]),
         Err(_) => json_response(500, &json!({ "error": "Failed to fetch usage stats" }), &[]),
     }
 }

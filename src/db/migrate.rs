@@ -62,6 +62,17 @@ const ALL_TABLE_COLUMNS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "organizations",
+        &[
+            ("id", "TEXT"),
+            ("name", "TEXT NOT NULL DEFAULT ''"),
+            ("note", "TEXT"),
+            ("isActive", "INTEGER DEFAULT 1"),
+            ("createdAt", "TEXT NOT NULL DEFAULT ''"),
+            ("updatedAt", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    ),
+    (
         "apiKeys",
         &[
             ("id", "TEXT"),
@@ -77,6 +88,7 @@ const ALL_TABLE_COLUMNS: &[(&str, &[(&str, &str)])] = &[
             ("limitValue", "REAL"),
             ("limitReset", "TEXT"),
             ("expiresAt", "TEXT"),
+            ("organizationId", "TEXT"),
         ],
     ),
     (
@@ -602,6 +614,42 @@ fn import_legacy_main(tx: &SqlConnection, data: &Value) -> Result<(), DbError> {
         }
     }
 
+    if let Some(orgs) = obj.get("organizations").and_then(Value::as_array) {
+        for o in orgs {
+            let Some(oobj) = o.as_object() else { continue };
+            let (Some(id), Some(name)) = (
+                oobj.get("id").and_then(Value::as_str),
+                oobj.get("name").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let is_active = if oobj.get("isActive") == Some(&Value::Bool(false)) {
+                0i64
+            } else {
+                1i64
+            };
+            let note = oobj
+                .get("note")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(strip_nul);
+            let created_at = oobj
+                .get("createdAt")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&now);
+            let updated_at = oobj
+                .get("updatedAt")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(created_at);
+            tx.execute(
+                "INSERT OR REPLACE INTO organizations(id, name, note, isActive, createdAt, updatedAt) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![strip_nul(id), strip_nul(name), note, is_active, created_at, updated_at],
+            )?;
+        }
+    }
+
     if let Some(keys) = obj.get("apiKeys").and_then(Value::as_array) {
         for k in keys {
             let Some(kobj) = k.as_object() else { continue };
@@ -644,9 +692,14 @@ fn import_legacy_main(tx: &SqlConnection, data: &Value) -> Result<(), DbError> {
             let lim_patch = validate_key_limit_input(k).unwrap_or_default();
             let lim = lim_patch.limit.flatten();
             let exp = lim_patch.expires_at.flatten();
+            let org_id = kobj
+                .get("organizationId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(strip_nul);
             tx.execute(
-                "INSERT OR REPLACE INTO apiKeys(id, key, name, note, machineId, isActive, createdAt, accessRestricted, accessAllow, limitType, limitValue, limitReset, expiresAt)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                "INSERT OR REPLACE INTO apiKeys(id, key, name, note, machineId, isActive, createdAt, accessRestricted, accessAllow, limitType, limitValue, limitReset, expiresAt, organizationId)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     strip_nul(id),
                     strip_nul(key),
@@ -661,6 +714,7 @@ fn import_legacy_main(tx: &SqlConnection, data: &Value) -> Result<(), DbError> {
                     lim.as_ref().map(|l| l.value),
                     lim.as_ref().map(|l| l.reset.as_str()),
                     exp.as_deref(),
+                    org_id,
                 ],
             )?;
         }
@@ -951,6 +1005,24 @@ impl Db {
                 }
             }
 
+            let mut orgs = Vec::new();
+            {
+                let mut stmt = c.prepare("SELECT * FROM organizations")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>("id")?,
+                        "name": r.get::<_, String>("name")?,
+                        "note": r.get::<_, Option<String>>("note").ok().flatten(),
+                        "isActive": r.get::<_, Option<i64>>("isActive")?.unwrap_or(1) == 1,
+                        "createdAt": r.get::<_, String>("createdAt")?,
+                        "updatedAt": r.get::<_, String>("updatedAt")?,
+                    }))
+                })?;
+                for r in rows {
+                    orgs.push(r?);
+                }
+            }
+
             let mut keys = Vec::new();
             {
                 let mut stmt = c.prepare("SELECT * FROM apiKeys")?;
@@ -983,6 +1055,7 @@ impl Db {
                         "access": access,
                         "limit": limit,
                         "expiresAt": r.get::<_, Option<String>>("expiresAt").ok().flatten(),
+                        "organizationId": r.get::<_, Option<String>>("organizationId").ok().flatten(),
                     }))
                 })?;
                 for r in rows {
@@ -1043,6 +1116,7 @@ impl Db {
                 "providerConnections": conns,
                 "providerNodes": nodes,
                 "proxyPools": pools,
+                "organizations": orgs,
                 "apiKeys": keys,
                 "combos": combos,
                 "modelAliases": model_aliases,
@@ -1077,6 +1151,7 @@ impl Db {
             tx.execute("DELETE FROM providerNodes", [])?;
             tx.execute("DELETE FROM proxyPools", [])?;
             tx.execute("DELETE FROM apiKeys", [])?;
+            tx.execute("DELETE FROM organizations", [])?;
             tx.execute("DELETE FROM combos", [])?;
             tx.execute(
                 "DELETE FROM kv WHERE scope IN ('modelAliases', 'customModels', 'mitmAlias', 'pricing')",

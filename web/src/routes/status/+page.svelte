@@ -13,10 +13,12 @@
     buildCliEnvSnippet,
     fetchAuthStatus,
     fetchPublicStatus,
+    formatCompactNumber,
     formatContext,
     formatNumber,
     formatRemaining,
     formatUptime,
+    formatUsd,
     getGatewayStatusMeta,
     getLiveRemainingMs,
     getModelStatusMeta,
@@ -397,7 +399,7 @@
     {#if status && !status.configured}
       <div class="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm">
         <div class="flex items-center gap-2.5 text-text-main">
-          <span aria-hidden="true" class="material-symbols-outlined text-[18px] text-amber-600 dark:text-amber-400">sensors</span>
+          <span aria-hidden="true" class="material-symbols-outlined text-[18px] text-amber-600 dark:text-amber-400">monitoring</span>
           <span>
             No upstream provider accounts are connected yet — showing the supported model catalog.
           </span>
@@ -492,6 +494,71 @@
             </span>
           {/if}
         </div>
+      </div>
+    </section>
+
+    <!-- Public usage aggregate -->
+    <section
+      aria-label="Public usage summary"
+      class="lg-surface rounded-[18px] grid grid-cols-1 divide-y divide-border md:grid-cols-3 md:divide-x md:divide-y-0 overflow-hidden"
+    >
+      <div class="px-5 py-4">
+        <div class="text-xs font-medium text-text-muted">Total Overall Usage</div>
+        <div class="mt-1.5 flex items-baseline gap-2 tabular-nums">
+          <span class="text-2xl font-semibold tracking-tight text-text-main">
+            {loading ? "-" : formatNumber(status?.usage?.totalRequests ?? 0)}
+          </span>
+          <span class="text-xs text-text-muted">requests</span>
+        </div>
+        {#if !loading}
+          <div class="mt-1.5 text-xs text-text-muted tabular-nums">
+            {formatCompactNumber(status?.usage?.totalTokens ?? 0)} tokens
+            <span class="opacity-45"> · </span>
+            {formatUsd(status?.usage?.totalCost ?? 0)} recorded cost
+          </div>
+        {/if}
+      </div>
+
+      <div class="px-5 py-4">
+        <div class="text-xs font-medium text-text-muted">Top API Key</div>
+        {#if loading}
+          <div class="mt-2 h-6 w-36 rounded bg-surface-2 animate-pulse"></div>
+        {:else if status?.usage?.topApiKey}
+          {@const topKey = status.usage.topApiKey}
+          <div class="mt-1.5 text-base font-semibold text-text-main truncate" title={topKey.label}>
+            {topKey.label}
+          </div>
+          <div class="mt-1 text-xs text-text-muted tabular-nums">
+            {formatNumber(topKey.requests)} requests
+            <span class="opacity-45"> · </span>
+            {formatCompactNumber(topKey.totalTokens)} tokens
+            <span class="opacity-45"> · </span>
+            {formatUsd(topKey.cost)}
+          </div>
+        {:else}
+          <div class="mt-1.5 text-sm text-text-muted">No API key usage recorded yet.</div>
+        {/if}
+      </div>
+
+      <div class="px-5 py-4">
+        <div class="text-xs font-medium text-text-muted">Top Organization</div>
+        {#if loading}
+          <div class="mt-2 h-6 w-36 rounded bg-surface-2 animate-pulse"></div>
+        {:else if status?.usage?.topOrganization}
+          {@const topOrg = status.usage.topOrganization}
+          <div class="mt-1.5 text-base font-semibold text-text-main truncate" title={topOrg.label}>
+            {topOrg.label}
+          </div>
+          <div class="mt-1 text-xs text-text-muted tabular-nums">
+            {formatNumber(topOrg.requests)} requests
+            <span class="opacity-45"> · </span>
+            {formatCompactNumber(topOrg.totalTokens)} tokens
+            <span class="opacity-45"> · </span>
+            {formatUsd(topOrg.cost)}
+          </div>
+        {:else}
+          <div class="mt-1.5 text-sm text-text-muted">No organization usage recorded yet.</div>
+        {/if}
       </div>
     </section>
 
@@ -1032,7 +1099,7 @@
         <span>Rust Native AI Gateway</span>
       </div>
       <div class="flex flex-wrap items-center gap-4">
-        <span class="font-mono text-[11px]">Zero credentials exposed on public status</span>
+        <span class="font-mono text-[11px]">No raw keys or credentials exposed on public status</span>
         <a href="/landing" class="hover:text-text-main transition-colors">Overview</a>
         <a href={canEnterDashboard ? "/dashboard" : "/login"} class="font-semibold text-primary hover:underline">
           {canEnterDashboard ? "Open Dashboard" : "Sign In"}

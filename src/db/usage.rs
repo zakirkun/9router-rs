@@ -310,13 +310,42 @@ fn load_api_key_map_sync(c: &rusqlite::Connection) -> HashMap<String, String> {
     map
 }
 
-fn build_recent_requests_sync(c: &rusqlite::Connection) -> Vec<Value> {
+/// `usageStart(period)` from `usageRepo.js`: `all` is empty, `24h` rolling, other
+/// periods local midnight calendar start, ISO-8601 UTC.
+pub fn usage_start_iso(period: &str) -> String {
+    match period {
+        "all" => String::new(),
+        "24h" => (Utc::now() - Duration::hours(24))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string(),
+        _ => {
+            let days = match period {
+                "today" => 1,
+                "30d" => 30,
+                "60d" => 60,
+                _ => 7,
+            };
+            let start_date = Local::now().date_naive() - Duration::days(days - 1);
+            start_date
+                .and_hms_opt(0, 0, 0)
+                .and_then(|ndt| Local.from_local_datetime(&ndt).earliest())
+                .map(|dt| {
+                    dt.with_timezone(&Utc)
+                        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                        .to_string()
+                })
+                .unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+        }
+    }
+}
+
+fn build_recent_requests_sync(c: &rusqlite::Connection, key_filter: Option<&str>) -> Vec<Value> {
     let Ok(mut stmt) = c.prepare(
-        "SELECT timestamp, provider, model, tokens, status FROM usageHistory ORDER BY id DESC LIMIT 100",
+        "SELECT timestamp, provider, model, tokens, status FROM usageHistory WHERE (?1 IS NULL OR apiKey = ?1) ORDER BY id DESC LIMIT 100",
     ) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map([], |r| {
+    let Ok(rows) = stmt.query_map([key_filter], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, Option<String>>(1)?,
@@ -588,30 +617,212 @@ impl Db {
         live: &LiveEventHub,
     ) -> Result<(Vec<Value>, Vec<Value>, String), DbError> {
         let (conn_map, recent_requests) = self
-            .call(|c| Ok((load_connection_map_sync(c), build_recent_requests_sync(c))))
+            .call(|c| {
+                Ok((
+                    load_connection_map_sync(c),
+                    build_recent_requests_sync(c, None),
+                ))
+            })
             .await?;
         let active_requests = live.active_requests_summary(&conn_map);
         let error_provider = live.error_provider();
         Ok((active_requests, recent_requests, error_provider))
     }
 
-    /// Reference `getUsageStats(period = "all")` with live pending/active/error fields.
+    /// Reference `getKeyUsage(period = "7d", keyId = null)` for `GET /api/usage/keys`.
+    pub async fn get_key_usage(
+        &self,
+        period: &str,
+        key_id: Option<String>,
+    ) -> Result<Vec<Value>, DbError> {
+        let start = usage_start_iso(period);
+        self.call(move |c| {
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+                Ok(json!({
+                    "keyId": r.get::<_, String>(0)?,
+                    "keyName": r.get::<_, Option<String>>(1)?,
+                    "requests": r.get::<_, i64>(2)?,
+                    "promptTokens": r.get::<_, i64>(3)?,
+                    "completionTokens": r.get::<_, i64>(4)?,
+                    "cost": r.get::<_, f64>(5)?,
+                    "lastUsed": r.get::<_, Option<String>>(6)?,
+                }))
+            };
+            let mut out = Vec::new();
+            match key_id {
+                Some(kid) => {
+                    let mut stmt = c.prepare(
+                        "SELECT k.id AS keyId, k.name AS keyName, COUNT(h.id) AS requests,
+                                COALESCE(SUM(h.promptTokens), 0) AS promptTokens,
+                                COALESCE(SUM(h.completionTokens), 0) AS completionTokens,
+                                COALESCE(SUM(h.cost), 0) AS cost, MAX(h.timestamp) AS lastUsed
+                         FROM apiKeys k
+                         LEFT JOIN usageHistory h ON h.apiKey = k.key AND h.timestamp >= ?
+                         WHERE k.id = ?
+                         GROUP BY k.id, k.name ORDER BY k.createdAt, k.id",
+                    )?;
+                    for r in stmt.query_map(params![start, kid], map_row)? {
+                        out.push(r?);
+                    }
+                }
+                None => {
+                    let mut stmt = c.prepare(
+                        "SELECT k.id AS keyId, k.name AS keyName, COUNT(h.id) AS requests,
+                                COALESCE(SUM(h.promptTokens), 0) AS promptTokens,
+                                COALESCE(SUM(h.completionTokens), 0) AS completionTokens,
+                                COALESCE(SUM(h.cost), 0) AS cost, MAX(h.timestamp) AS lastUsed
+                         FROM apiKeys k
+                         LEFT JOIN usageHistory h ON h.apiKey = k.key AND h.timestamp >= ?
+                         GROUP BY k.id, k.name ORDER BY k.createdAt, k.id",
+                    )?;
+                    for r in stmt.query_map([start], map_row)? {
+                        out.push(r?);
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Public landing page usage aggregate: all-time totals plus the busiest API key
+    /// and organization. Aggregates only display names and counters; never returns raw
+    /// keys, key IDs, organization IDs, notes, or other credentials.
+    pub async fn get_public_usage_summary(&self) -> Result<Value, DbError> {
+        self.call(|c| {
+            let (total_requests, total_prompt, total_completion, total_cost): (i64, i64, i64, f64) =
+                c.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(promptTokens), 0),
+                        COALESCE(SUM(completionTokens), 0), COALESCE(SUM(cost), 0)
+                 FROM usageHistory",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+
+            let top_api_key = c
+                .query_row(
+                    "SELECT COALESCE(NULLIF(TRIM(k.name), ''), 'Unnamed API Key') AS label,
+                            COUNT(*) AS requests,
+                            COALESCE(SUM(h.promptTokens), 0),
+                            COALESCE(SUM(h.completionTokens), 0),
+                            COALESCE(SUM(h.cost), 0)
+                     FROM usageHistory h
+                     LEFT JOIN apiKeys k ON k.key = h.apiKey
+                     WHERE h.apiKey IS NOT NULL AND TRIM(h.apiKey) <> ''
+                     GROUP BY h.apiKey, k.name
+                     ORDER BY COUNT(*) DESC,
+                              SUM(h.promptTokens + h.completionTokens) DESC,
+                              h.apiKey ASC
+                     LIMIT 1",
+                    [],
+                    |r| {
+                        let prompt_tokens: i64 = r.get(2)?;
+                        let completion_tokens: i64 = r.get(3)?;
+                        Ok(json!({
+                            "label": r.get::<_, String>(0)?,
+                            "requests": r.get::<_, i64>(1)?,
+                            "promptTokens": prompt_tokens,
+                            "completionTokens": completion_tokens,
+                            "totalTokens": prompt_tokens + completion_tokens,
+                            "cost": r.get::<_, f64>(4)?,
+                        }))
+                    },
+                )
+                .optional()?;
+
+            let top_organization = c
+                .query_row(
+                    "SELECT COALESCE(NULLIF(TRIM(o.name), ''), 'Unnamed Organization') AS label,
+                            COUNT(*) AS requests,
+                            COALESCE(SUM(h.promptTokens), 0),
+                            COALESCE(SUM(h.completionTokens), 0),
+                            COALESCE(SUM(h.cost), 0)
+                     FROM usageHistory h
+                     JOIN apiKeys k ON k.key = h.apiKey
+                     JOIN organizations o ON o.id = k.organizationId
+                     GROUP BY o.id, o.name
+                     ORDER BY COUNT(*) DESC,
+                              SUM(h.promptTokens + h.completionTokens) DESC,
+                              o.name ASC
+                     LIMIT 1",
+                    [],
+                    |r| {
+                        let prompt_tokens: i64 = r.get(2)?;
+                        let completion_tokens: i64 = r.get(3)?;
+                        Ok(json!({
+                            "label": r.get::<_, String>(0)?,
+                            "requests": r.get::<_, i64>(1)?,
+                            "promptTokens": prompt_tokens,
+                            "completionTokens": completion_tokens,
+                            "totalTokens": prompt_tokens + completion_tokens,
+                            "cost": r.get::<_, f64>(4)?,
+                        }))
+                    },
+                )
+                .optional()?;
+
+            Ok(json!({
+                "totalRequests": total_requests,
+                "totalPromptTokens": total_prompt,
+                "totalCompletionTokens": total_completion,
+                "totalTokens": total_prompt + total_completion,
+                "totalCost": total_cost,
+                "topApiKey": top_api_key,
+                "topOrganization": top_organization,
+            }))
+        })
+        .await
+    }
+
+    /// Reference `getUsageStats(period = "all", keyId = null)` with live pending/active/error fields.
     pub async fn get_usage_stats_with_live(
         &self,
         period: &str,
+        key_id: Option<&str>,
         live: Option<&LiveEventHub>,
     ) -> Result<Value, DbError> {
         let period = period.to_string();
+        let key_id = key_id.map(str::to_string);
         let pending_val = live
             .map(LiveEventHub::pending_snapshot)
             .unwrap_or_else(|| json!({ "byModel": {}, "byAccount": {} }));
         let error_provider = live.map(LiveEventHub::error_provider).unwrap_or_default();
-        let (mut stats, conn_map) = self
+        let (mut stats, conn_map) = match self
             .call(move |c| {
                 let conn_map = load_connection_map_sync(c);
                 let node_name_map = load_node_name_map_sync(c);
                 let api_key_map = load_api_key_map_sync(c);
-                let recent_requests = build_recent_requests_sync(c);
+
+                let selected: Option<(String, String)> = match key_id.as_deref() {
+                    Some(kid) => {
+                        let row: Option<(String, Option<String>)> = c
+                            .query_row(
+                                "SELECT id, key FROM apiKeys WHERE id = ?1",
+                                [kid],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()?;
+                        match row {
+                            Some((id, Some(key))) if !key.is_empty() => Some((id, key)),
+                            _ => return Ok((None, conn_map)),
+                        }
+                    }
+                    None => None,
+                };
+                let selected_id = selected.as_ref().map(|(id, _)| id.clone());
+                let selected_key = selected.as_ref().map(|(_, key)| key.clone());
+                let pending_val = if selected.is_some() {
+                    json!({ "byModel": {}, "byAccount": {} })
+                } else {
+                    pending_val
+                };
+                let error_provider = if selected.is_some() {
+                    String::new()
+                } else {
+                    error_provider
+                };
+                let recent_requests =
+                    build_recent_requests_sync(c, selected_key.as_deref());
 
                 // last10Minutes — 10 one-minute buckets ending at current minute
                 let now_utc = Utc::now();
@@ -629,18 +840,34 @@ impl Db {
                     .map(|i| (current_min_ms - (9 - i) * 60_000, 0, 0, 0, 0.0))
                     .collect();
                 {
-                    let mut stmt = c.prepare(
-                        "SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ?1 AND timestamp <= ?2",
-                    )?;
-                    let rows = stmt.query_map([&ten_min_ago_iso, &now_iso_str], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, f64>(3)?,
-                        ))
-                    })?;
-                    for r in rows.flatten() {
+                    let recent10 = if let Some(ref sk) = selected_key {
+                        let mut stmt = c.prepare(
+                            "SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ?1 AND timestamp <= ?2 AND apiKey = ?3",
+                        )?;
+                        let rows = stmt.query_map(params![ten_min_ago_iso, now_iso_str, sk], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, f64>(3)?,
+                            ))
+                        })?;
+                        rows.collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        let mut stmt = c.prepare(
+                            "SELECT timestamp, promptTokens, completionTokens, cost FROM usageHistory WHERE timestamp >= ?1 AND timestamp <= ?2",
+                        )?;
+                        let rows = stmt.query_map([&ten_min_ago_iso, &now_iso_str], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, f64>(3)?,
+                            ))
+                        })?;
+                        rows.collect::<Result<Vec<_>, _>>()?
+                    };
+                    for r in recent10 {
                         if let Some(ms) = parse_ts_ms(&r.0) {
                             let min_start = (ms / 60_000) * 60_000;
                             if let Some(slot) = buckets_10.iter_mut().find(|b| b.0 == min_start) {
@@ -674,7 +901,8 @@ impl Db {
                 let mut by_api_key = Map::new();
                 let mut by_endpoint = Map::new();
 
-                let use_daily = period != "24h" && period != "today";
+                let use_daily =
+                    selected_id.is_none() && period != "24h" && period != "today";
                 if use_daily {
                     let max_days = match period.as_str() {
                         "7d" => Some(7),
@@ -986,41 +1214,50 @@ impl Db {
                         }
                     }
                 } else {
-                    // 24h / today: live usageHistory rows
-                    let cutoff = if period == "today" {
-                        Local::now()
-                            .date_naive()
-                            .and_hms_opt(0, 0, 0)
-                            .and_then(|dt| dt.and_local_timezone(Local).earliest())
-                            .map(|dt| dt.with_timezone(&Utc))
-                            .unwrap_or(now_utc)
-                            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-                            .to_string()
+                    // 24h / today / selected key: live usageHistory rows
+                    let cutoff = usage_start_iso(&period);
+
+                    let rows = if let Some(ref sk) = selected_key {
+                        let mut stmt = c.prepare(
+                            "SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens FROM usageHistory WHERE timestamp >= ?1 AND apiKey = ?2",
+                        )?;
+                        let mapped = stmt.query_map(params![cutoff, sk], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<String>>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                                r.get::<_, Option<String>>(4)?,
+                                r.get::<_, Option<String>>(5)?,
+                                r.get::<_, i64>(6)?,
+                                r.get::<_, i64>(7)?,
+                                r.get::<_, f64>(8)?,
+                                r.get::<_, Option<String>>(9)?,
+                            ))
+                        })?;
+                        mapped.collect::<Result<Vec<_>, _>>()?
                     } else {
-                        (now_utc - Duration::hours(24))
-                            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-                            .to_string()
+                        let mut stmt = c.prepare(
+                            "SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens FROM usageHistory WHERE timestamp >= ?1",
+                        )?;
+                        let mapped = stmt.query_map([&cutoff], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<String>>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                                r.get::<_, Option<String>>(4)?,
+                                r.get::<_, Option<String>>(5)?,
+                                r.get::<_, i64>(6)?,
+                                r.get::<_, i64>(7)?,
+                                r.get::<_, f64>(8)?,
+                                r.get::<_, Option<String>>(9)?,
+                            ))
+                        })?;
+                        mapped.collect::<Result<Vec<_>, _>>()?
                     };
 
-                    let mut stmt = c.prepare(
-                        "SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens FROM usageHistory WHERE timestamp >= ?1",
-                    )?;
-                    let rows = stmt.query_map([&cutoff], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, Option<String>>(3)?,
-                            r.get::<_, Option<String>>(4)?,
-                            r.get::<_, Option<String>>(5)?,
-                            r.get::<_, i64>(6)?,
-                            r.get::<_, i64>(7)?,
-                            r.get::<_, f64>(8)?,
-                            r.get::<_, Option<String>>(9)?,
-                        ))
-                    })?;
-
-                    for r in rows.flatten() {
+                    for r in rows {
                         let (
                             ts,
                             prov_opt,
@@ -1125,7 +1362,10 @@ impl Db {
                                     let p: String = raw_key.chars().take(8).collect();
                                     format!("{p}...")
                                 });
-                            let ak_key = format!("{raw_key}|{mdl}|{prov_or_unk}");
+                            let ak_key = match selected_id.as_deref() {
+                                Some(id) => format!("{id}|{mdl}|{prov_or_unk}"),
+                                None => format!("{raw_key}|{mdl}|{prov_or_unk}"),
+                            };
                             let akslot = by_api_key.entry(ak_key).or_insert_with(|| {
                                 json!({
                                     "requests": 0, "promptTokens": 0, "completionTokens": 0,
@@ -1209,9 +1449,13 @@ impl Db {
                 out.insert("activeRequests".into(), Value::Array(Vec::new()));
                 out.insert("recentRequests".into(), Value::Array(recent_requests));
                 out.insert("errorProvider".into(), json!(error_provider));
-                Ok((out, conn_map))
+                Ok((Some(out), conn_map))
             })
-            .await?;
+            .await?
+        {
+            (Some(out), conn_map) => (out, conn_map),
+            (None, _) => return Ok(Value::Null),
+        };
 
         if let Some(hub) = live {
             stats.insert(
@@ -1224,7 +1468,7 @@ impl Db {
 
     /// Back-compat wrapper for callers without a live hub.
     pub async fn get_usage_stats(&self, period: &str) -> Result<Value, DbError> {
-        self.get_usage_stats_with_live(period, None).await
+        self.get_usage_stats_with_live(period, None, None).await
     }
 
     /// Reference `getChartData(period = "7d")` for `GET /api/usage/chart?period=...`.
@@ -1473,5 +1717,65 @@ mod tests {
         let day: Value = serde_json::from_str(&day).unwrap();
         assert_eq!(day["requests"], json!(1));
         assert_eq!(day["byProvider"]["openai"]["promptTokens"], json!(10));
+    }
+
+    #[tokio::test]
+    async fn public_usage_summary_totals_and_top_entities() {
+        let db = Db::open_in_memory().unwrap();
+        let empty = db.get_public_usage_summary().await.unwrap();
+        assert_eq!(empty["totalRequests"], json!(0));
+        assert_eq!(empty["topApiKey"], Value::Null);
+        assert_eq!(empty["topOrganization"], Value::Null);
+
+        let org = db.insert_organization("Acme", None).await.unwrap();
+        let key_a = db
+            .insert_api_key_with_org(
+                "Primary Key",
+                "sk-raw-key-aaaaaaaa",
+                "m",
+                None,
+                None,
+                Some(&org.id),
+            )
+            .await
+            .unwrap();
+        let key_b = db
+            .insert_api_key("Other Key", "sk-raw-key-bbbbbbbb", "m", None, None)
+            .await
+            .unwrap();
+
+        let mut tokens = Map::new();
+        tokens.insert("prompt_tokens".into(), json!(10));
+        tokens.insert("completion_tokens".into(), json!(5));
+        for (i, key) in [&key_a.key, &key_a.key, &key_b.key].iter().enumerate() {
+            db.save_request_usage(UsageEntry {
+                timestamp: Some(format!("2026-01-0{}T00:00:00.000Z", i + 1)),
+                provider: Some("openai".into()),
+                model: Some("gpt-4o".into()),
+                api_key: Some((*key).clone()),
+                tokens: tokens.clone(),
+                cost: 0.5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        let summary = db.get_public_usage_summary().await.unwrap();
+        assert_eq!(summary["totalRequests"], json!(3));
+        assert_eq!(summary["totalPromptTokens"], json!(30));
+        assert_eq!(summary["totalCompletionTokens"], json!(15));
+        assert_eq!(summary["totalTokens"], json!(45));
+        assert_eq!(summary["totalCost"], json!(1.5));
+        assert_eq!(summary["topApiKey"]["label"], json!("Primary Key"));
+        assert_eq!(summary["topApiKey"]["requests"], json!(2));
+        assert_eq!(summary["topApiKey"]["totalTokens"], json!(30));
+        assert_eq!(summary["topOrganization"]["label"], json!("Acme"));
+        assert_eq!(summary["topOrganization"]["requests"], json!(2));
+
+        let text = summary.to_string();
+        assert!(!text.contains("sk-raw-key"));
+        assert!(!text.contains(&org.id));
+        assert!(!text.contains(&key_a.id));
     }
 }

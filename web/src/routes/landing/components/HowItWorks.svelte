@@ -1,59 +1,50 @@
-<section class="py-24 border-y border-[#3a3a3a] bg-[#262626]/30" id="how-it-works">
-  <div class="max-w-7xl mx-auto px-6">
-    <div class="mb-16">
-      <h2 class="text-3xl md:text-4xl font-bold mb-4">How 9Router Works</h2>
-      <p class="text-white/60 max-w-xl text-lg">
-        Data flows seamlessly from your application through our intelligent routing layer to the best provider for the job.
+<script>
+  const STEPS = [
+    {
+      icon: "terminal",
+      title: "CLI & SDKs",
+      text: "Your requests start from your favorite tools or an OpenAI-compatible SDK. Change the base URL and keep the rest of your setup.",
+    },
+    {
+      icon: "hub",
+      title: "9Router hub",
+      text: "The gateway resolves the model, checks provider health, enforces key limits, and applies combo and fallback rules before routing.",
+    },
+    {
+      icon: "lan",
+      title: "AI providers",
+      text: "The request is translated to the upstream format and streamed back in your client's protocol - without changing your application.",
+    },
+  ];
+</script>
+
+<section id="how-it-works" class="border-y border-[#3a3a3a] bg-[#262626]/30 px-6 py-24">
+  <div class="mx-auto max-w-7xl">
+    <div class="max-w-2xl">
+      <h2 class="text-3xl font-bold text-white md:text-4xl">How 9Router works</h2>
+      <p class="mt-4 text-base leading-relaxed text-white/60 md:text-lg">
+        One request path from your application to the provider that serves it.
       </p>
     </div>
 
-    <div class="grid grid-cols-1 md:grid-cols-3 gap-8 relative">
-      <!-- Connection line -->
-      <div class="hidden md:block absolute top-12 left-[16%] right-[16%] h-[2px] bg-linear-to-r from-gray-700 via-[#e56a4a] to-gray-700 -z-10"></div>
-
-      <!-- Step 1: CLI & SDKs -->
-      <div class="flex flex-col gap-6 relative group">
-        <div class="w-24 h-24 rounded-2xl bg-[#1a1a1a] border border-[#3a3a3a] flex items-center justify-center shadow-xl group-hover:border-gray-500 transition-colors z-10 mx-auto md:mx-0">
-          <span class="material-symbols-outlined text-4xl text-white/70">terminal</span>
+    <div class="mt-12 grid overflow-hidden rounded-2xl border border-[#3a3a3a] bg-[#1a1a1a] md:grid-cols-3">
+      {#each STEPS as step, idx (step.title)}
+        <div class={`p-7 sm:p-8 ${idx < STEPS.length - 1 ? "border-b border-[#3a3a3a] md:border-b-0 md:border-r" : ""}`}>
+          <span
+            class={`flex size-11 items-center justify-center rounded-xl border ${
+              idx === 1
+                ? "border-[#e56a4a] bg-[#e56a4a]/10 text-[#e56a4a]"
+                : "border-[#3a3a3a] bg-[#262626] text-white/70"
+            }`}
+          >
+            <span aria-hidden="true" class="material-symbols-outlined text-[22px]">{step.icon}</span>
+          </span>
+          <h3 class={`mt-6 text-xl font-bold ${idx === 1 ? "text-[#e56a4a]" : "text-white"}`}>
+            {step.title}
+          </h3>
+          <p class="mt-2.5 text-sm leading-relaxed text-white/60">{step.text}</p>
         </div>
-        <div>
-          <h3 class="text-xl font-bold mb-2">1. CLI &amp; SDKs</h3>
-          <p class="text-sm text-white/60">
-            Your requests start from your favorite tools or our unified SDK. Just change the base URL.
-          </p>
-        </div>
-      </div>
-
-      <!-- Step 2: 9Router Hub -->
-      <div class="flex flex-col gap-6 relative group md:items-center md:text-center">
-        <div class="w-24 h-24 rounded-2xl bg-[#1a1a1a] border-2 border-[#e56a4a] flex items-center justify-center shadow-[var(--shadow-soft)] z-10 mx-auto">
-          <span class="material-symbols-outlined text-4xl text-[#e56a4a] animate-pulse">hub</span>
-        </div>
-        <div>
-          <h3 class="text-xl font-bold mb-2 text-[#e56a4a]">2. 9Router Hub</h3>
-          <p class="text-sm text-white/60">
-            Our engine analyzes the prompt, checks provider health, and routes for lowest latency or cost.
-          </p>
-        </div>
-      </div>
-
-      <!-- Step 3: AI Providers -->
-      <div class="flex flex-col gap-6 relative group md:items-end md:text-right">
-        <div class="w-24 h-24 rounded-2xl bg-[#1a1a1a] border border-[#3a3a3a] flex items-center justify-center shadow-xl group-hover:border-gray-500 transition-colors z-10 mx-auto md:mx-0">
-          <div class="grid grid-cols-2 gap-2">
-            <div class="w-6 h-6 rounded bg-white/10"></div>
-            <div class="w-6 h-6 rounded bg-white/10"></div>
-            <div class="w-6 h-6 rounded bg-white/10"></div>
-            <div class="w-6 h-6 rounded bg-white/10"></div>
-          </div>
-        </div>
-        <div>
-          <h3 class="text-xl font-bold mb-2">3. AI Providers</h3>
-          <p class="text-sm text-white/60">
-            The request is fulfilled by OpenAI, Anthropic, Gemini, or others instantly.
-          </p>
-        </div>
-      </div>
+      {/each}
     </div>
   </div>
 </section>

@@ -13,6 +13,7 @@ pub mod models_mgmt;
 pub mod nodes;
 pub mod oauth_engine;
 pub mod oauth_import;
+pub mod organizations;
 pub mod pricing;
 pub mod providers;
 pub mod providers_ext;

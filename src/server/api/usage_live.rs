@@ -7032,7 +7032,7 @@ pub async fn usage_stream_live(State(state): State<AppState>) -> Response {
 
         // Immediate full stats snapshot (default period = "all")
         let mut cached_stats = db
-            .get_usage_stats_with_live("all", Some(&hub))
+            .get_usage_stats_with_live("all", None, Some(&hub))
             .await
             .unwrap_or_else(|_| json!({}));
         if tx
@@ -7081,7 +7081,7 @@ pub async fn usage_stream_live(State(state): State<AppState>) -> Response {
                             }
                         }
                         Ok(LiveUsageEvent::RequestCompleted { .. }) => {
-                            if let Ok(stats) = db.get_usage_stats_with_live("all", Some(&hub)).await {
+                            if let Ok(stats) = db.get_usage_stats_with_live("all", None, Some(&hub)).await {
                                 cached_stats = stats;
                                 if tx
                                     .send(Ok(Bytes::from(format!("data: {cached_stats}\n\n"))))

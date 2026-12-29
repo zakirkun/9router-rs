@@ -3,7 +3,8 @@
 //! Designed for the unauthenticated Public Model Status board (`/status`) and
 //! the embedded live status section on `/landing`.
 //! MUST NEVER return secrets, API keys, OAuth tokens, connection IDs, account names,
-//! emails, proxy URLs, or raw upstream error strings.
+//! emails, proxy URLs, or raw upstream error strings. The `usage` block exposes only
+//! all-time counters and the display names of the busiest API key / organization.
 
 use crate::db::connections::MODEL_LOCK_PREFIX;
 use crate::db::{Connection, ConnectionFilter};
@@ -446,6 +447,22 @@ pub async fn public_status(State(state): State<AppState>) -> Response {
         "operational"
     };
 
+    let usage = state
+        .db
+        .get_public_usage_summary()
+        .await
+        .unwrap_or_else(|_| {
+            json!({
+                "totalRequests": 0,
+                "totalPromptTokens": 0,
+                "totalCompletionTokens": 0,
+                "totalTokens": 0,
+                "totalCost": 0.0,
+                "topApiKey": Value::Null,
+                "topOrganization": Value::Null,
+            })
+        });
+
     json_response(
         200,
         &json!({
@@ -469,6 +486,7 @@ pub async fn public_status(State(state): State<AppState>) -> Response {
             },
             "providers": providers_out,
             "models": models_out,
+            "usage": usage,
             "endpoints": [
                 { "protocol": "OpenAI Chat", "method": "POST", "path": "/v1/chat/completions" },
                 { "protocol": "Anthropic Messages", "method": "POST", "path": "/v1/messages" },

@@ -1,6 +1,6 @@
 <script>
   import { untrack } from "svelte";
-  import { Card, Button, Input, Modal, CardSkeleton, Toggle, ConfirmModal } from "$lib/shared/components";
+  import { Card, Button, Input, Modal, CardSkeleton, Toggle, ConfirmModal, SegmentedControl } from "$lib/shared/components";
   import { useCopyToClipboard } from "$lib/shared/hooks/useCopyToClipboard.svelte.js";
   import {
     TUNNEL_BENEFITS,
@@ -37,6 +37,8 @@
   let showAddModal = $state(false);
   let newKeyName = $state("");
   let newKeyLimits = $state(limitFormFromKey(null));
+  let newKeyOrgId = $state("");
+  let organizations = $state([]);
   let createError = $state("");
   let createdKey = $state(null);
   let savingKey = $state(false);
@@ -46,8 +48,21 @@
   let editKey = $state(null);
   let editName = $state("");
   let editNote = $state("");
+  let editOrgId = $state("");
   let editError = $state("");
   let editLimits = $state(limitFormFromKey(null));
+  let usageKey = $state(null);
+  let usageData = $state(null);
+  let usageLoading = $state(false);
+  let usagePeriod = $state("7d");
+  const USAGE_PERIODS = [
+    { value: "today", label: "Today" },
+    { value: "24h", label: "24h" },
+    { value: "7d", label: "7D" },
+    { value: "30d", label: "30D" },
+    { value: "60d", label: "60D" },
+    { value: "all", label: "All" },
+  ];
 
   let requireApiKey = $state(false);
   let requireLogin = $state(true);
@@ -314,7 +329,14 @@
         return data.keys;
       };
 
-      let existing = await fetchKeys();
+      const fetchOrganizations = async () => {
+        const res = await fetch("/api/organizations");
+        if (!res.ok) return [];
+        const data = await res.json();
+        return Array.isArray(data.organizations) ? data.organizations : [];
+      };
+
+      let [existing, orgs] = await Promise.all([fetchKeys(), fetchOrganizations()]);
       if (provisionDefault && existing.length === 0) {
         try {
           const createRes = await fetch("/api/keys", {
@@ -328,6 +350,7 @@
         }
       }
       keys = existing;
+      organizations = orgs;
     } catch (error) {
       console.log("Error fetching data:", error);
     } finally {
@@ -690,6 +713,7 @@
   function closeAddModal() {
     showAddModal = false;
     newKeyName = "";
+    newKeyOrgId = "";
     newKeyLimits = limitFormFromKey(null);
     createError = "";
   }
@@ -707,7 +731,11 @@
       const res = await fetch("/api/keys", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: newKeyName.trim(), ...limitPayloadFromForm(newKeyLimits) }),
+        body: JSON.stringify({
+          name: newKeyName.trim(),
+          ...limitPayloadFromForm(newKeyLimits),
+          ...(newKeyOrgId ? { organizationId: newKeyOrgId } : {}),
+        }),
       });
       const data = await res.json().catch(() => ({}));
 
@@ -766,9 +794,33 @@
     editKey = key;
     editName = key.name || "";
     editNote = key.note || "";
+    editOrgId = key.organizationId || "";
     editLimits = limitFormFromKey(key);
     editAccess = key.access || KEY_ACCESS_UNRESTRICTED;
     editError = "";
+  }
+
+  async function openKeyUsage(key) {
+    usageKey = key;
+    usageData = null;
+    usagePeriod = "7d";
+    await loadKeyUsage();
+  }
+
+  async function loadKeyUsage() {
+    if (!usageKey) return;
+    usageLoading = true;
+    try {
+      const res = await fetch(
+        `/api/usage/keys?period=${usagePeriod}&keyId=${encodeURIComponent(usageKey.id)}`
+      );
+      const data = await res.json().catch(() => ({}));
+      usageData = res.ok ? data.keys?.[0] || null : null;
+    } catch {
+      usageData = null;
+    } finally {
+      usageLoading = false;
+    }
   }
 
   async function handleSaveKeyEdit() {
@@ -784,6 +836,9 @@
       access: editAccess,
       ...limitPayloadFromForm(editLimits),
     });
+    if (editOrgId !== (editKey.organizationId || "")) {
+      patch.organizationId = editOrgId || null;
+    }
     if (!Object.keys(patch).length) {
       editKey = null;
       return;
@@ -817,6 +872,11 @@
     } finally {
       savingKey = false;
     }
+  }
+
+  function organizationName(id) {
+    if (!id) return "";
+    return organizations.find((o) => o.id === id)?.name || id;
   }
 
   function maskKey(fullKey) {
@@ -1167,6 +1227,9 @@
                   {#if key.isActive === false}
                     <span class="rounded-full bg-orange-500/10 px-2 py-0.5 text-[10px] font-medium text-orange-600 dark:text-orange-400">Paused</span>
                   {/if}
+                  {#if key.organizationId}
+                    <span class="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">{organizationName(key.organizationId)}</span>
+                  {/if}
                   <KeyLimitBadge status={key.limitStatus} />
                 </div>
                 <div class="mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
@@ -1202,6 +1265,15 @@
                 {/if}
               </div>
               <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-label={`View usage for API key ${key.name}`}
+                  onclick={() => openKeyUsage(key)}
+                  title="View usage"
+                  class="flex size-8 items-center justify-center rounded-full text-text-muted opacity-100 transition-all hover:bg-black/5 hover:text-primary sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 dark:hover:bg-white/5"
+                >
+                  <span class="material-symbols-outlined text-[18px]">bar_chart</span>
+                </button>
                 <button
                   type="button"
                   aria-label={`Edit API key ${key.name}`}
@@ -1277,6 +1349,22 @@
             createError = "";
           }}
         />
+        {#if organizations.length > 0}
+          <div class="flex flex-col gap-1.5">
+            <label for="new-key-org" class="text-sm font-medium text-text-main">Organization</label>
+            <select
+              id="new-key-org"
+              value={newKeyOrgId}
+              onchange={(e) => (newKeyOrgId = e.currentTarget.value)}
+              class="w-full py-2.5 px-3.5 text-sm text-text-main lg-inset rounded-[14px] focus:outline-none focus:ring-2 focus:ring-brand-500/25 focus:border-brand-500/40"
+            >
+              <option value="">No organization</option>
+              {#each organizations as org (org.id)}
+                <option value={org.id}>{org.name}</option>
+              {/each}
+            </select>
+          </div>
+        {/if}
         <p class="text-xs text-text-muted">
           New keys allow all models. To limit access, edit the key before sharing it.
         </p>
@@ -1322,6 +1410,25 @@
           {pickerOpen}
           setPickerOpen={(v) => (pickerOpen = v)}
         />
+        {#if organizations.length > 0}
+          <div class="flex flex-col gap-1.5">
+            <label for="edit-key-org" class="text-sm font-medium text-text-main">Organization</label>
+            <select
+              id="edit-key-org"
+              value={editOrgId}
+              onchange={(e) => {
+                editOrgId = e.currentTarget.value;
+                editError = "";
+              }}
+              class="w-full py-2.5 px-3.5 text-sm text-text-main lg-inset rounded-[14px] focus:outline-none focus:ring-2 focus:ring-brand-500/25 focus:border-brand-500/40"
+            >
+              <option value="">No organization</option>
+              {#each organizations as org (org.id)}
+                <option value={org.id}>{org.name}</option>
+              {/each}
+            </select>
+          </div>
+        {/if}
         <div class="flex flex-col gap-1.5">
           <div class="flex items-center justify-between">
             <label for="key-note" class="text-sm font-medium text-text-main">Note</label>
@@ -1338,6 +1445,56 @@
           ></textarea>
         </div>
       </fieldset>
+    </Modal>
+
+    <!-- Key Usage Modal -->
+    <Modal
+      isOpen={!!usageKey}
+      title={`Key Usage${usageKey?.name ? ` — ${usageKey.name}` : ""}`}
+      size="md"
+      onClose={() => (usageKey = null)}
+    >
+      <div class="flex flex-col gap-4">
+        <SegmentedControl
+          options={USAGE_PERIODS}
+          value={usagePeriod}
+          ariaLabel="Usage period"
+          onChange={(v) => {
+            usagePeriod = v;
+            loadKeyUsage();
+          }}
+        />
+        {#if usageLoading}
+          <p class="text-sm text-text-muted">Loading...</p>
+        {:else if usageData}
+          <div class="grid grid-cols-2 gap-3">
+            <div class="rounded-lg bg-surface-2 p-3">
+              <p class="text-xs text-text-muted">Requests</p>
+              <p class="text-lg font-semibold">{usageData.requests ?? 0}</p>
+            </div>
+            <div class="rounded-lg bg-surface-2 p-3">
+              <p class="text-xs text-text-muted">Cost</p>
+              <p class="text-lg font-semibold">${Number(usageData.cost ?? 0).toFixed(4)}</p>
+            </div>
+            <div class="rounded-lg bg-surface-2 p-3">
+              <p class="text-xs text-text-muted">Prompt Tokens</p>
+              <p class="text-lg font-semibold">{usageData.promptTokens ?? 0}</p>
+            </div>
+            <div class="rounded-lg bg-surface-2 p-3">
+              <p class="text-xs text-text-muted">Completion Tokens</p>
+              <p class="text-lg font-semibold">{usageData.completionTokens ?? 0}</p>
+            </div>
+            <div class="col-span-2 rounded-lg bg-surface-2 p-3">
+              <p class="text-xs text-text-muted">Last Used</p>
+              <p class="text-sm font-medium">
+                {usageData.lastUsed ? new Date(usageData.lastUsed).toLocaleString() : "Never"}
+              </p>
+            </div>
+          </div>
+        {:else}
+          <p class="text-sm text-text-muted">No usage data for this period.</p>
+        {/if}
+      </div>
     </Modal>
 
     <!-- Created Key Modal -->

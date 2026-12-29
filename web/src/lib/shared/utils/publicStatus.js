@@ -58,6 +58,22 @@ export function formatNumber(n) {
   return Number(n).toLocaleString();
 }
 
+export function formatCompactNumber(n) {
+  const value = Number(n);
+  if (!Number.isFinite(value) || value === 0) return "0";
+  return new Intl.NumberFormat("en", {
+    notation: "compact",
+    maximumFractionDigits: 1,
+  }).format(value);
+}
+
+export function formatUsd(n) {
+  const value = Number(n);
+  if (!Number.isFinite(value) || value <= 0) return "$0.00";
+  if (value < 1) return `$${value.toFixed(4)}`;
+  return `$${value.toFixed(2)}`;
+}
+
 export function formatContext(n) {
   if (!n || typeof n !== "number" || n <= 0) return "—";
   if (n >= 1_000_000) {

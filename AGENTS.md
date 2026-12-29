@@ -1,8 +1,9 @@
-# AGENTS.md — Rust engineering standards for ninerouter
+# AGENTS.md — ninerouter
 
 Single-binary Rust rewrite of `decolua/9router` (JavaScript): AI routing gateway with
 cross-format translation, combos and account fallback. Behavioral parity with the reference is
-the whole point of the project.
+the whole point of the project. Cargo package/binary is `ninerouter`; published release binary is
+`9router.rs` (`9router.rs.exe` on Windows).
 
 ## Workflow
 
@@ -17,14 +18,17 @@ the whole point of the project.
 * Windows builds: `. .\scripts\msvc-env.ps1` once per shell before `cargo` (the MSVC linker and
   Windows SDK are not auto-discovered inside sandboxes). PowerShell treats cargo's stderr as
   failure — use `cmd /c "cargo test --test golden 2>&1"`. Transient `EPERM`/"failed to remove
-  file" in sandboxes: just re-run.
+  file" in sandboxes: just re-run. If the host has no MSVC/SDK, validate with the same gate in
+  Docker (`rust:1-slim-bookworm`, workspace mounted, `CARGO_TARGET_DIR=/target`, persistent target
+  and cargo-registry volumes, `sh scripts/gate.sh`).
 * Every milestone must pass, in order (CI uses `--locked`):
   1. `cargo fmt --all -- --check`
   2. `cargo check --all-targets`
   3. `cargo clippy --all-targets --all-features -- -D warnings`
   4. `cargo test --all-targets`
 * Record design decisions and parity gaps in `MIGRATION_AUDIT.md` §8; tick milestones in
-  `IMPLEMENTATION_PLAN.md`. Bump the version in **both** `Cargo.toml` and `web/package.json`.
+  `IMPLEMENTATION_PLAN.md`. Keep the version synchronized in `Cargo.toml`, `web/package.json` and
+  `web/package-lock.json`; release tag `vX.Y.Z` drives `.github/workflows/release.yml`.
 
 ## Parity testing
 
@@ -51,9 +55,25 @@ the whole point of the project.
 
 * `ui/` is embedded at **compile time** by `rust-embed` (`src/server/static_ui.rs`,
   `#[folder = "ui/"]`), so dashboard edits need `npm --prefix web run build` before cargo sees
-  them. `.gitignore` has `/ui/` while a few stub files are already tracked — a rebuild will
-  **not** appear in `git status`; use `git add -f ui` (or `git add -u ui` for tracked ones)
-  when committing the bundle. Never hand-edit `ui/`.
+  them. `.gitignore` ignores `/ui/`, but the built bundle is tracked (hundreds of files, including
+  content-hashed assets): after a rebuild use `git add -f ui` so new files are staged too. Never
+  hand-edit `ui/`.
+
+## Release, updater & CI quirks
+
+* `.github/workflows/ci.yml` runs web check/build, Rust fmt + locked clippy, locked tests on
+  Ubuntu / Windows / `macos-15-intel`, installer lint/dry-runs, and Docker build check.
+* `release.yml` builds 10 target archives named `9router.rs-<tag>-<target>.<ext>` plus
+  `universal-apple-darwin` (lipo over raw `aarch64`/`x86_64` macOS binaries), publishes sorted
+  `SHA256SUMS.txt` and release assets, then pushes multi-arch `ghcr.io/zakirkun/9router-rs`.
+* All macOS CI/release jobs use `macos-15-intel`: `aarch64-apple-darwin` cross-compiles on Intel
+  with native smoke test disabled. Do not switch back to `macos-15` arm64 runners without
+  checking GitHub capacity first.
+* Native self-update (`src/update.rs`, `9router.rs update [--force] [--json]`) verifies the
+  archive against `SHA256SUMS.txt` (mandatory), stages on the install filesystem, swaps the
+  binary, and relaunches only after graceful server shutdown. Startup/dashboard checks only
+  announce versions; `NINEROUTER_DISABLE_UPDATE_CHECK=1` disables them. Docker updates use
+  pull + recreate with the same data volume.
 
 ## Web dashboard (`web/`)
 
@@ -61,7 +81,8 @@ the whole point of the project.
   **Read `web/PORTING.md` before touching it**: reference→Svelte path mapping, mechanical
   React→Svelte 5 rules, `@/shared|store|i18n` → `$lib/...` import rewrites, `zustand`/`os`/`uuid`
   shims in `web/src/lib/shims/`, `open-sse/*` alias in `vite.config.js`. Rule zero: never invent
-  UI or copy text that is not in the reference file.
+  UI or copy text that is not in the reference file. Keep the upstream manual Copy & Shutdown
+  flow paired with `9router.rs update`.
 * Commands: `npm --prefix web run check` (svelte-check, must stay 0 errors), `run build`
   (→ `ui/`), `run dev` (proxies `/api`, `/v1`, `/v1beta` to `127.0.0.1:20128`).
 
@@ -78,8 +99,8 @@ the whole point of the project.
   translated) are `serde_json::Value`; everything the gateway *interprets* is typed.
 
 ### Errors
-* Domain errors use `thiserror` enums and are propagated with `Result<T, E>`.
-* `anyhow` only in top-level startup wiring (`main.rs`, server bootstrap).
+* Library/domain errors use `thiserror` enums and are propagated with `Result<T, E>`.
+* `anyhow` only at binary/CLI command boundaries (`main.rs`, `cli.rs`, `cli_tui.rs`).
 * `Cargo.toml` sets `[lints.clippy] unwrap_used/expect_used/panic/todo = "warn"` and CI runs
   `-D warnings`, so `.unwrap()`/`.expect()`/`panic!()`/`todo!()`/`unimplemented!()` and
   panicking slice indexing are hard errors in non-test code. Test files that need them start
@@ -117,25 +138,27 @@ the whole point of the project.
 
 ```
 src/
-  main.rs              thin binary: CLI → config → telemetry → SQLite → refresh → axum
+  main.rs              thin binary: CLI dispatch → config → telemetry → SQLite → refresh → axum
   lib.rs               module tree (shared by binary and every test suite)
-  cli.rs config.rs     flags/env/.env/defaults → RuntimeConfig
+  cli.rs cli_tui.rs    subcommands, native interactive TUI against a running local server
+  config.rs update.rs  flags/env/.env/defaults → RuntimeConfig; native GitHub-release updater
   error.rs             AppError + OpenAI-compatible error envelopes
   secret.rs types.rs formats.rs util.rs state.rs telemetry.rs usage.rs lifecycle.rs
-  catalog.rs pricing.rs  models.dev catalog sync; embedded pricing + USD cost calc
-  registry/            embedded provider registry, model tables, capabilities
+  catalog.rs catalog_providers.rs pricing.rs  models.dev sync, live provider catalogs, USD cost
+  registry/            embedded provider registry, model tables, capabilities, replay helpers
   translator/          pipeline, schema, concerns, formats, request/*, response/*
   executor/            upstream HTTP execution, auth, retries, refresh, bedrock SigV4/EventStream
-  stream/              SSE parsing/transform, usage extraction, stall watchdog
+  stream/              SSE parsing/transform, usage extraction, stall watchdog, Ollama NDJSON
   routing/             model resolution, fallback rules, credential selection, combos, capacity
   handlers/            chat entry/core, non-stream, models, count_tokens, embeddings, media, video
   rtk/                 tool-result compression, prompt presets
-  db/                  SQLite (reference-compatible schema v2) + v1 upgrade + repos
+  db/                  SQLite (reference-compatible schema v2) + v1 upgrade + repos,
+                       encrypted signed-thinking replay cache
   auth/                API keys, machine id, dashboard JWT sessions, login limiter, token refresh
   mitm/                HTTPS MITM proxy
   server/              axum router, rewrites, guard middleware, management API, static UI
 web/                   SvelteKit dashboard source (see web/PORTING.md); builds into ui/
-ui/                    committed stub + build output embedded at compile time
+ui/                    tracked build output embedded at compile time
 ```
 
 ## Docs to read first
@@ -143,6 +166,8 @@ ui/                    committed stub + build output embedded at compile time
 * `docs/ARCHITECTURE.md` — request lifecycle, translation pipeline, concurrency/security model.
 * `MIGRATION_AUDIT.md` — §4 JS→Rust mapping, §6 scope decisions, §8 decision log.
 * `IMPLEMENTATION_PLAN.md` — milestone checklist.
-* `README.md` — CLI flags, targeted test suites, dashboard dev, Docker.
-* `scripts/AGENT_BRIEF.md` — historical brief for the parallel porting agents (old absolute
-  paths, `work\<name>\` copies). Do not follow its workspace instructions; this file wins.
+* `README.md` — CLI flags, targeted test suites, dashboard dev, Docker, supported targets.
+* `docs/DEPLOYMENT.md` — env vars, reverse proxy, systemd, Docker operations.
+* `MISSING.md` is a historical v0.6.3 audit snapshot, not current status.
+  `scripts/AGENT_BRIEF.md` is a historical brief with obsolete absolute paths and workspace
+  instructions — do not follow those; this file wins.

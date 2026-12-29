@@ -35,6 +35,7 @@ pub struct ApiKey {
     pub access: KeyAccess,
     pub limit: Option<KeyLimit>,
     pub expires_at: Option<String>,
+    pub organization_id: Option<String>,
 }
 
 /// `normalizeAllowList(list)`: strings only, trimmed, case-insensitive de-dup, order kept.
@@ -131,6 +132,9 @@ fn row_to_key(row: &Row<'_>) -> rusqlite::Result<ApiKey> {
         expires_at: row
             .get::<_, Option<String>>("expiresAt")?
             .filter(|s| !s.is_empty()),
+        organization_id: row
+            .get::<_, Option<String>>("organizationId")?
+            .filter(|s| !s.is_empty()),
     })
 }
 
@@ -181,6 +185,19 @@ impl Db {
         limit: Option<KeyLimit>,
         expires_at: Option<String>,
     ) -> Result<ApiKey, DbError> {
+        self.insert_api_key_with_org(name, key, machine_id, limit, expires_at, None)
+            .await
+    }
+
+    pub async fn insert_api_key_with_org(
+        &self,
+        name: &str,
+        key: &str,
+        machine_id: &str,
+        limit: Option<KeyLimit>,
+        expires_at: Option<String>,
+        organization_id: Option<&str>,
+    ) -> Result<ApiKey, DbError> {
         let api_key = ApiKey {
             id: uuid::Uuid::new_v4().to_string(),
             key: strip_nul(key),
@@ -192,6 +209,7 @@ impl Db {
             access: KeyAccess::default(),
             limit,
             expires_at,
+            organization_id: organization_id.filter(|s| !s.is_empty()).map(strip_nul),
         };
         let row = api_key.clone();
         self.call(move |c| {
@@ -201,13 +219,28 @@ impl Db {
                 None => (None, None, None),
             };
             c.execute(
-                "INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, note, limitType, limitValue, limitReset, expiresAt) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![row.id, row.key, row.name, row.machine_id, row.created_at, restricted, allow, row.note, lt, lv, lr, row.expires_at],
+                "INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, note, limitType, limitValue, limitReset, expiresAt, organizationId) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![row.id, row.key, row.name, row.machine_id, row.created_at, restricted, allow, row.note, lt, lv, lr, row.expires_at, row.organization_id],
             )?;
             Ok(())
         })
         .await?;
         Ok(api_key)
+    }
+
+    pub async fn get_api_keys_by_org(&self, organization_id: &str) -> Result<Vec<ApiKey>, DbError> {
+        let org_id = organization_id.to_string();
+        self.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT * FROM apiKeys WHERE organizationId = ?1 ORDER BY createdAt ASC",
+            )?;
+            let mut out = Vec::new();
+            for r in stmt.query_map([org_id], row_to_key)? {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
     }
 
     /// `updateApiKey(id, data)` — replaces the row with the merged key.
@@ -223,7 +256,7 @@ impl Db {
                 None => (None, None, None),
             };
             tx.execute(
-                "UPDATE apiKeys SET key = ?1, name = ?2, machineId = ?3, isActive = ?4, accessRestricted = ?5, accessAllow = ?6, note = ?7, limitType = ?8, limitValue = ?9, limitReset = ?10, expiresAt = ?11 WHERE id = ?12",
+                "UPDATE apiKeys SET key = ?1, name = ?2, machineId = ?3, isActive = ?4, accessRestricted = ?5, accessAllow = ?6, note = ?7, limitType = ?8, limitValue = ?9, limitReset = ?10, expiresAt = ?11, organizationId = ?13 WHERE id = ?12",
                 params![
                     strip_nul(&updated.key),
                     updated.name.as_deref().map(strip_nul),
@@ -240,7 +273,12 @@ impl Db {
                     lv,
                     lr,
                     updated.expires_at.clone().filter(|s| !s.is_empty()),
-                    updated.id
+                    updated.id,
+                    updated
+                        .organization_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(strip_nul)
                 ],
             )?;
             let out = get_where(&tx, "id", &updated.id)?;
@@ -257,19 +295,41 @@ impl Db {
             .await
     }
 
-    /// `validateApiKey(key)`: exists, active and not expired.
+    /// `validateApiKey(key)`: exists, active, not expired, and owning org active.
     pub async fn validate_api_key(&self, key: &str) -> Result<bool, DbError> {
         let key = key.to_string();
         self.call(move |c| {
-            let row: Option<(Option<i64>, Option<String>)> = c
+            struct KeyRow {
+                active: Option<i64>,
+                expires: Option<String>,
+                org_id: Option<String>,
+                org_active: Option<i64>,
+            }
+            let row = c
                 .query_row(
-                    "SELECT isActive, expiresAt FROM apiKeys WHERE key = ?1",
+                    "SELECT k.isActive, k.expiresAt, k.organizationId, o.isActive
+                     FROM apiKeys k LEFT JOIN organizations o ON o.id = k.organizationId
+                     WHERE k.key = ?1",
                     [&key],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| {
+                        Ok(KeyRow {
+                            active: r.get(0)?,
+                            expires: r.get(1)?,
+                            org_id: r.get(2)?,
+                            org_active: r.get(3)?,
+                        })
+                    },
                 )
                 .optional()?;
             Ok(match row {
-                Some((active, expires)) => !is_expired(expires.as_deref()) && active == Some(1),
+                Some(row) => {
+                    let org_ok = row
+                        .org_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .is_none_or(|_| row.org_active == Some(1));
+                    !is_expired(row.expires.as_deref()) && row.active == Some(1) && org_ok
+                }
                 None => false,
             })
         })

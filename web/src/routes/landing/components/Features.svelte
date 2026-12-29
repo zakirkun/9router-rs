@@ -2,125 +2,97 @@
   const FEATURES = [
     {
       icon: "link",
-      title: "Unified Endpoint",
-      desc: "Access all providers via a single standard API URL.",
+      title: "Unified endpoint",
+      desc: "Reach OpenAI, Anthropic, Gemini, and other providers through one standard API URL.",
       colors: {
-        border: "hover:border-blue-500/50",
-        bg: "hover:bg-blue-500/5",
         iconBg: "bg-blue-500/10",
         iconText: "text-blue-500",
-        titleHover: "group-hover:text-blue-400",
       },
     },
     {
-      icon: "bolt",
-      title: "Easy Setup",
-      desc: "Get up and running in minutes with npx command.",
+      icon: "translate",
+      title: "Protocol translation",
+      desc: "Translate requests and streaming SSE responses between OpenAI, Claude, Gemini, and Responses formats.",
       colors: {
-        border: "hover:border-orange-500/50",
-        bg: "hover:bg-orange-500/5",
         iconBg: "bg-orange-500/10",
         iconText: "text-orange-500",
-        titleHover: "group-hover:text-orange-400",
       },
     },
     {
       icon: "shield_with_heart",
-      title: "Model Fallback",
-      desc: "Automatically switch providers on failure or high latency.",
+      title: "Combo fallback",
+      desc: "Use fallback, round-robin, smart, or fusion combos to keep requests moving when an account fails.",
       colors: {
-        border: "hover:border-rose-500/50",
-        bg: "hover:bg-rose-500/5",
         iconBg: "bg-rose-500/10",
         iconText: "text-rose-500",
-        titleHover: "group-hover:text-rose-400",
       },
     },
     {
       icon: "monitoring",
-      title: "Usage Tracking",
-      desc: "Detailed analytics and cost monitoring across all models.",
+      title: "Usage tracking",
+      desc: "Track requests, tokens, and USD cost overall, per API key, and per organization.",
       colors: {
-        border: "hover:border-purple-500/50",
-        bg: "hover:bg-purple-500/5",
         iconBg: "bg-purple-500/10",
         iconText: "text-purple-500",
-        titleHover: "group-hover:text-purple-400",
       },
     },
     {
       icon: "key",
-      title: "OAuth & API Keys",
-      desc: "Securely manage credentials in one vault.",
+      title: "Keys & organizations",
+      desc: "Manage API keys with model allowlists, token or USD limits, expiry, disable controls, and org grouping.",
       colors: {
-        border: "hover:border-amber-500/50",
-        bg: "hover:bg-amber-500/5",
         iconBg: "bg-amber-500/10",
         iconText: "text-amber-500",
-        titleHover: "group-hover:text-amber-400",
       },
     },
     {
-      icon: "cloud_sync",
-      title: "Cloud Sync",
-      desc: "Sync your configurations across devices instantly.",
+      icon: "route",
+      title: "Proxies & relays",
+      desc: "Route outbound traffic through per-connection proxies, named proxy pools, or serverless relay pools.",
       colors: {
-        border: "hover:border-sky-500/50",
-        bg: "hover:bg-sky-500/5",
         iconBg: "bg-sky-500/10",
         iconText: "text-sky-500",
-        titleHover: "group-hover:text-sky-400",
       },
     },
     {
       icon: "terminal",
-      title: "CLI Support",
-      desc: "Works with Claude Code, Codex, Cline, Cursor, and more.",
+      title: "CLI tools",
+      desc: "Works with Claude Code, OpenAI Codex, Cline, Cursor, and other CLI clients.",
       colors: {
-        border: "hover:border-emerald-500/50",
-        bg: "hover:bg-emerald-500/5",
         iconBg: "bg-emerald-500/10",
         iconText: "text-emerald-500",
-        titleHover: "group-hover:text-emerald-400",
       },
     },
     {
       icon: "dashboard",
       title: "Dashboard",
-      desc: "Visual dashboard for real-time traffic analysis.",
+      desc: "Configure providers, keys, combos, and live traffic from the embedded web dashboard.",
       colors: {
-        border: "hover:border-fuchsia-500/50",
-        bg: "hover:bg-fuchsia-500/5",
         iconBg: "bg-fuchsia-500/10",
         iconText: "text-fuchsia-500",
-        titleHover: "group-hover:text-fuchsia-400",
       },
     },
   ];
 </script>
 
-<section class="py-24 px-6" id="features">
-  <div class="max-w-7xl mx-auto">
-    <div class="mb-16">
-      <h2 class="text-3xl md:text-4xl font-bold mb-4">Powerful Features</h2>
-      <p class="text-white/60 max-w-xl text-lg">
-        Everything you need to manage your AI infrastructure in one place, built for scale.
+<section id="features" class="px-6 py-24">
+  <div class="mx-auto max-w-7xl">
+    <div class="max-w-2xl">
+      <h2 class="text-3xl font-bold text-white md:text-4xl">Built for everyday AI routing</h2>
+      <p class="mt-4 text-base leading-relaxed text-white/60 md:text-lg">
+        Everything needed to connect providers, control access, and follow usage from one binary.
       </p>
     </div>
 
-    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+    <div class="mt-12 grid gap-px overflow-hidden rounded-2xl border border-[#3a3a3a] bg-[#3a3a3a] sm:grid-cols-2 lg:grid-cols-4">
       {#each FEATURES as feature (feature.title)}
-        <div
-          class={`p-6 rounded-xl bg-[#262626] border border-[#3a3a3a] ${feature.colors.border} ${feature.colors.bg} transition-all duration-300 group`}
-        >
-          <div class={`w-10 h-10 rounded-lg ${feature.colors.iconBg} flex items-center justify-center mb-4 ${feature.colors.iconText} group-hover:scale-110 transition-transform duration-300`}>
-            <span class="material-symbols-outlined">{feature.icon}</span>
+        <article class="bg-[#1a1a1a] p-6 transition-colors hover:bg-[#262626]">
+          <div class={`flex size-10 items-center justify-center rounded-lg ${feature.colors.iconBg} ${feature.colors.iconText}`}>
+            <span aria-hidden="true" class="material-symbols-outlined">{feature.icon}</span>
           </div>
-          <h3 class={`text-lg font-bold mb-2 ${feature.colors.titleHover} transition-colors`}>
-            {feature.title}
-          </h3>
-          <p class="text-sm text-white/60 leading-relaxed">{feature.desc}</p>
-        </div>
+          <h3 class="mt-5 text-lg font-bold text-white">{feature.title}</h3>
+          <p class="mt-2 text-sm leading-relaxed text-white/60">{feature.desc}</p>
+        </article>
       {/each}
     </div>
   </div>

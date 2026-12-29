@@ -6,6 +6,7 @@ use crate::auth::api_key::{
     validate_key_access_input, validate_key_limit_input, API_KEY_NAME_MAX_LENGTH,
     API_KEY_NOTE_MAX_LENGTH,
 };
+use crate::db::api_keys::ApiKey;
 use crate::error::json_response;
 use crate::state::AppState;
 use axum::body::Bytes;
@@ -13,12 +14,8 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use serde_json::{json, Value};
 
-/// `GET /api/keys`.
-pub async fn list_keys(State(state): State<AppState>) -> Response {
-    let keys = match state.db.get_api_keys().await {
-        Ok(k) => k,
-        Err(_) => return json_response(500, &json!({ "error": "Failed to fetch keys" }), &[]),
-    };
+/// Serialize keys with current-period `limitStatus` (used by `/api/keys` and org key lists).
+pub(crate) async fn keys_with_limit_status(state: &AppState, keys: Vec<ApiKey>) -> Vec<Value> {
     let mut out = Vec::with_capacity(keys.len());
     for k in keys {
         let (cost, tokens) = if let Some(ref lim) = k.limit {
@@ -39,10 +36,40 @@ pub async fn list_keys(State(state): State<AppState>) -> Response {
             out.push(val);
         }
     }
+    out
+}
+
+/// Parse optional `organizationId` body field; `Ok(None)` absent, `Ok(Some(None))` clears.
+pub(crate) fn parse_organization_id_field(
+    body: &Value,
+) -> Result<Option<Option<String>>, &'static str> {
+    let Some(val) = body.get("organizationId") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(Some(None));
+    }
+    let Some(s) = val.as_str() else {
+        return Err("organizationId must be a string or null");
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(Some(None));
+    }
+    Ok(Some(Some(trimmed.to_string())))
+}
+
+/// `GET /api/keys`.
+pub async fn list_keys(State(state): State<AppState>) -> Response {
+    let keys = match state.db.get_api_keys().await {
+        Ok(k) => k,
+        Err(_) => return json_response(500, &json!({ "error": "Failed to fetch keys" }), &[]),
+    };
+    let out = keys_with_limit_status(&state, keys).await;
     json_response(200, &json!({ "keys": out }), &[])
 }
 
-/// `POST /api/keys`.
+/// `POST /api/keys` (+ optional additive `organizationId`).
 pub async fn create_key(State(state): State<AppState>, body_bytes: Bytes) -> Response {
     let Ok(body) = serde_json::from_slice::<Value>(&body_bytes) else {
         return json_response(400, &json!({ "error": "Invalid JSON body" }), &[]);
@@ -58,17 +85,33 @@ pub async fn create_key(State(state): State<AppState>, body_bytes: Bytes) -> Res
         Ok(l) => l,
         Err(msg) => return json_response(400, &json!({ "error": msg }), &[]),
     };
+    let org_id = match parse_organization_id_field(&body) {
+        Ok(v) => v.flatten(),
+        Err(msg) => return json_response(400, &json!({ "error": msg }), &[]),
+    };
+    if let Some(ref org) = org_id {
+        match state.db.get_organization_by_id(org).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return json_response(400, &json!({ "error": "Organization not found" }), &[]);
+            }
+            Err(_) => {
+                return json_response(500, &json!({ "error": "Failed to create key" }), &[]);
+            }
+        }
+    }
     let machine_id = state.machine.consistent_id(None);
     let (generated_key, _key_id) =
         generate_api_key_with_machine(state.config.api_key_secret.expose(), &machine_id);
     match state
         .db
-        .insert_api_key(
+        .insert_api_key_with_org(
             name,
             &generated_key,
             &machine_id,
             limits.limit.flatten(),
             limits.expires_at.flatten(),
+            org_id.as_deref(),
         )
         .await
     {
@@ -79,6 +122,7 @@ pub async fn create_key(State(state): State<AppState>, body_bytes: Bytes) -> Res
                 "name": api_key.name,
                 "id": api_key.id,
                 "machineId": api_key.machine_id,
+                "organizationId": api_key.organization_id,
             }),
             &[],
         ),
@@ -163,6 +207,23 @@ pub async fn update_key(
             }
         }
         Err(msg) => return json_response(400, &json!({ "error": msg }), &[]),
+    }
+    if let Some(org_patch) = match parse_organization_id_field(&body) {
+        Ok(v) => v,
+        Err(msg) => return json_response(400, &json!({ "error": msg }), &[]),
+    } {
+        if let Some(ref org) = org_patch {
+            match state.db.get_organization_by_id(org).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return json_response(400, &json!({ "error": "Organization not found" }), &[]);
+                }
+                Err(_) => {
+                    return json_response(500, &json!({ "error": "Failed to update key" }), &[]);
+                }
+            }
+        }
+        existing.organization_id = org_patch;
     }
 
     match state.db.update_api_key(existing).await {

@@ -10,35 +10,17 @@
   ];
 
   const PROVIDERS = [
-    {
-      id: "openai",
-      name: "OpenAI",
-      color: "bg-emerald-500",
-      textColor: "text-white",
-    },
-    {
-      id: "anthropic",
-      name: "Anthropic",
-      color: "bg-orange-400",
-      textColor: "text-white",
-    },
-    {
-      id: "gemini",
-      name: "Gemini",
-      color: "bg-blue-500",
-      textColor: "text-white",
-    },
-    {
-      id: "github",
-      name: "GitHub Copilot",
-      color: "bg-gray-700",
-      textColor: "text-white",
-    },
+    { id: "openai", name: "OpenAI", className: "bg-emerald-500 text-white" },
+    { id: "anthropic", name: "Anthropic", className: "bg-orange-400 text-white" },
+    { id: "gemini", name: "Gemini", className: "bg-blue-500 text-white" },
+    { id: "github", name: "GitHub Copilot", className: "bg-gray-700 text-white" },
   ];
 
   let activeFlow = $state(0);
 
   onMount(() => {
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (reducedMotion) return;
     const interval = setInterval(() => {
       activeFlow = (activeFlow + 1) % PROVIDERS.length;
     }, 2000);
@@ -46,123 +28,91 @@
   });
 </script>
 
-<div class="mt-16 w-full max-w-4xl relative h-[360px] hidden md:flex items-center justify-center animate-[float_6s_ease-in-out_infinite]">
-  <!-- 9Router Hub - Center -->
-  <div class="relative z-20 w-32 h-32 rounded-full bg-[#262626] border-2 border-[#e56a4a] shadow-[var(--shadow-soft)] flex flex-col items-center justify-center gap-1 group cursor-pointer hover:scale-105 transition-transform duration-500">
-    <span class="material-symbols-outlined text-4xl text-[#e56a4a]">
-      hub
-    </span>
-    <span class="text-xs font-bold text-white tracking-widest uppercase">
-      9Router
-    </span>
-    <div class="absolute inset-0 rounded-full border border-[#e56a4a]/30 animate-ping opacity-20"></div>
-  </div>
+<section id="routing" class="border-t border-[#3a3a3a] px-6 py-24" aria-label="Request routing path">
+  <div class="mx-auto max-w-7xl">
+    <div class="max-w-2xl">
+      <h2 class="text-3xl font-bold text-white md:text-4xl">Your tools stay the same. The route changes.</h2>
+      <p class="mt-4 text-base leading-relaxed text-white/60 md:text-lg">
+        Clients speak their native protocol. 9Router resolves the model, picks a healthy account,
+        translates the payload, and streams the response back.
+      </p>
+    </div>
 
-  <!-- CLI Tools - Left side -->
-  <div class="absolute left-0 top-1/2 -translate-y-1/2 flex flex-col gap-7">
-    {#each CLI_TOOLS as tool (tool.id)}
-      <div class="flex items-center gap-3 opacity-70 hover:opacity-100 transition-opacity group">
-        <div class="w-16 h-16 rounded-2xl bg-[#262626] border border-[#3a3a3a] flex items-center justify-center overflow-hidden p-2 hover:border-[#e56a4a]/50 transition-all hover:scale-105">
-          <ProviderIcon
-            src={tool.image}
-            alt={tool.name}
-            size={48}
-            className="object-contain rounded-xl max-w-[48px] max-h-[48px]"
-            fallbackText={tool.name.slice(0, 2).toUpperCase()}
-          />
+    <div class="mt-12 grid items-stretch gap-4 lg:grid-cols-[1fr_auto_1fr_auto_1fr] lg:gap-3">
+      <div class="rounded-2xl border border-[#3a3a3a] bg-[#262626] p-5 sm:p-6">
+        <h3 class="text-sm font-semibold text-white">Your client</h3>
+        <ul class="mt-5 space-y-3">
+          {#each CLI_TOOLS as tool (tool.id)}
+            <li class="flex items-center gap-3">
+              <span class="flex size-9 items-center justify-center rounded-lg bg-white/95 p-1">
+                <ProviderIcon
+                  src={tool.image}
+                  alt=""
+                  size={24}
+                  class="object-contain max-w-[24px] max-h-[24px]"
+                  fallbackText={tool.name.slice(0, 2).toUpperCase()}
+                />
+              </span>
+              <span class="text-sm font-medium text-white/80">{tool.name}</span>
+            </li>
+          {/each}
+        </ul>
+      </div>
+
+      <div class="flex items-center justify-center text-[#e56a4a]" aria-hidden="true">
+        <span class="material-symbols-outlined text-2xl rotate-90 lg:rotate-0">arrow_forward</span>
+      </div>
+
+      <div class="flex flex-col justify-between rounded-2xl border-2 border-[#e56a4a] bg-[#1a1a1a] p-5 shadow-[var(--shadow-soft)] sm:p-6">
+        <div class="flex items-center gap-3">
+          <span class="flex size-10 items-center justify-center rounded-xl bg-[#e56a4a] text-white">
+            <span aria-hidden="true" class="material-symbols-outlined text-[22px]">hub</span>
+          </span>
+          <div>
+            <h3 class="text-base font-bold text-white">9Router</h3>
+            <p class="text-xs text-white/50">local gateway</p>
+          </div>
         </div>
+        <ul class="mt-6 space-y-3 text-sm text-white/70">
+          <li class="flex items-start gap-2.5">
+            <span aria-hidden="true" class="material-symbols-outlined mt-0.5 text-[16px] text-[#e56a4a]">translate</span>
+            <span>Cross-format request and SSE translation</span>
+          </li>
+          <li class="flex items-start gap-2.5">
+            <span aria-hidden="true" class="material-symbols-outlined mt-0.5 text-[16px] text-[#e56a4a]">route</span>
+            <span>Combos, account rotation, and failover</span>
+          </li>
+          <li class="flex items-start gap-2.5">
+            <span aria-hidden="true" class="material-symbols-outlined mt-0.5 text-[16px] text-[#e56a4a]">key</span>
+            <span>Key allowlists, quotas, and org access</span>
+          </li>
+        </ul>
       </div>
-    {/each}
-  </div>
 
-  <!-- SVG Lines from CLI to 9Router -->
-  <svg
-    class="absolute inset-0 w-full h-full z-10 pointer-events-none stroke-yellow-700"
-    xmlns="http://www.w3.org/2000/svg"
-  >
-    <path
-      class="animate-[dash_2s_linear_infinite]"
-      d="M 60 50 C 250 70, 250 180, 360 180"
-      fill="none"
-      stroke-dasharray="5,5"
-      stroke-width="2"
-    ></path>
-    <path
-      class="animate-[dash_2s_linear_infinite]"
-      d="M 60 140 C 250 140, 250 180, 360 180"
-      fill="none"
-      stroke-dasharray="5,5"
-      stroke-width="2"
-    ></path>
-    <path
-      class="animate-[dash_2s_linear_infinite]"
-      d="M 60 210 C 250 210, 250 180, 360 180"
-      fill="none"
-      stroke-dasharray="5,5"
-      stroke-width="2"
-    ></path>
-    <path
-      class="animate-[dash_2s_linear_infinite]"
-      d="M 60 300 C 250 280, 250 180, 360 180"
-      fill="none"
-      stroke-dasharray="5,5"
-      stroke-width="2"
-    ></path>
-  </svg>
-
-  <!-- SVG Lines from 9Router to Providers -->
-  <svg
-    class="absolute inset-0 w-full h-full z-10 pointer-events-none"
-    xmlns="http://www.w3.org/2000/svg"
-  >
-    <path
-      d="M 440 180 C 550 180, 550 50, 740 50"
-      fill="none"
-      stroke={activeFlow === 0 ? "#e56a4a" : "rgb(75, 85, 99)"}
-      stroke-width={activeFlow === 0 ? "3" : "2"}
-      class={activeFlow === 0 ? "animate-pulse" : ""}
-    ></path>
-    <path
-      d="M 440 180 C 550 180, 550 130, 740 130"
-      fill="none"
-      stroke={activeFlow === 1 ? "#e56a4a" : "rgb(75, 85, 99)"}
-      stroke-width={activeFlow === 1 ? "3" : "2"}
-      class={activeFlow === 1 ? "animate-pulse" : ""}
-    ></path>
-    <path
-      d="M 440 180 C 550 180, 550 230, 740 230"
-      fill="none"
-      stroke={activeFlow === 2 ? "#e56a4a" : "rgb(75, 85, 99)"}
-      stroke-width={activeFlow === 2 ? "3" : "2"}
-      class={activeFlow === 2 ? "animate-pulse" : ""}
-    ></path>
-    <path
-      d="M 440 180 C 550 180, 550 310, 740 310"
-      fill="none"
-      stroke={activeFlow === 3 ? "#e56a4a" : "rgb(75, 85, 99)"}
-      stroke-width={activeFlow === 3 ? "3" : "2"}
-      class={activeFlow === 3 ? "animate-pulse" : ""}
-    ></path>
-  </svg>
-
-  <!-- AI Providers - Right side -->
-  <div class="absolute right-0 top-0 bottom-0 flex flex-col justify-between py-6">
-    {#each PROVIDERS as provider, idx (provider.id)}
-      <div
-        class={`px-4 py-2 rounded-lg ${provider.color} ${provider.textColor} flex items-center justify-center font-bold text-xs shadow-lg hover:scale-110 transition-all cursor-help min-w-[140px] ${
-          activeFlow === idx ? "ring-4 ring-[#e56a4a]/50 scale-110" : ""
-        }`}
-        title={provider.name}
-      >
-        {provider.name}
+      <div class="flex items-center justify-center text-[#e56a4a]" aria-hidden="true">
+        <span class="material-symbols-outlined text-2xl rotate-90 lg:rotate-0">arrow_forward</span>
       </div>
-    {/each}
-  </div>
 
-  <!-- Mobile fallback -->
-  <div class="md:hidden mt-8 w-full p-4 rounded-lg bg-[#262626] border border-[#3a3a3a]">
-    <p class="text-sm text-center text-white/60">
-      Interactive diagram visible on desktop
-    </p>
+      <div class="rounded-2xl border border-[#3a3a3a] bg-[#262626] p-5 sm:p-6">
+        <h3 class="text-sm font-semibold text-white">Upstream providers</h3>
+        <ul class="mt-5 space-y-3">
+          {#each PROVIDERS as provider, idx (provider.id)}
+            <li
+              class={`flex items-center justify-between rounded-lg px-4 py-2.5 text-sm font-bold transition-all ${provider.className} ${
+                activeFlow === idx ? "ring-2 ring-[#e56a4a] ring-offset-2 ring-offset-[#262626]" : "opacity-70"
+              }`}
+            >
+              <span>{provider.name}</span>
+              {#if activeFlow === idx}
+                <span class="text-[11px] font-medium uppercase tracking-wide opacity-80">routing</span>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+        <p class="mt-5 text-xs leading-relaxed text-white/45">
+          Cooldowns and fallback rules keep traffic moving when an upstream account is throttled.
+        </p>
+      </div>
+    </div>
   </div>
-</div>
+</section>

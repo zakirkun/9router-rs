@@ -3,11 +3,8 @@
 //! The reference drives an arrow-key raw-mode menu through `utils/input.js#selectMenu`. This
 //! port keeps the same sections, actions and API calls but renders numbered, line-based menus
 //! instead: no TUI dependency, and it still works when stdin is a pipe.
-//!
-//! ponytail: no clipboard integration (`utils/clipboard.js` needs a platform helper); keys and
-//! URLs are printed instead. Add `arboard` if copy-on-select is worth a dependency.
-//! ponytail: Hermes "apply to all profiles" and the provider-node edit flow are not wired —
-//! quick setup + reset per profile, and node add/delete, cover the reference's main paths.
+//! Clipboard uses the platform helper (`clip`/`pbcopy`/`xclip`/`xsel`) like reference
+//! `utils/clipboard.js`; provider-node detail/edit/connections and Hermes apply-all are wired.
 
 use crate::auth::machine_id::{MachineIdentity, CLI_TOKEN_HEADER};
 use crate::config::{resolve_data_dir, DEFAULT_MACHINE_ID_SALT};
@@ -165,6 +162,38 @@ fn confirm(question: &str) -> bool {
     }
 }
 
+fn copy_to_clipboard(text: &str) -> bool {
+    use std::process::{Command, Stdio};
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "windows") {
+        &[("clip", &[])]
+    } else if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    };
+    for (cmd, args) in candidates {
+        let Ok(mut child) = Command::new(cmd)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if child.wait().map(|s| s.success()).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
 fn pause() {
     let _ = prompt("Press Enter to continue...");
 }
@@ -219,6 +248,44 @@ fn display_name(provider_id: &str) -> String {
 
 fn mask_key(key: &str) -> String {
     crate::server::api::cli_tools::mask_cli_api_key(key)
+}
+
+fn key_access_label(key: &Value) -> String {
+    let access = key.get("access");
+    let restricted = access
+        .and_then(|a| a.get("restricted"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !restricted {
+        return "All models".to_string();
+    }
+    let allow: Vec<&str> = access
+        .and_then(|a| a.get("allow"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if allow.is_empty() {
+        "Restricted (no models)".to_string()
+    } else {
+        allow.join(", ")
+    }
+}
+
+fn key_limit_label(key: &Value) -> String {
+    let Some(limit) = key.get("limit").filter(|v| !v.is_null()) else {
+        return "None".to_string();
+    };
+    let limit_type = limit.get("type").and_then(Value::as_str).unwrap_or("");
+    let value = limit.get("value").and_then(Value::as_f64).unwrap_or(0.0);
+    let reset = limit
+        .get("reset")
+        .and_then(Value::as_str)
+        .unwrap_or("never");
+    if limit_type == "tokens" {
+        format!("{} tokens ({reset})", value as i64)
+    } else {
+        format!("${value:.2} ({reset})")
+    }
 }
 
 fn array_of(body: &Value, key: &str) -> Vec<Value> {
@@ -339,6 +406,7 @@ impl Tui {
             let items = vec![
                 "Providers".to_string(),
                 "API Keys".to_string(),
+                "Organizations".to_string(),
                 "Combos".to_string(),
                 "CLI Tools".to_string(),
                 "Settings".to_string(),
@@ -348,9 +416,10 @@ impl Tui {
                 None => return,
                 Some(0) => self.providers_menu().await,
                 Some(1) => self.api_keys_menu().await,
-                Some(2) => self.combos_menu().await,
-                Some(3) => self.cli_tools_menu().await,
-                Some(4) => self.settings_menu().await,
+                Some(2) => self.organizations_menu().await,
+                Some(3) => self.combos_menu().await,
+                Some(4) => self.cli_tools_menu().await,
+                Some(5) => self.settings_menu().await,
                 Some(_) => {}
             }
         }
@@ -685,6 +754,9 @@ impl Tui {
 
         clear();
         println!("\nOpen this URL in a browser:\n  {auth_url}\n");
+        if copy_to_clipboard(&auth_url) {
+            println!("     Link copied to clipboard!");
+        }
         println!("Then copy the callback URL from the address bar (http://.../callback?code=...).");
         let callback = prompt("\nPaste callback URL: ");
         if callback.is_empty() {
@@ -782,9 +854,10 @@ impl Tui {
         }
 
         let mut url_shown = 0;
-        if !verification_complete.is_empty() {
+        let device_url = if !verification_complete.is_empty() {
             url_shown += 1;
             println!("\n{url_shown}. Open: {verification_complete}");
+            verification_complete
         } else {
             url_shown += 1;
             println!("\n{url_shown}. Open: {verification_uri}");
@@ -792,6 +865,10 @@ impl Tui {
                 url_shown += 1;
                 println!("{url_shown}. Enter code: {user_code}");
             }
+            verification_uri
+        };
+        if copy_to_clipboard(&device_url) {
+            println!("     Link copied to clipboard!");
         }
         println!("\nWaiting for authorization...");
 
@@ -869,70 +946,209 @@ impl Tui {
             match choose(items.len()) {
                 None => return,
                 Some(i) if i < nodes.len() => {
-                    let node = &nodes[i];
-                    let id = text(node, "id");
-                    if confirm(&format!(
-                        "Delete custom provider \"{}\"?",
-                        text(node, "name")
-                    )) {
-                        self.report(
-                            self.send(
-                                reqwest::Method::DELETE,
-                                &format!("/api/provider-nodes/{id}"),
-                                None,
-                            )
-                            .await,
-                            "Custom provider deleted",
-                        )
-                        .await;
-                    }
+                    self.custom_node_detail(&text(&nodes[i], "id")).await;
                 }
                 Some(_) => self.add_custom_provider().await,
             }
         }
     }
 
+    async fn custom_node_detail(&self, node_id: &str) {
+        loop {
+            let nodes = self
+                .get("/api/provider-nodes")
+                .await
+                .map(|r| array_of(&r.body, "nodes"))
+                .unwrap_or_default();
+            let Some(node) = nodes.iter().find(|n| text(n, "id") == node_id).cloned() else {
+                return;
+            };
+            let name = text(&node, "name");
+            let items = vec![
+                "Connections".to_string(),
+                "Edit Node".to_string(),
+                "Delete Node".to_string(),
+            ];
+            render(
+                "Custom Provider Node",
+                &["9Router", "Providers", "Custom", &name],
+                &[
+                    format!("Type: {}", text(&node, "type")),
+                    format!("Prefix: {}", text(&node, "prefix")),
+                    format!("Base URL: {}", text(&node, "baseUrl")),
+                ],
+                &items,
+            );
+            match choose(items.len()) {
+                None => return,
+                Some(0) => self.custom_node_connections(&node).await,
+                Some(1) => self.edit_custom_node(&node).await,
+                Some(_) => {
+                    if !confirm(&format!("Delete \"{name}\" and all its connections?")) {
+                        continue;
+                    }
+                    self.report(
+                        self.send(
+                            reqwest::Method::DELETE,
+                            &format!("/api/provider-nodes/{node_id}"),
+                            None,
+                        )
+                        .await,
+                        "Node deleted!",
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn custom_node_connections(&self, node: &Value) {
+        let node_id = text(node, "id");
+        let node_name = text(node, "name");
+        loop {
+            let all = self
+                .get("/api/providers")
+                .await
+                .map(|r| array_of(&r.body, "connections"))
+                .unwrap_or_default();
+            let conns: Vec<Value> = all
+                .into_iter()
+                .filter(|c| text(c, "provider") == node_id)
+                .collect();
+            let mut items: Vec<String> = conns
+                .iter()
+                .map(|c| {
+                    let status = match text(c, "testStatus").as_str() {
+                        "active" => "active",
+                        "error" => "error",
+                        _ => "unknown",
+                    };
+                    let name = text(c, "name");
+                    format!(
+                        "{} ({status})",
+                        if name.is_empty() {
+                            "Unnamed"
+                        } else {
+                            name.as_str()
+                        }
+                    )
+                })
+                .collect();
+            items.push("Add API Key Connection".to_string());
+            render(
+                &format!("{node_name} - Connections"),
+                &["9Router", "Providers", "Custom", &node_name],
+                &[],
+                &items,
+            );
+            match choose(items.len()) {
+                None => return,
+                Some(i) if i < conns.len() => {
+                    self.connection_actions(&conns[i]).await;
+                }
+                Some(_) => self.add_api_key_connection(&node_id).await,
+            }
+        }
+    }
+
+    async fn edit_custom_node(&self, node: &Value) {
+        clear();
+        let name = text(node, "name");
+        let base_url = text(node, "baseUrl");
+        let prefix = text(node, "prefix");
+        let mut updates = Map::new();
+        let new_name = prompt(&format!("Name ({name}): "));
+        if !new_name.is_empty() {
+            updates.insert("name".into(), json!(new_name));
+        }
+        let new_base = prompt(&format!("Base URL ({base_url}): "));
+        if !new_base.is_empty() {
+            updates.insert("baseUrl".into(), json!(new_base));
+        }
+        let new_prefix = prompt(&format!("Prefix ({prefix}): "));
+        if !new_prefix.is_empty() {
+            updates.insert("prefix".into(), json!(new_prefix));
+        }
+        if updates.is_empty() {
+            println!("No changes");
+            pause();
+            return;
+        }
+        // PUT requires the full node payload; fill unchanged fields from current node.
+        updates.entry("name").or_insert_with(|| json!(name));
+        updates.entry("baseUrl").or_insert_with(|| json!(base_url));
+        updates.entry("prefix").or_insert_with(|| json!(prefix));
+        if text(node, "type") == "openai-compatible" {
+            let api_type = text(node, "apiType");
+            updates.insert(
+                "apiType".into(),
+                json!(if api_type.is_empty() {
+                    "chat"
+                } else {
+                    &api_type
+                }),
+            );
+        }
+        self.report(
+            self.send(
+                reqwest::Method::PUT,
+                &format!("/api/provider-nodes/{}", text(node, "id")),
+                Some(&Value::Object(updates)),
+            )
+            .await,
+            "Updated!",
+        )
+        .await;
+    }
+
     async fn add_custom_provider(&self) {
-        let types = [
-            "openai-compatible (chat)",
-            "openai-compatible (responses)",
-            "anthropic-compatible",
-        ];
+        let types = ["openai-compatible", "anthropic-compatible"];
         render(
             "Add Custom Provider",
             &["9Router", "Providers", "Custom"],
-            &[],
+            &["Select type:".to_string()],
             &types.map(str::to_string),
         );
         let Some(kind) = choose(types.len()) else {
             return;
         };
+        let node_type = types[kind];
         let name = prompt("Name: ");
-        let prefix = prompt("Prefix (e.g. myprov): ");
-        let base_url = prompt("Base URL (blank = default): ");
-        if name.is_empty() || prefix.is_empty() {
-            println!("Name and prefix are required");
+        if name.is_empty() {
+            println!("Cancelled");
+            pause();
+            return;
+        }
+        let prefix = prompt("Prefix (used in model IDs, e.g. myapi): ");
+        if prefix.is_empty() {
+            println!("Cancelled");
+            pause();
+            return;
+        }
+        let base_url = prompt("Base URL (e.g. https://api.example.com/v1): ");
+        if base_url.is_empty() {
+            println!("Cancelled");
             pause();
             return;
         }
         let mut body = Map::new();
         body.insert("name".into(), json!(name));
-        body.insert("prefix".into(), json!(prefix.trim_end_matches('/')));
-        if !base_url.is_empty() {
-            body.insert("baseUrl".into(), json!(base_url));
-        }
-        match kind {
-            0 => {
-                body.insert("type".into(), json!("openai-compatible"));
-                body.insert("apiType".into(), json!("chat"));
-            }
-            1 => {
-                body.insert("type".into(), json!("openai-compatible"));
-                body.insert("apiType".into(), json!("responses"));
-            }
-            _ => {
-                body.insert("type".into(), json!("anthropic-compatible"));
-            }
+        body.insert("prefix".into(), json!(prefix));
+        body.insert("baseUrl".into(), json!(base_url));
+        body.insert("type".into(), json!(node_type));
+        if node_type == "openai-compatible" {
+            let api_types = ["chat", "responses"];
+            render(
+                "Add Custom Provider",
+                &["9Router", "Providers", "Custom"],
+                &["Select API Type:".to_string()],
+                &api_types.map(str::to_string),
+            );
+            let api_type = choose(api_types.len())
+                .map(|i| api_types[i])
+                .unwrap_or("chat");
+            body.insert("apiType".into(), json!(api_type));
         }
         self.report(
             self.send(
@@ -941,7 +1157,7 @@ impl Tui {
                 Some(&Value::Object(body)),
             )
             .await,
-            "Custom provider created",
+            "Provider created!",
         )
         .await;
     }
@@ -965,7 +1181,9 @@ impl Tui {
             );
             match choose(items.len()) {
                 None => return,
-                Some(i) if i < keys.len() => self.api_key_actions(&keys[i]).await,
+                Some(i) if i < keys.len() => {
+                    self.api_key_actions(&text(&keys[i], "id")).await;
+                }
                 Some(_) => {
                     let name = prompt("Enter key name: ");
                     if name.is_empty() {
@@ -984,6 +1202,13 @@ impl Tui {
                             println!("Key: {}", text(&r.body, "key"));
                             println!("Name: {}", text(&r.body, "name"));
                             println!("ID: {}", text(&r.body, "id"));
+                            if confirm("Copy key to clipboard?") {
+                                if copy_to_clipboard(&text(&r.body, "key")) {
+                                    println!("Key copied to clipboard!");
+                                } else {
+                                    println!("Failed to copy to clipboard");
+                                }
+                            }
                         }
                         Ok(r) => println!("\nERR {}", r.error()),
                         Err(e) => println!("\nERR {e}"),
@@ -994,38 +1219,588 @@ impl Tui {
         }
     }
 
-    async fn api_key_actions(&self, key: &Value) {
-        let name = text(key, "name");
-        let items = vec!["View Full Key".to_string(), "Delete Key".to_string()];
-        render(
-            "API Key",
-            &["9Router", "API Keys", &name],
-            &[
+    async fn api_key_actions(&self, id: &str) {
+        let id = id.to_string();
+        loop {
+            let Some(key) = self.keys().await.into_iter().find(|k| text(k, "id") == id) else {
+                return;
+            };
+            let name = text(&key, "name");
+            let active = key.get("isActive").and_then(Value::as_bool).unwrap_or(true);
+            let org = text(&key, "organizationId");
+            let items = vec![
+                "View Full Key".to_string(),
+                "Copy to Clipboard".to_string(),
+                "Edit Name".to_string(),
+                "Set Model Whitelist".to_string(),
+                "Set Usage Limit".to_string(),
+                "Set Expiry".to_string(),
+                if active {
+                    "Pause Key".to_string()
+                } else {
+                    "Resume Key".to_string()
+                },
+                "View Usage".to_string(),
+                "Assign Organization".to_string(),
+                "Delete Key".to_string(),
+            ];
+            let mut header = vec![
                 format!("Name: {name}"),
-                format!("Created: {}", text(key, "createdAt")),
-            ],
-            &items,
-        );
-        match choose(items.len()) {
-            Some(0) => {
-                println!("\nKey: {}", text(key, "key"));
-                println!("ID: {}", text(key, "id"));
-                pause();
+                format!("Key: {}", mask_key(&text(&key, "key"))),
+                format!("Status: {}", if active { "Active" } else { "Paused" }),
+                format!("Created: {}", text(&key, "createdAt")),
+                format!("Access: {}", key_access_label(&key)),
+                format!("Limit: {}", key_limit_label(&key)),
+                format!("Expires: {}", {
+                    let e = text(&key, "expiresAt");
+                    if e.is_empty() {
+                        "Never".to_string()
+                    } else {
+                        e
+                    }
+                }),
+                format!(
+                    "Organization: {}",
+                    if org.is_empty() {
+                        "None".to_string()
+                    } else {
+                        org.clone()
+                    }
+                ),
+            ];
+            if let Some(ls) = key.get("limitStatus").filter(|v| !v.is_null()) {
+                if let Some(blocked) = ls.get("blocked").and_then(Value::as_bool) {
+                    header.push(format!(
+                        "Limit status: {}",
+                        if blocked { "reached" } else { "ok" }
+                    ));
+                }
             }
-            Some(_) => {
-                if !confirm(&format!("Delete API key \"{name}\"?")) {
+            render("API Key", &["9Router", "API Keys", &name], &header, &items);
+            match choose(items.len()) {
+                None => return,
+                Some(0) => {
+                    println!("\nKey: {}", text(&key, "key"));
+                    println!("ID: {}", text(&key, "id"));
+                    println!("Created: {}", text(&key, "createdAt"));
+                    let last = key.get("lastUsedAt").and_then(Value::as_str).unwrap_or("");
+                    println!(
+                        "Last used: {}",
+                        if last.is_empty() { "Never" } else { last }
+                    );
+                    pause();
+                }
+                Some(1) => {
+                    if copy_to_clipboard(&text(&key, "key")) {
+                        println!("\nOK Key \"{name}\" copied to clipboard!");
+                    } else {
+                        println!("\nERR Failed to copy to clipboard");
+                    }
+                    pause();
+                }
+                Some(2) => {
+                    let new_name = prompt(&format!("Name ({name}): "));
+                    if new_name.is_empty() || new_name == name {
+                        continue;
+                    }
+                    self.report(
+                        self.send(
+                            reqwest::Method::PUT,
+                            &format!("/api/keys/{id}"),
+                            Some(&json!({ "name": new_name })),
+                        )
+                        .await,
+                        "Key renamed",
+                    )
+                    .await;
+                }
+                Some(3) => {
+                    let options = ["Allow All Models", "Restrict to Model List"];
+                    render(
+                        "Model Whitelist",
+                        &["9Router", "API Keys", &name],
+                        &[],
+                        &options.map(str::to_string),
+                    );
+                    let Some(choice) = choose(options.len()) else {
+                        continue;
+                    };
+                    let body = if choice == 0 {
+                        json!({ "access": { "restricted": false, "allow": [] } })
+                    } else {
+                        let raw = prompt("Allowed models (comma-separated): ");
+                        let allow: Vec<String> = raw
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        if allow.is_empty() {
+                            println!("\nERR At least one model is required");
+                            pause();
+                            continue;
+                        }
+                        json!({ "access": { "restricted": true, "allow": allow } })
+                    };
+                    self.report(
+                        self.send(
+                            reqwest::Method::PUT,
+                            &format!("/api/keys/{id}"),
+                            Some(&body),
+                        )
+                        .await,
+                        "Model whitelist updated",
+                    )
+                    .await;
+                }
+                Some(4) => {
+                    let options = ["Remove Limit", "USD Limit", "Token Limit"];
+                    render(
+                        "Usage Limit",
+                        &["9Router", "API Keys", &name],
+                        &[],
+                        &options.map(str::to_string),
+                    );
+                    let Some(choice) = choose(options.len()) else {
+                        continue;
+                    };
+                    let body = if choice == 0 {
+                        json!({ "limit": null })
+                    } else {
+                        let limit_type = if choice == 1 { "usd" } else { "tokens" };
+                        let raw = prompt("Limit value: ");
+                        let Ok(value) = raw.parse::<f64>() else {
+                            println!("\nERR Invalid limit value");
+                            pause();
+                            continue;
+                        };
+                        if limit_type == "tokens" && value.fract() != 0.0 {
+                            println!("\nERR Token limit must be a whole number");
+                            pause();
+                            continue;
+                        }
+                        let resets = ["never", "daily", "weekly", "monthly"];
+                        render(
+                            "Limit Reset",
+                            &["9Router", "API Keys", &name],
+                            &[],
+                            &resets.map(str::to_string),
+                        );
+                        let Some(reset_idx) = choose(resets.len()) else {
+                            continue;
+                        };
+                        json!({
+                            "limit": {
+                                "type": limit_type,
+                                "value": value,
+                                "reset": resets[reset_idx],
+                            }
+                        })
+                    };
+                    self.report(
+                        self.send(
+                            reqwest::Method::PUT,
+                            &format!("/api/keys/{id}"),
+                            Some(&body),
+                        )
+                        .await,
+                        "Usage limit updated",
+                    )
+                    .await;
+                }
+                Some(5) => {
+                    let raw = prompt("Expires at (RFC3339 or YYYY-MM-DD, blank to clear): ");
+                    let expires = if raw.is_empty() {
+                        Value::Null
+                    } else if raw.contains('T') {
+                        json!(raw)
+                    } else if chrono::NaiveDate::parse_from_str(&raw, "%Y-%m-%d").is_ok() {
+                        json!(format!("{raw}T23:59:59.999Z"))
+                    } else {
+                        json!(raw)
+                    };
+                    self.report(
+                        self.send(
+                            reqwest::Method::PUT,
+                            &format!("/api/keys/{id}"),
+                            Some(&json!({ "expiresAt": expires })),
+                        )
+                        .await,
+                        "Key expiry updated",
+                    )
+                    .await;
+                }
+                Some(6) => {
+                    self.report(
+                        self.send(
+                            reqwest::Method::PUT,
+                            &format!("/api/keys/{id}"),
+                            Some(&json!({ "isActive": !active })),
+                        )
+                        .await,
+                        if active {
+                            "API key paused"
+                        } else {
+                            "API key resumed"
+                        },
+                    )
+                    .await;
+                }
+                Some(7) => {
+                    let raw = prompt("Period (today/24h/7d/30d/60d/all, Enter=7d): ");
+                    let period = if raw.is_empty() { "7d" } else { &raw };
+                    let path = format!(
+                        "/api/usage/keys?period={}&keyId={}",
+                        urlencode(period),
+                        urlencode(&id)
+                    );
+                    match self.get(&path).await {
+                        Ok(r) if r.ok() => {
+                            let rows = array_of(&r.body, "keys");
+                            render(
+                                &format!("Usage - {name}"),
+                                &["9Router", "API Keys", &name, "Usage"],
+                                &[format!("Period: {}", text(&r.body, "period"))],
+                                &rows
+                                    .iter()
+                                    .map(|u| {
+                                        let last = text(u, "lastUsed");
+                                        format!(
+                                            "requests={} promptTokens={} completionTokens={} cost={:.6} lastUsed={}",
+                                            u.get("requests").and_then(Value::as_i64).unwrap_or(0),
+                                            u.get("promptTokens").and_then(Value::as_i64).unwrap_or(0),
+                                            u.get("completionTokens").and_then(Value::as_i64).unwrap_or(0),
+                                            u.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+                                            if last.is_empty() { "Never" } else { &last }
+                                        )
+                                    })
+                                    .collect::<Vec<_>>(),
+                            );
+                        }
+                        Ok(r) => println!("\nERR {}", r.error()),
+                        Err(e) => println!("\nERR {e}"),
+                    }
+                    pause();
+                }
+                Some(8) => {
+                    let orgs = self
+                        .get("/api/organizations")
+                        .await
+                        .map(|r| array_of(&r.body, "organizations"))
+                        .unwrap_or_default();
+                    if orgs.is_empty() {
+                        println!("\nNo organizations available. Create one in Organizations menu.");
+                        pause();
+                        continue;
+                    }
+                    let mut labels: Vec<String> = orgs
+                        .iter()
+                        .map(|o| {
+                            format!(
+                                "{}{}",
+                                text(o, "name"),
+                                if o.get("isActive").and_then(Value::as_bool).unwrap_or(true) {
+                                    ""
+                                } else {
+                                    " (inactive)"
+                                }
+                            )
+                        })
+                        .collect();
+                    labels.push("Unassign Organization".to_string());
+                    render(
+                        "Assign Organization",
+                        &["9Router", "API Keys", &name],
+                        &[],
+                        &labels,
+                    );
+                    let Some(choice) = choose(labels.len()) else {
+                        continue;
+                    };
+                    let org_value = if choice < orgs.len() {
+                        json!(text(&orgs[choice], "id"))
+                    } else {
+                        Value::Null
+                    };
+                    self.report(
+                        self.send(
+                            reqwest::Method::PUT,
+                            &format!("/api/keys/{id}"),
+                            Some(&json!({ "organizationId": org_value })),
+                        )
+                        .await,
+                        "Organization assignment updated",
+                    )
+                    .await;
+                }
+                Some(_) => {
+                    if !confirm(&format!("Delete API key \"{name}\"?")) {
+                        continue;
+                    }
+                    self.report(
+                        self.send(reqwest::Method::DELETE, &format!("/api/keys/{id}"), None)
+                            .await,
+                        "API key deleted",
+                    )
+                    .await;
                     return;
                 }
-                let id = text(key, "id");
-                self.report(
-                    self.send(reqwest::Method::DELETE, &format!("/api/keys/{id}"), None)
-                        .await,
-                    "API key deleted",
-                )
-                .await;
             }
-            None => {}
         }
+    }
+
+    // -- organizations (additive fork extension) --
+
+    async fn organizations_menu(&self) {
+        loop {
+            let orgs = self
+                .get("/api/organizations")
+                .await
+                .map(|r| array_of(&r.body, "organizations"))
+                .unwrap_or_default();
+            let mut items: Vec<String> = orgs
+                .iter()
+                .map(|o| {
+                    format!(
+                        "{} ({})",
+                        text(o, "name"),
+                        if o.get("isActive").and_then(Value::as_bool).unwrap_or(true) {
+                            "active"
+                        } else {
+                            "inactive"
+                        }
+                    )
+                })
+                .collect();
+            items.push("Create Organization".to_string());
+            render(
+                "Organizations Management",
+                &["9Router", "Organizations"],
+                &[format!("{} organization(s)", orgs.len())],
+                &items,
+            );
+            match choose(items.len()) {
+                None => return,
+                Some(i) if i < orgs.len() => {
+                    self.organization_actions(&text(&orgs[i], "id")).await;
+                }
+                Some(_) => {
+                    let name = prompt("Organization name: ");
+                    if name.is_empty() {
+                        println!("Organization name is required");
+                        pause();
+                        continue;
+                    }
+                    let note = prompt("Note (optional): ");
+                    let body = if note.is_empty() {
+                        json!({ "name": name })
+                    } else {
+                        json!({ "name": name, "note": note })
+                    };
+                    self.report(
+                        self.send(reqwest::Method::POST, "/api/organizations", Some(&body))
+                            .await,
+                        "Organization created",
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    async fn organization_actions(&self, id: &str) {
+        let id = id.to_string();
+        loop {
+            let org = match self.get(&format!("/api/organizations/{id}")).await {
+                Ok(r) if r.ok() => r.body.get("organization").cloned().unwrap_or(Value::Null),
+                Ok(_) => return,
+                Err(e) => {
+                    println!("\nERR {e}");
+                    pause();
+                    return;
+                }
+            };
+            let name = text(&org, "name");
+            let active = org.get("isActive").and_then(Value::as_bool).unwrap_or(true);
+            let note = text(&org, "note");
+            let items = vec![
+                "View API Keys".to_string(),
+                "Create API Key".to_string(),
+                "Edit Organization".to_string(),
+                if active {
+                    "Deactivate Organization".to_string()
+                } else {
+                    "Activate Organization".to_string()
+                },
+                "Delete Organization".to_string(),
+            ];
+            render(
+                "Organization",
+                &["9Router", "Organizations", &name],
+                &[
+                    format!("Name: {name}"),
+                    format!("Status: {}", if active { "Active" } else { "Inactive" }),
+                    format!("Note: {}", if note.is_empty() { "-" } else { &note }),
+                    format!("ID: {id}"),
+                ],
+                &items,
+            );
+            match choose(items.len()) {
+                None => return,
+                Some(0) => self.organization_keys_menu(&id, &name).await,
+                Some(1) => self.create_organization_key(&id, &name).await,
+                Some(2) => {
+                    let new_name = prompt(&format!("Name ({name}): "));
+                    let new_note = prompt(&format!(
+                        "Note ({}, blank keep, '-' clear): ",
+                        if note.is_empty() { "-" } else { &note }
+                    ));
+                    let mut body = Map::new();
+                    if !new_name.is_empty() {
+                        body.insert("name".into(), json!(new_name));
+                    }
+                    if !new_note.is_empty() {
+                        body.insert(
+                            "note".into(),
+                            if new_note == "-" {
+                                Value::Null
+                            } else {
+                                json!(new_note)
+                            },
+                        );
+                    }
+                    if body.is_empty() {
+                        println!("\nNo changes");
+                        pause();
+                        continue;
+                    }
+                    self.report(
+                        self.send(
+                            reqwest::Method::PUT,
+                            &format!("/api/organizations/{id}"),
+                            Some(&Value::Object(body)),
+                        )
+                        .await,
+                        "Organization updated",
+                    )
+                    .await;
+                }
+                Some(3) => {
+                    self.report(
+                        self.send(
+                            reqwest::Method::PUT,
+                            &format!("/api/organizations/{id}"),
+                            Some(&json!({ "isActive": !active })),
+                        )
+                        .await,
+                        if active {
+                            "Organization deactivated"
+                        } else {
+                            "Organization activated"
+                        },
+                    )
+                    .await;
+                }
+                Some(_) => {
+                    if !confirm(&format!("Delete organization \"{name}\"?")) {
+                        continue;
+                    }
+                    self.report(
+                        self.send(
+                            reqwest::Method::DELETE,
+                            &format!("/api/organizations/{id}"),
+                            None,
+                        )
+                        .await,
+                        "Organization deleted",
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn organization_keys_menu(&self, id: &str, org_name: &str) {
+        loop {
+            let keys = match self.get(&format!("/api/organizations/{id}/keys")).await {
+                Ok(r) if r.ok() => array_of(&r.body, "keys"),
+                Ok(r) => {
+                    println!("\nERR {}", r.error());
+                    pause();
+                    return;
+                }
+                Err(e) => {
+                    println!("\nERR {e}");
+                    pause();
+                    return;
+                }
+            };
+            let mut items: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{} ({}){}",
+                        text(k, "name"),
+                        mask_key(&text(k, "key")),
+                        if k.get("isActive").and_then(Value::as_bool).unwrap_or(true) {
+                            ""
+                        } else {
+                            " [paused]"
+                        }
+                    )
+                })
+                .collect();
+            items.push("Create New API Key".to_string());
+            render(
+                &format!("{org_name} - API Keys"),
+                &["9Router", "Organizations", org_name],
+                &[],
+                &items,
+            );
+            match choose(items.len()) {
+                None => return,
+                Some(i) if i < keys.len() => {
+                    self.api_key_actions(&text(&keys[i], "id")).await;
+                }
+                Some(_) => self.create_organization_key(id, org_name).await,
+            }
+        }
+    }
+
+    async fn create_organization_key(&self, id: &str, org_name: &str) {
+        let name = prompt("Enter key name: ");
+        if name.is_empty() {
+            println!("Key name cannot be empty");
+            pause();
+            return;
+        }
+        match self
+            .send(
+                reqwest::Method::POST,
+                &format!("/api/organizations/{id}/keys"),
+                Some(&json!({ "name": name })),
+            )
+            .await
+        {
+            Ok(r) if r.ok() => {
+                println!("\nOK API key created for \"{org_name}\"");
+                println!("Save it now, it is not shown in full again:");
+                println!("Key: {}", text(&r.body, "key"));
+                println!("Name: {}", text(&r.body, "name"));
+                println!("ID: {}", text(&r.body, "id"));
+                if confirm("Copy key to clipboard?") {
+                    if copy_to_clipboard(&text(&r.body, "key")) {
+                        println!("Key copied to clipboard!");
+                    } else {
+                        println!("Failed to copy to clipboard");
+                    }
+                }
+            }
+            Ok(r) => println!("\nERR {}", r.error()),
+            Err(e) => println!("\nERR {e}"),
+        }
+        pause();
     }
 
     // ── combos ───────────────────────────────────────────────────────────────
@@ -1548,6 +2323,7 @@ impl Tui {
             let items = vec![
                 format!("Profile: {active}"),
                 "Quick Setup".to_string(),
+                "Apply to All Profiles".to_string(),
                 "Reset Profile".to_string(),
             ];
             render(
@@ -1599,6 +2375,64 @@ impl Tui {
                         "Hermes setup completed",
                     )
                     .await;
+                }
+                Some(2) => {
+                    let Some(key) = self.first_key().await else {
+                        println!("\nNo API keys found. Create one in API Keys menu first.");
+                        pause();
+                        continue;
+                    };
+                    let Some(model) = self
+                        .pick_one_model("Select Model (used only for profiles with no model yet)")
+                        .await
+                    else {
+                        continue;
+                    };
+                    let endpoint = self.endpoint().await;
+                    let body = json!({
+                        "applyToAll": true,
+                        "baseUrl": endpoint,
+                        "apiKey": key,
+                        "model": model,
+                    });
+                    match self
+                        .send(
+                            reqwest::Method::POST,
+                            "/api/cli-tools/hermes-settings",
+                            Some(&body),
+                        )
+                        .await
+                    {
+                        Ok(r) if r.ok() => {
+                            let results = array_of(&r.body, "results");
+                            let updated =
+                                r.body.get("updated").and_then(Value::as_u64).unwrap_or(0);
+                            let skipped: Vec<&Value> = results
+                                .iter()
+                                .filter(|x| text(x, "status") != "updated")
+                                .collect();
+                            if skipped.is_empty() {
+                                println!("\nOK Endpoint applied to {updated} profile(s).");
+                            } else {
+                                println!(
+                                    "\nUpdated {updated} profile(s), skipped {}:",
+                                    skipped.len()
+                                );
+                                for x in skipped {
+                                    let reason = text(x, "reason");
+                                    let detail = if reason.is_empty() {
+                                        text(x, "status")
+                                    } else {
+                                        reason
+                                    };
+                                    println!("  {}: {detail}", text(x, "profile"));
+                                }
+                            }
+                        }
+                        Ok(r) => println!("\nERR {}", r.error()),
+                        Err(e) => println!("\nERR {e}"),
+                    }
+                    pause();
                 }
                 Some(_) => {
                     self.report(

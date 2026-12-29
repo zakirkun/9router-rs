@@ -156,7 +156,27 @@ pub async fn get_key_access_context(
     let Some(record) = db.get_api_key_by_key(&api_key).await? else {
         return Ok(None);
     };
-    let denied = check_key_limits(db, &record).await?;
+    let org_denied = match record.organization_id.as_deref() {
+        Some(org_id) if !org_id.is_empty() => {
+            if db.is_organization_active(org_id).await? {
+                None
+            } else {
+                let name = record.name.as_deref().unwrap_or(&record.id);
+                Some(key_limit_response(
+                    401,
+                    "authentication_error",
+                    "org_disabled",
+                    &format!("API key \"{name}\" belongs to a disabled organization."),
+                    None,
+                ))
+            }
+        }
+        _ => None,
+    };
+    let denied = match org_denied {
+        Some(resp) => Some(resp),
+        None => check_key_limits(db, &record).await?,
+    };
     let restricted = record.access.restricted;
     if !restricted && denied.is_none() {
         return Ok(None);

@@ -303,6 +303,23 @@ pub fn build_router(state: AppState) -> Router {
                 .put(api::keys::update_key)
                 .delete(api::keys::delete_key),
         )
+        // Organizations + organization API keys (additive fork extension)
+        .route(
+            "/api/organizations",
+            get(api::organizations::list_organizations)
+                .post(api::organizations::create_organization),
+        )
+        .route(
+            "/api/organizations/{id}",
+            get(api::organizations::get_organization)
+                .put(api::organizations::update_organization)
+                .delete(api::organizations::delete_organization),
+        )
+        .route(
+            "/api/organizations/{id}/keys",
+            get(api::organizations::list_organization_keys)
+                .post(api::organizations::create_organization_key),
+        )
         // Combos + presets
         .route(
             "/api/combos",
@@ -534,6 +551,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Usage, live quotas & observability (static paths before {connection_id})
         .route("/api/usage/history", get(api::misc::usage_history))
+        .route("/api/usage/keys", get(api::misc::usage_keys))
         .route("/api/usage/stats", get(api::misc::usage_stats))
         .route("/api/usage/chart", get(api::misc::usage_chart))
         .route("/api/usage/providers", get(api::misc::usage_providers))

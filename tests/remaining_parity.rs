@@ -15,6 +15,7 @@ use http_body_util::BodyExt;
 use indexmap::IndexMap;
 use ninerouter::auth::machine_id::{MachineIdentity, CLI_TOKEN_HEADER};
 use ninerouter::config::RuntimeConfig;
+use ninerouter::db::usage::UsageEntry;
 use ninerouter::db::Db;
 use ninerouter::executor::bedrock::encode_event_frame;
 use ninerouter::executor::HttpClients;
@@ -740,6 +741,8 @@ async fn public_status_board_is_unauthenticated_and_strictly_redacted() {
     assert_eq!(initial["ok"], json!(true));
     assert_eq!(initial["configured"], json!(false));
     assert_eq!(initial["gatewayStatus"], json!("unconfigured"));
+    assert_eq!(initial["usage"]["totalRequests"], json!(0));
+    assert_eq!(initial["usage"]["topApiKey"], Value::Null);
     assert!(initial["models"].as_array().is_some_and(|m| !m.is_empty()));
 
     // 2. Add provider connections containing sensitive fields, a model cooldown, and a combo
@@ -844,4 +847,246 @@ async fn public_status_board_is_unauthenticated_and_strictly_redacted() {
         ct.starts_with("text/html"),
         "expected HTML SPA shell for /status, got `{ct}`"
     );
+}
+
+#[tokio::test]
+async fn organizations_org_keys_and_usage_filters_work() {
+    let h = Harness::new();
+
+    // Organization CRUD + organization API key creation
+    let (st, org_resp) = h
+        .cli_json(
+            Method::POST,
+            "/api/organizations",
+            Some(json!({ "name": "Acme", "note": "vip" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{org_resp}");
+    let org = &org_resp["organization"];
+    let org_id = org["id"].as_str().unwrap().to_string();
+    assert_eq!(org["name"], json!("Acme"));
+    assert_eq!(org["isActive"], json!(true));
+
+    let (st, created) = h
+        .cli_json(
+            Method::POST,
+            &format!("/api/organizations/{org_id}/keys"),
+            Some(json!({ "name": "org-key" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let org_key = created["key"].as_str().unwrap().to_string();
+    let org_key_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["organizationId"], json!(org_id));
+
+    // Mismatched organizationId in body is rejected
+    let (st, mismatch) = h
+        .cli_json(
+            Method::POST,
+            &format!("/api/organizations/{org_id}/keys"),
+            Some(json!({ "name": "bad", "organizationId": "other" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{mismatch}");
+
+    let (st, listed) = h
+        .cli_json(
+            Method::GET,
+            &format!("/api/organizations/{org_id}/keys"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(listed["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["keys"][0]["organizationId"], json!(org_id));
+
+    // Assign an ordinary key to the org and verify /api/keys exposes organizationId
+    let (st, beta) = h
+        .cli_json(Method::POST, "/api/keys", Some(json!({ "name": "beta" })))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{beta}");
+    let beta_id = beta["id"].as_str().unwrap().to_string();
+    let (st, patched) = h
+        .cli_json(
+            Method::PUT,
+            &format!("/api/keys/{beta_id}"),
+            Some(json!({ "organizationId": org_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["key"]["organizationId"], json!(org_id));
+    let (st, all_keys) = h.cli_json(Method::GET, "/api/keys", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(all_keys["keys"].as_array().unwrap().len(), 2);
+
+    // Usage history for the org key
+    let mut tokens = serde_json::Map::new();
+    tokens.insert("prompt_tokens".into(), json!(10));
+    tokens.insert("completion_tokens".into(), json!(5));
+    h.db.save_request_usage(UsageEntry {
+        provider: Some("openai".into()),
+        model: Some("gpt-4o".into()),
+        api_key: Some(org_key.clone()),
+        endpoint: Some("/v1/chat/completions".into()),
+        tokens,
+        cost: 0.25,
+        status: Some("ok".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Per-key usage list keeps zero-usage keys and filters by keyId
+    let (st, usage) = h
+        .cli_json(Method::GET, "/api/usage/keys?period=7d", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{usage}");
+    assert_eq!(usage["period"], json!("7d"));
+    let rows = usage["keys"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let org_row = rows
+        .iter()
+        .find(|r| r["keyId"] == json!(org_key_id))
+        .unwrap();
+    assert_eq!(org_row["keyName"], json!("org-key"));
+    assert_eq!(org_row["requests"], json!(1));
+    assert_eq!(org_row["promptTokens"], json!(10));
+    assert_eq!(org_row["completionTokens"], json!(5));
+    assert!((org_row["cost"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+    assert!(org_row["lastUsed"].as_str().is_some());
+    let beta_row = rows.iter().find(|r| r["keyId"] == json!(beta_id)).unwrap();
+    assert_eq!(beta_row["requests"], json!(0));
+    assert_eq!(beta_row["lastUsed"], Value::Null);
+
+    let (st, filtered) = h
+        .cli_json(
+            Method::GET,
+            &format!("/api/usage/keys?period=7d&keyId={beta_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(filtered["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["keys"][0]["keyId"], json!(beta_id));
+
+    // Query validation and unknown keys
+    for (uri, code, msg) in [
+        (
+            "/api/usage/keys?period=bogus",
+            StatusCode::BAD_REQUEST,
+            "Invalid period",
+        ),
+        (
+            "/api/usage/keys?keyId=",
+            StatusCode::BAD_REQUEST,
+            "Invalid keyId",
+        ),
+        (
+            "/api/usage/keys?keyId=a&keyId=b",
+            StatusCode::BAD_REQUEST,
+            "Invalid keyId",
+        ),
+        (
+            "/api/usage/keys?keyId=missing",
+            StatusCode::NOT_FOUND,
+            "Unknown keyId",
+        ),
+        (
+            "/api/usage/stats?keyId=missing",
+            StatusCode::NOT_FOUND,
+            "Unknown keyId",
+        ),
+    ] {
+        let (st, body) = h.cli_json(Method::GET, uri, None).await;
+        assert_eq!(st, code, "{uri}: {body}");
+        assert_eq!(body["error"], json!(msg), "{uri}");
+    }
+
+    // Stats scoped to keyId use the selected key bucket and suppress global pending/error
+    let (st, stats) = h
+        .cli_json(
+            Method::GET,
+            &format!("/api/usage/stats?period=7d&keyId={org_key_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{stats}");
+    assert_eq!(stats["totalRequests"], json!(1));
+    assert!((stats["totalCost"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+    assert_eq!(stats["pending"]["byModel"], json!({}));
+    assert_eq!(stats["errorProvider"], json!(""));
+    let bucket = stats["byApiKey"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    assert!(bucket.starts_with(&format!("{org_key_id}|")), "{bucket}");
+    assert_eq!(stats["recentRequests"].as_array().unwrap().len(), 1);
+
+    // Export/import round-trip keeps organizations and key assignment
+    let payload = h.db.export_db().await.unwrap();
+    assert_eq!(payload["organizations"].as_array().unwrap().len(), 1);
+    let fresh = Db::open_in_memory().unwrap();
+    fresh.import_db(payload).await.unwrap();
+    let orgs = fresh.get_organizations().await.unwrap();
+    assert_eq!(orgs.len(), 1);
+    assert_eq!(orgs[0].id, org_id);
+    let restored = fresh.get_api_key_by_id(&org_key_id).await.unwrap().unwrap();
+    assert_eq!(restored.organization_id.as_deref(), Some(org_id.as_str()));
+
+    // Inactive org blocks its keys with a structured 401 (with requireApiKey off, the
+    // per-key access check owns the denial instead of the early generic validation)
+    h.disable_api_key().await;
+    let (st, _) = h
+        .cli_json(
+            Method::PUT,
+            &format!("/api/organizations/{org_id}"),
+            Some(json!({ "isActive": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let chat_req = Request::post("/v1/chat/completions")
+        .header(header::AUTHORIZATION, format!("Bearer {org_key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "openai/gpt-4o",
+                "messages": [{ "role": "user", "content": "hi" }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let mut chat_req = chat_req;
+    chat_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41001))));
+    let resp = h.router.clone().oneshot(chat_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let err: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(err["error"]["type"], json!("authentication_error"));
+    assert_eq!(err["error"]["code"], json!("org_disabled"));
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("disabled organization"),
+        "{err}"
+    );
+
+    // Deleting the org untags keys instead of deleting them
+    let (st, _) = h
+        .cli_json(
+            Method::DELETE,
+            &format!("/api/organizations/{org_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, after) = h.cli_json(Method::GET, "/api/keys", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let keys = after["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().all(|k| k["organizationId"].is_null()));
 }

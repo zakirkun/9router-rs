@@ -10,6 +10,7 @@ pub mod connections;
 pub mod kv;
 pub mod migrate;
 pub mod nodes;
+pub mod organizations;
 pub mod pricing;
 pub mod proxy_pools;
 pub mod request_details;
@@ -51,8 +52,10 @@ const SCHEMA_SQL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS proxyPools (id TEXT PRIMARY KEY, isActive INTEGER DEFAULT 1, testStatus TEXT, data TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_pp_active ON proxyPools(isActive)",
     "CREATE INDEX IF NOT EXISTS idx_pp_status ON proxyPools(testStatus)",
-    "CREATE TABLE IF NOT EXISTS apiKeys (id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT, machineId TEXT, isActive INTEGER DEFAULT 1, createdAt TEXT NOT NULL, accessRestricted INTEGER DEFAULT 0, accessAllow TEXT, note TEXT, limitType TEXT, limitValue REAL, limitReset TEXT, expiresAt TEXT)",
+    "CREATE TABLE IF NOT EXISTS organizations (id TEXT PRIMARY KEY, name TEXT NOT NULL, note TEXT, isActive INTEGER DEFAULT 1, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS apiKeys (id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT, machineId TEXT, isActive INTEGER DEFAULT 1, createdAt TEXT NOT NULL, accessRestricted INTEGER DEFAULT 0, accessAllow TEXT, note TEXT, limitType TEXT, limitValue REAL, limitReset TEXT, expiresAt TEXT, organizationId TEXT)",
     "CREATE INDEX IF NOT EXISTS idx_ak_key ON apiKeys(key)",
+    "CREATE INDEX IF NOT EXISTS idx_ak_org ON apiKeys(organizationId)",
     "CREATE TABLE IF NOT EXISTS combos (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, kind TEXT, models TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_combo_name ON combos(name)",
     "CREATE TABLE IF NOT EXISTS kv (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key))",

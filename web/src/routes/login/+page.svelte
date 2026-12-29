@@ -3,6 +3,7 @@
   import Card from "$lib/shared/components/Card.svelte";
   import Button from "$lib/shared/components/Button.svelte";
   import Input from "$lib/shared/components/Input.svelte";
+  import { APP_CONFIG } from "$lib/shared/constants/config";
 
   let password = $state("");
   let error = $state("");
@@ -148,18 +149,60 @@
     </div>
   </div>
 {:else}
-  <div class="min-h-dvh flex items-center justify-center bg-bg lg-stage lg-app-shell p-4 relative overflow-hidden">
-    <div class="relative z-10 w-full max-w-md">
-      <div class="text-center mb-8">
-        <h1 class="text-3xl font-bold text-primary mb-2">9Router</h1>
-        <p class="text-text-muted">
-          {samlAvailable
-            ? "Sign in with SAML 2.0 Single Sign-On"
-            : oidcAvailable
-              ? "Sign in with your OIDC provider to access the dashboard"
-              : "Enter your password to access the dashboard"}
-        </p>
+  <div class="min-h-dvh bg-bg lg-stage lg-app-shell text-text-main relative overflow-hidden">
+    <div class="relative z-10 mx-auto grid min-h-dvh w-full max-w-6xl items-center gap-12 px-5 py-10 sm:px-8 lg:grid-cols-[1fr_420px]">
+      <div class="hidden h-full flex-col justify-between self-stretch py-4 lg:flex">
+        <a href="/landing" class="flex items-center gap-3 self-start">
+          <span class="flex size-9 items-center justify-center rounded-[12px] bg-gradient-to-br from-brand-500 to-brand-700 text-white shadow-[var(--shadow-soft)]">
+            <span aria-hidden="true" class="material-symbols-outlined text-[20px]">hub</span>
+          </span>
+          <span class="text-lg font-semibold tracking-tight text-text-main">9Router</span>
+          <span class="font-mono text-[11px] text-text-muted">v{APP_CONFIG.version}</span>
+        </a>
+
+        <div class="max-w-lg">
+          <p class="text-sm font-medium text-primary">Self-hosted AI gateway</p>
+          <h1 class="mt-4 text-4xl font-semibold leading-[1.08] tracking-tight text-text-main">
+            One endpoint for every AI provider.
+          </h1>
+          <p class="mt-4 max-w-md text-sm leading-relaxed text-text-muted">
+            Sign in to manage providers, API keys, organizations, combos, and usage from the embedded dashboard.
+          </p>
+        </div>
+
+        <div class="flex items-center gap-5 text-xs text-text-muted">
+          <a href="/status" class="hover:text-text-main transition-colors">Public Model Status</a>
+          <a href="/landing" class="hover:text-text-main transition-colors">Overview</a>
+        </div>
       </div>
+
+      <div class="w-full max-w-md mx-auto lg:mx-0">
+        <div class="mb-6 text-center lg:hidden">
+          <a href="/landing" class="inline-flex items-center gap-3">
+            <span class="flex size-9 items-center justify-center rounded-[12px] bg-gradient-to-br from-brand-500 to-brand-700 text-white shadow-[var(--shadow-soft)]">
+              <span aria-hidden="true" class="material-symbols-outlined text-[20px]">hub</span>
+            </span>
+            <span class="text-2xl font-bold tracking-tight text-primary">9Router</span>
+          </a>
+          <p class="mt-3 text-sm text-text-muted">
+            {samlAvailable
+              ? "Sign in with SAML 2.0 Single Sign-On"
+              : oidcAvailable
+                ? "Sign in with your OIDC provider to access the dashboard"
+                : "Enter your password to access the dashboard"}
+          </p>
+        </div>
+
+        <div class="hidden lg:block mb-5">
+          <h2 class="text-xl font-semibold tracking-tight text-text-main">Sign in</h2>
+          <p class="mt-1 text-sm text-text-muted">
+            {samlAvailable
+              ? "Sign in with SAML 2.0 Single Sign-On"
+              : oidcAvailable
+                ? "Sign in with your OIDC provider to access the dashboard"
+                : "Enter your password to access the dashboard"}
+          </p>
+        </div>
 
       <Card>
         {#if mustChange}
@@ -264,14 +307,15 @@
         {/if}
       </Card>
 
-      <div class="mt-4 text-center">
+      <div class="mt-5 text-center">
         <a
           href="/status"
           class="inline-flex items-center gap-1.5 text-xs font-medium text-text-muted hover:text-primary transition-colors"
         >
-          <span aria-hidden="true" class="material-symbols-outlined text-[15px]">monitor_heart</span>
+          <span aria-hidden="true" class="material-symbols-outlined text-[15px]">monitoring</span>
           <span>View Public Model Status</span>
         </a>
+      </div>
       </div>
     </div>
   </div>
